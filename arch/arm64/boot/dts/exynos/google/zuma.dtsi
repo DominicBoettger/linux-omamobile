@@ -1420,6 +1420,120 @@
 			status = "disabled";
 		};
 
+		/*
+		 * Camera receiver (Google's zuma-isp.dtsi): twelve CSIS link
+		 * contexts at 0x1c040000 + n * 0x10000 (IRQ_CSISn_ISPFE = SPI
+		 * 467 + n), writing through the ISP front end's CSIS core
+		 * (isp-fe 0x1c300000 + 0x20000; its LoCH interrupts are all on
+		 * IRQ_ISPFE_0 = SPI 479). Described: links 0, 1, 2, 4 and 6.
+		 * TODO: no phys; zuma's link-to-slave map is unknown, and the
+		 * driver needs a PHY, so these links don't probe until it is.
+		 * TODO: which link each husky sensor uses, and its lanes and
+		 * D-PHY/C-PHY mode, are not in the GPL DT.
+		 * TODO: pd_ispfe (PMU 0x15462480, SMC 0x1c010204) is not
+		 * described; these nodes rely on the bootloader leaving it on,
+		 * unverified on zuma.
+		 * TODO: the INT rail (vs INTCAM) and the ISP-FE NOC clock
+		 * (UMUX_CLKCMU_ISPFE, no clock id yet) are unverified.
+		 * No iommus: like gs201, the links write through the System MMU
+		 * as the bootloader leaves it, from a board's contiguous
+		 * memory-region. sysmmu_ispfe_s0/s1/s2 (v9) are at 0x1c110000,
+		 * 0x1c150000 and 0x1c190000, the S2MPUs at 0x1c140000,
+		 * 0x1c180000 and 0x1c1c0000. TODO: whether the bootloader leaves
+		 * them in bypass (or allow-all) on zuma is unknown.
+		 */
+		csis0: csis@1c040000 {
+			compatible = "google,zuma-csis";
+			reg = <0x1c040000 0x1000>, <0x1c320000 0x2000>;
+			reg-names = "link", "core";
+			interrupts = <GIC_SPI 467 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 479 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "link", "core";
+			clocks = <&acpm_ipc ZUMA_CLK_ACPM_DVFS_INT>;
+			clock-names = "int";
+			google,csis-link = <0>;
+			status = "disabled";
+
+			/* TODO: the board adds the endpoint (remote-endpoint, data-lanes). */
+			port {
+			};
+		};
+
+		csis1: csis@1c050000 {
+			compatible = "google,zuma-csis";
+			reg = <0x1c050000 0x1000>, <0x1c320000 0x2000>;
+			reg-names = "link", "core";
+			interrupts = <GIC_SPI 468 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 479 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "link", "core";
+			clocks = <&acpm_ipc ZUMA_CLK_ACPM_DVFS_INT>;
+			clock-names = "int";
+			google,csis-link = <1>;
+			status = "disabled";
+
+			/* TODO: the board adds the endpoint (remote-endpoint, data-lanes). */
+			port {
+			};
+		};
+
+		csis2: csis@1c060000 {
+			compatible = "google,zuma-csis";
+			reg = <0x1c060000 0x1000>, <0x1c320000 0x2000>;
+			reg-names = "link", "core";
+			interrupts = <GIC_SPI 469 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 479 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "link", "core";
+			clocks = <&acpm_ipc ZUMA_CLK_ACPM_DVFS_INT>;
+			clock-names = "int";
+			google,csis-link = <2>;
+			status = "disabled";
+
+			/* TODO: the board adds the endpoint (remote-endpoint, data-lanes). */
+			port {
+			};
+		};
+
+		csis4: csis@1c080000 {
+			compatible = "google,zuma-csis";
+			reg = <0x1c080000 0x1000>, <0x1c320000 0x2000>;
+			reg-names = "link", "core";
+			interrupts = <GIC_SPI 471 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 479 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "link", "core";
+			clocks = <&acpm_ipc ZUMA_CLK_ACPM_DVFS_INT>;
+			clock-names = "int";
+			google,csis-link = <4>;
+			status = "disabled";
+
+			/* TODO: the board adds the endpoint (remote-endpoint, data-lanes). */
+			port {
+			};
+		};
+
+		csis6: csis@1c0a0000 {
+			compatible = "google,zuma-csis";
+			reg = <0x1c0a0000 0x1000>, <0x1c320000 0x2000>;
+			reg-names = "link", "core";
+			interrupts = <GIC_SPI 473 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 479 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "link", "core";
+			clocks = <&acpm_ipc ZUMA_CLK_ACPM_DVFS_INT>;
+			clock-names = "int";
+			google,csis-link = <6>;
+			status = "disabled";
+
+			/* TODO: the board adds the endpoint (remote-endpoint, data-lanes). */
+			port {
+			};
+		};
+
+		/*
+		 * TODO: MIPI DC-PHY receiver at 0x1c100000, nine slaves at
+		 * 0x1c101200-0x1c103c00 (Google's zuma-isp.dtsi). Not described
+		 * yet: its firmware-name, resets, PMU offset and link-to-slave
+		 * map are unknown, and no link uses it.
+		 */
+
 		/* The bootloader leaves G3D powered; there's no power domain yet. */
 		cmu_g3d: clock-controller@1ee00000 {
 			compatible = "google,zuma-cmu-g3d";
