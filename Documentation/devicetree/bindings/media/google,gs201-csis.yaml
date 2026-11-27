@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/media/google,gs201-csis.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Google gs201 and zumapro CSIS camera receiver link and CSIS WDMA
+title: Google gs201, zuma and zumapro CSIS camera receiver link and CSIS WDMA
 
 maintainers:
   - Derek Ross <derekross@gmail.com>
@@ -15,11 +15,17 @@ description:
   memory. One node describes one link and the WDMA context it feeds.
   zumapro (Tensor G4) has the same receiver link in its ISP front end, with
   twelve link contexts; its DMA path is different and not described here.
+  zuma (Tensor G3) has twelve link contexts in its ISP front end and the
+  CSIS core's aggregate and image logical channel interrupt registers at
+  zumapro's offsets; the rest of its link and core is not verified
+  against zumapro. Its link-to-PHY map is not known yet, so phys is
+  optional there.
 
 properties:
   compatible:
     enum:
       - google,gs201-csis
+      - google,zuma-csis
       - google,zumapro-csis
 
   reg:
@@ -39,9 +45,11 @@ properties:
     maxItems: 2
 
   clocks:
+    minItems: 1
     maxItems: 2
 
   clock-names:
+    minItems: 1
     maxItems: 2
 
   phys:
@@ -74,8 +82,8 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     maximum: 6
     description:
-      zumapro only. The CSIS core's image logical channel the link writes
-      its frames through; defaults to 0.
+      zuma and zumapro only. The CSIS core's image logical channel the
+      link writes its frames through; defaults to 0.
 
   google,lrte-packet-delimiters:
     type: boolean
@@ -125,7 +133,6 @@ required:
   - reg-names
   - interrupts
   - interrupt-names
-  - phys
   - google,csis-link
   - port
 
@@ -198,16 +205,37 @@ allOf:
             - const: link
             - const: core
         clocks:
+          minItems: 1
           items:
             - description: the INT DVFS domain, the ISP front end clock's rail
             - description: the ISP front end's NOC clock
         clock-names:
+          minItems: 1
           items:
             - const: int
             - const: fe
         google,wdma-context: false
         google,csis-sysreg: false
         google,ebuf: false
+  - if:
+      properties:
+        compatible:
+          const: google,zumapro-csis
+    then:
+      properties:
+        clocks:
+          minItems: 2
+        clock-names:
+          minItems: 2
+  - if:
+      properties:
+        compatible:
+          enum:
+            - google,gs201-csis
+            - google,zumapro-csis
+    then:
+      required:
+        - phys
 
 additionalProperties: false
 
