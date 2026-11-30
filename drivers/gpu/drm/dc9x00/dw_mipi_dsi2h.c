@@ -105,6 +105,45 @@ static int dw_dsi2h_wait_cri_idle(struct dw_dsi2h *ctx)
 	return ret;
 }
 
+static int dw_dsi2h_recover_cri(struct dw_dsi2h *ctx)
+{
+	u32 sts, phy_sts = 0;
+
+	/* Release any CRI hold first and re-check idle before bouncing mode. */
+	writel(0, ctx->regs + DSI2H_CRI_TX_CTRL);
+	if (!readl_poll_timeout(ctx->regs + DSI2H_CORE_STATUS, sts,
+				!(sts & DSI2H_CORE_CRI_BUSY),
+				DSI2H_POLL_INTERVAL_US, 5000))
+		return 0;
+
+	/* Bounce DATA_STREAM -> IDLE -> DATA_STREAM to clear stuck CRI FSM. */
+	if (!dw_dsi2h_set_op_mode(ctx, DSI2H_MODE_IDLE) &&
+	    !dw_dsi2h_set_op_mode(ctx, DSI2H_MODE_DATA_STREAM) &&
+	    !(readl(ctx->regs + DSI2H_CORE_STATUS) & DSI2H_CORE_CRI_BUSY)) {
+		dev_warn(ctx->dev, "DSI2H recovered stuck CRI via IDLE bounce\n");
+		return 0;
+	}
+
+	/* Fallback: pulse PWR_UP=0->1 to reset the DSI2H core state machine. */
+	writel(0, ctx->regs + DSI2H_PWR_UP);
+	readl(ctx->regs + DSI2H_PWR_UP);
+	usleep_range(10, 20);
+	writel(1, ctx->regs + DSI2H_PWR_UP);
+
+	readl_poll_timeout(ctx->regs + DSI2H_PHY_STATUS, phy_sts,
+			   (phy_sts & DSI2H_PHY_STOPSTATE_ALL) == DSI2H_PHY_STOPSTATE_ALL,
+			   DSI2H_POLL_INTERVAL_US, 10000);
+
+	if (dw_dsi2h_set_op_mode(ctx, DSI2H_MODE_DATA_STREAM))
+		return -ETIMEDOUT;
+
+	if (readl(ctx->regs + DSI2H_CORE_STATUS) & DSI2H_CORE_CRI_BUSY)
+		return -ETIMEDOUT;
+
+	dev_warn(ctx->dev, "DSI2H recovered stuck CRI via PWR_UP pulse\n");
+	return 0;
+}
+
 static ssize_t dw_dsi2h_cri_read(struct dw_dsi2h *ctx, const struct mipi_dsi_msg *msg)
 {
 	u32 sts, hdr, word;
@@ -169,14 +208,65 @@ static ssize_t dw_dsi2h_cri_read(struct dw_dsi2h *ctx, const struct mipi_dsi_msg
 	return rcv;
 }
 
+static ssize_t dw_dsi2h_cri_submit(struct dw_dsi2h *ctx,
+				   const struct mipi_dsi_msg *msg,
+				   const struct mipi_dsi_packet *pkt)
+{
+	const u8 *tx = pkt->payload;
+	size_t len = pkt->payload_length;
+	u32 word;
+	ssize_t ret;
+
+	if (msg->rx_len) {
+		word = MIPI_DSI_SET_MAXIMUM_RETURN_PACKET_SIZE |
+		       ((msg->rx_len & 0xff) << 8) |
+		       (((msg->rx_len >> 8) & 0xff) << 16);
+		if (msg->flags & MIPI_DSI_MSG_USE_LPM)
+			word |= DSI2H_CRI_TX_MODE_LP;
+		writel(word, ctx->regs + DSI2H_CRI_TX_HDR);
+	}
+
+	while (len) {
+		size_t chunk = min_t(size_t, len, 4);
+
+		word = 0;
+		memcpy(&word, tx, chunk);
+		writel(word, ctx->regs + DSI2H_CRI_TX_PLD);
+		tx += chunk;
+		len -= chunk;
+	}
+
+	word = (u32)pkt->header[0] | ((u32)pkt->header[1] << 8) |
+	       ((u32)pkt->header[2] << 16);
+	if (msg->flags & MIPI_DSI_MSG_USE_LPM)
+		word |= DSI2H_CRI_TX_MODE_LP;
+	if (msg->rx_len)
+		word |= DSI2H_CRI_HDR_RD;
+	if (mipi_dsi_packet_format_is_long(msg->type))
+		word |= DSI2H_CRI_HDR_LONG;
+
+	writel(word, ctx->regs + DSI2H_CRI_TX_HDR);
+
+	if (msg->rx_len) {
+		ret = dw_dsi2h_cri_read(ctx, msg);
+		if (ret < 0)
+			dw_dsi2h_recover_cri(ctx);
+		else if (dw_dsi2h_wait_cri_idle(ctx))
+			dw_dsi2h_recover_cri(ctx);
+		return ret;
+	}
+
+	ret = dw_dsi2h_wait_cri_idle(ctx);
+	if (!ret)
+		return msg->tx_len;
+	return ret;
+}
+
 static ssize_t dw_dsi2h_host_transfer(struct mipi_dsi_host *host,
 				      const struct mipi_dsi_msg *msg)
 {
 	struct dw_dsi2h *ctx = host_to_dsi2h(host);
 	struct mipi_dsi_packet pkt;
-	const u8 *tx;
-	size_t len;
-	u32 word;
 	ssize_t ret;
 
 	if (!msg->tx_buf && msg->tx_len)
@@ -195,48 +285,15 @@ static ssize_t dw_dsi2h_host_transfer(struct mipi_dsi_host *host,
 	}
 
 	ret = dw_dsi2h_wait_cri_idle(ctx);
-	if (ret)
-		goto out_unlock;
-
-	if (msg->rx_len) {
-		word = MIPI_DSI_SET_MAXIMUM_RETURN_PACKET_SIZE |
-		       ((msg->rx_len & 0xff) << 8) |
-		       (((msg->rx_len >> 8) & 0xff) << 16);
-		if (msg->flags & MIPI_DSI_MSG_USE_LPM)
-			word |= DSI2H_CRI_TX_MODE_LP;
-		writel(word, ctx->regs + DSI2H_CRI_TX_HDR);
+	if (ret) {
+		ret = dw_dsi2h_recover_cri(ctx);
+		if (ret)
+			goto out_unlock;
 	}
 
-	tx = pkt.payload;
-	len = pkt.payload_length;
-	while (len) {
-		size_t chunk = min_t(size_t, len, 4);
-
-		word = 0;
-		memcpy(&word, tx, chunk);
-		writel(word, ctx->regs + DSI2H_CRI_TX_PLD);
-		tx += chunk;
-		len -= chunk;
-	}
-
-	word = (u32)pkt.header[0] | ((u32)pkt.header[1] << 8) |
-	       ((u32)pkt.header[2] << 16);
-	if (msg->flags & MIPI_DSI_MSG_USE_LPM)
-		word |= DSI2H_CRI_TX_MODE_LP;
-	if (msg->rx_len)
-		word |= DSI2H_CRI_HDR_RD;
-	if (mipi_dsi_packet_format_is_long(msg->type))
-		word |= DSI2H_CRI_HDR_LONG;
-
-	writel(word, ctx->regs + DSI2H_CRI_TX_HDR);
-
-	if (msg->rx_len) {
-		ret = dw_dsi2h_cri_read(ctx, msg);
-	} else {
-		ret = dw_dsi2h_wait_cri_idle(ctx);
-		if (!ret)
-			ret = msg->tx_len;
-	}
+	ret = dw_dsi2h_cri_submit(ctx, msg, &pkt);
+	if (ret == -ETIMEDOUT && !msg->rx_len && !dw_dsi2h_recover_cri(ctx))
+		ret = dw_dsi2h_cri_submit(ctx, msg, &pkt);
 
 out_unlock:
 	mutex_unlock(&ctx->lock);
@@ -295,7 +352,7 @@ static void dw_dsi2h_program_regs(struct dw_dsi2h *ctx)
 	writel(0, ctx->regs + DSI2H_PWR_UP);
 	readl(ctx->regs + DSI2H_PWR_UP);
 	udelay(1);
-	writel(DSI2H_MODE_IDLE, ctx->regs + DSI2H_MODE_CTRL);
+	writel(DSI2H_MODE_RESET, ctx->regs + DSI2H_MODE_CTRL);
 	writel(0, ctx->regs + DSI2H_CRI_TX_CTRL);
 
 	writel(0x0, ctx->regs + DSI2H_TO_HSTX_CFG);

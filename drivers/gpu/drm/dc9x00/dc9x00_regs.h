@@ -225,8 +225,8 @@
 #define DSI2H_SOFT_RESET			0x0010
 #define DSI2H_INT_ST_MAIN			0x0014
 #define DSI2H_MODE_CTRL				0x0018
-#define   DSI2H_MODE_IDLE			0
-#define   DSI2H_MODE_AUTOCALC			1
+#define   DSI2H_MODE_RESET			0
+#define   DSI2H_MODE_IDLE			1
 #define   DSI2H_MODE_CMD			2
 #define   DSI2H_MODE_VIDEO			3
 #define   DSI2H_MODE_DATA_STREAM		4
