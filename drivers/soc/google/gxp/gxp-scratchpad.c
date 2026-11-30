@@ -18,6 +18,7 @@
 #include <linux/highmem.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
+#include <linux/iommu-dma.h>
 #include <linux/ioport.h>
 #include <linux/limits.h>
 #include <linux/minmax.h>
@@ -402,6 +403,7 @@ static void gxp_free_fallback_pages(struct page **pages, unsigned int nr_pages,
 }
 
 static int gxp_alloc_unzeroed_pages(size_t size, gfp_t gfp_flags,
+				    bool allow_discontig,
 				    const struct gxp_logic_range *phys_prot,
 				    size_t nr_phys_prot,
 				    struct page ***pages_out,
@@ -447,6 +449,11 @@ static int gxp_alloc_unzeroed_pages(size_t size, gfp_t gfp_flags,
 		return 0;
 	}
 
+	if (!allow_discontig) {
+		kfree(pages);
+		return -ENOMEM;
+	}
+
 	for (i = 0; i < nr_pages; i++) {
 		struct page *p = alloc_page(gfp_flags);
 
@@ -473,6 +480,7 @@ static int gxp_alloc_unzeroed_pages(size_t size, gfp_t gfp_flags,
 static int gxp_check_dma_mask_readonly(struct device *dev,
 				       const struct gxp_scratchpad_config *cfg,
 				       u64 alloc_size,
+				       bool iommu_dma,
 				       gfp_t *gfp_dma32_out,
 				       u64 *dma_mask_out)
 {
@@ -503,7 +511,7 @@ static int gxp_check_dma_mask_readonly(struct device *dev,
 			return -EINVAL;
 	}
 
-	*gfp_dma32_out = (!device_iommu_mapped(dev) && dev_mask <= U32_MAX) ?
+	*gfp_dma32_out = (!iommu_dma && dev_mask <= U32_MAX) ?
 			 GFP_DMA32 : 0;
 	*dma_mask_out = dev_mask;
 	return 0;
@@ -538,9 +546,11 @@ static int gxp_scratchpad_init_locked(struct device *dev,
 	struct gxp_logic_range *iova_prot = NULL;
 	struct gxp_scratchpad_policy pol = { };
 	struct gxp_scratchpad_plan plan = { };
+	struct iommu_domain *dom = NULL;
 	struct page **pages = NULL;
 	unsigned int nr_pages = 0;
 	bool contiguous_alloc = false;
+	bool iommu_dma = false;
 	size_t nr_phys_prot = 0;
 	size_t nr_iova_prot = 0;
 	dma_addr_t dma_handle = 0;
@@ -662,8 +672,19 @@ static int gxp_scratchpad_init_locked(struct device *dev,
 		goto out_free_prot;
 	}
 
-	rc = gxp_check_dma_mask_readonly(dev, cfg, plan.size, &gfp_dma32,
-					 &dev_dma_mask);
+	dom = iommu_get_domain_for_dev(dev);
+	iommu_dma = use_dma_iommu(dev);
+	if (iommu_dma && (!dom || !iommu_is_dma_domain(dom))) {
+		rc = -EINVAL;
+		goto out_free_prot;
+	}
+	if (!iommu_dma && get_dma_ops(dev)) {
+		rc = -EOPNOTSUPP;
+		goto out_free_prot;
+	}
+
+	rc = gxp_check_dma_mask_readonly(dev, cfg, plan.size, iommu_dma,
+					 &gfp_dma32, &dev_dma_mask);
 	if (rc) {
 		dev_err(dev, "invalid DMA mask for fallback (%d)\n", rc);
 		goto out_free_prot;
@@ -671,8 +692,8 @@ static int gxp_scratchpad_init_locked(struct device *dev,
 
 	rc = gxp_alloc_unzeroed_pages((size_t)plan.size,
 				      GFP_KERNEL | __GFP_NOWARN | gfp_dma32,
-				      phys_prot, nr_phys_prot, &pages,
-				      &nr_pages, &contiguous_alloc);
+				      iommu_dma, phys_prot, nr_phys_prot,
+				      &pages, &nr_pages, &contiguous_alloc);
 	if (rc)
 		goto out_free_prot;
 
@@ -697,7 +718,6 @@ static int gxp_scratchpad_init_locked(struct device *dev,
 		unsigned int max_seg = dma_get_max_seg_size(dev);
 		dma_addr_t expected_dma = 0;
 		size_t total_dma_len = 0;
-		bool iommu_mapped = device_iommu_mapped(dev);
 
 		rc = sg_alloc_table_from_pages_segment(&region->sgt, pages,
 						       nr_pages, 0,
@@ -715,11 +735,11 @@ static int gxp_scratchpad_init_locked(struct device *dev,
 		}
 
 		if (!region->sgt.nents ||
-		    (!iommu_mapped && !contiguous_alloc)) {
+		    (!iommu_dma && !contiguous_alloc)) {
 			rc = -EINVAL;
 			goto out_unmap_dma;
 		}
-		if (!iommu_mapped && max_seg >= plan.size &&
+		if (!iommu_dma && max_seg >= plan.size &&
 		    region->sgt.nents != 1) {
 			rc = -EINVAL;
 			goto out_unmap_dma;
@@ -764,8 +784,8 @@ static int gxp_scratchpad_init_locked(struct device *dev,
 			goto out_unmap_dma;
 		}
 
-		/* Reject SWIOTLB bounce buffering with or without an IOMMU. */
-		if (!iommu_mapped) {
+		/* Reject SWIOTLB bounce buffering on both direct/passthrough and iommu-dma. */
+		if (!iommu_dma) {
 			size_t off = 0;
 
 			for_each_sgtable_dma_sg(&region->sgt, sg, sgi) {
@@ -794,13 +814,8 @@ static int gxp_scratchpad_init_locked(struct device *dev,
 				off = end_off;
 			}
 		} else {
-			struct iommu_domain *dom = iommu_get_domain_for_dev(dev);
 			unsigned int p;
 
-			if (!dom) {
-				rc = -EINVAL;
-				goto out_unmap_dma;
-			}
 			for (p = 0; p < nr_pages; p++) {
 				dma_addr_t page_iova = dma_handle +
 					((dma_addr_t)p << PAGE_SHIFT);
@@ -863,6 +878,9 @@ EXPORT_SYMBOL_GPL(gxp_scratchpad_init);
 
 static void gxp_sync_for_device_locked(struct gxp_scratchpad_region *region)
 {
+	if (!region->cpu_owned)
+		return;
+
 	if (region->source == GXP_SCRATCHPAD_SOURCE_DMA &&
 	    region->dev && region->sgt.sgl) {
 		if (region->vaddr && region->size <= INT_MAX)
@@ -883,11 +901,11 @@ int gxp_scratchpad_acquire(struct gxp_scratchpad_region *region, u64 *gen_out)
 
 	*gen_out = 0;
 	mutex_lock(&gxp_scratchpad_lifecycle_lock);
-	if (region->closing || atomic_read(&region->active_users) > 0 ||
-	    atomic_read(&region->dma_inflight) > 0) {
-		rc = -EBUSY;
-	} else if (!region->active || !region->generation) {
+	if (!region->active || !region->generation) {
 		rc = -ENODEV;
+	} else if (region->closing || atomic_read(&region->active_users) > 0 ||
+		   atomic_read(&region->dma_inflight) > 0) {
+		rc = -EBUSY;
 	} else {
 		atomic_inc(&region->active_users);
 		*gen_out = region->generation;
@@ -923,14 +941,14 @@ int gxp_scratchpad_dma_begin(struct gxp_scratchpad_region *region, u64 gen)
 		return -EINVAL;
 
 	mutex_lock(&gxp_scratchpad_lifecycle_lock);
-	if (region->closing || region->cpu_owned)
-		rc = -EBUSY;
-	else if (!region->active || !region->generation)
+	if (!region->active || !region->generation)
 		rc = -ENODEV;
 	else if (region->generation != gen)
 		rc = -ESTALE;
 	else if (atomic_read(&region->active_users) <= 0)
 		rc = -EINVAL;
+	else if (region->closing || region->cpu_owned)
+		rc = -EBUSY;
 	else
 		atomic_inc(&region->dma_inflight);
 	mutex_unlock(&gxp_scratchpad_lifecycle_lock);
@@ -962,15 +980,14 @@ int gxp_scratchpad_sync_for_cpu(struct gxp_scratchpad_region *region, u64 gen)
 		return -EINVAL;
 
 	mutex_lock(&gxp_scratchpad_lifecycle_lock);
-	if (region->closing) {
-		rc = -EBUSY;
-	} else if (!region->active || !region->generation) {
+	if (!region->active || !region->generation) {
 		rc = -ENODEV;
 	} else if (region->generation != gen) {
 		rc = -ESTALE;
 	} else if (atomic_read(&region->active_users) <= 0) {
 		rc = -EINVAL;
-	} else if (atomic_read(&region->dma_inflight) > 0) {
+	} else if (region->closing || region->cpu_owned ||
+		   atomic_read(&region->dma_inflight) > 0) {
 		rc = -EBUSY;
 	} else {
 		if (region->source == GXP_SCRATCHPAD_SOURCE_DMA &&

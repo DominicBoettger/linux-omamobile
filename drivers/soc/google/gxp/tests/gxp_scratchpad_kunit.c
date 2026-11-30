@@ -183,18 +183,25 @@ static void gxp_kunit_test_strict_mode_generation_and_borrow(struct kunit *test)
 	/* Acquire is exclusive single-owner. */
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_acquire(&region, &gen), -EBUSY);
 
-	/* CPU ownership blocks DMA, and closing still permits handback sync. */
+	/* CPU ownership blocks DMA & repeat sync_for_cpu; closing allows handback. */
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 42), 0);
 	KUNIT_EXPECT_TRUE(test, region.cpu_owned);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 42), -EBUSY);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 41), -ESTALE);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 41), -ESTALE);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 42), -EBUSY);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_exit_generation(&region, 41), -ESTALE);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_exit_generation(&region, 42), -EBUSY);
 	KUNIT_EXPECT_TRUE(test, region.closing);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_acquire(&region, &gen), -EBUSY);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 41), -ESTALE);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 41), -ESTALE);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 42), -EBUSY);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 42), -EBUSY);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_device(&region, 42), 0);
 	KUNIT_EXPECT_FALSE(test, region.cpu_owned);
+	/* Repeated sync_for_device while already device-owned is a no-op. */
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_device(&region, 42), 0);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 42), -EBUSY);
 
 	gxp_scratchpad_release(&region, 42);
@@ -203,7 +210,7 @@ static void gxp_kunit_test_strict_mode_generation_and_borrow(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, region.closing);
 	KUNIT_EXPECT_EQ(test, region.generation, 0ULL);
 
-	/* Second generation: release while DMA inflight blocks new acquire. */
+	/* Second generation: unborrowed dma_begin/sync_for_cpu while closing -> -EINVAL. */
 	region.active = true;
 	region.generation = 43;
 	region.size = 0x1000;
@@ -211,14 +218,18 @@ static void gxp_kunit_test_strict_mode_generation_and_borrow(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gen, 43ULL);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 43), 0);
 	KUNIT_EXPECT_TRUE(test, region.cpu_owned);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 43), -EBUSY);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 41), -ESTALE);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 43), -EBUSY);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_device(&region, 43), 0);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_device(&region, 43), 0);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 43), 0);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 43), -EBUSY);
-	gxp_scratchpad_release(&region, 43);
-	KUNIT_EXPECT_EQ(test, gxp_scratchpad_acquire(&region, &gen), -EBUSY);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_exit_generation(&region, 43), -EBUSY);
+	gxp_scratchpad_release(&region, 43);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 43), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 43), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_acquire(&region, &gen), -EBUSY);
 	gxp_scratchpad_dma_end(&region, 43);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_exit_generation(&region, 43), 0);
 

@@ -25,13 +25,21 @@
  *   buddy pages.
  * - Non-coherent page-array buffers (GXP_SCRATCHPAD_SOURCE_DMA) require active
  *   borrowers to bracket CPU accesses with gxp_scratchpad_sync_for_cpu()
- *   (sets @cpu_owned) and gxp_scratchpad_sync_for_device() (permitted even while
- *   @closing so borrowers can hand ownership back before release()).
+ *   (sets @cpu_owned; repeated sync_for_cpu() while @cpu_owned returns -EBUSY)
+ *   and gxp_scratchpad_sync_for_device() (permitted even while @closing so
+ *   borrowers can hand ownership back before release(); repeated
+ *   sync_for_device() while !@cpu_owned is a safe no-op).
  * - Concurrent/retryable teardown MUST use
  *   gxp_scratchpad_exit_generation(region, gen), which latches @closing so new
- *   acquire()/dma_begin()/sync calls fail with -EBUSY and ignores stale
+ *   acquire()/dma_begin()/sync_for_cpu() calls fail with -EBUSY
+ *   (sync_for_device() remains permitted while @closing) and ignores stale
  *   generations (-ESTALE). Unversioned gxp_scratchpad_exit(region) is valid
  *   only for externally serialized single-shot teardown.
+ * - Driver unbind/remove() paths MUST drain all active borrowers and inflight
+ *   DMA completions and retry gxp_scratchpad_exit_generation() /
+ *   gxp_scratchpad_exit() until 0 is returned before remove() completes
+ *   (get_device(dev) preserves struct device lifetime only, not post-unbind
+ *   DMA/IOMMU configuration).
  *
  * Copyright (C) 2026 FreeSilicon Contributors
  */

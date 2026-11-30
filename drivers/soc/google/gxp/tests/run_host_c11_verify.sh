@@ -193,10 +193,10 @@ static int host_sim_acquire(struct host_sim_region *reg, uint64_t *gen_out)
 		return -EINVAL;
 	*gen_out = 0;
 	pthread_mutex_lock(&reg->lock);
-	if (reg->closing || reg->active_users > 0 || reg->dma_inflight > 0) {
-		rc = -EBUSY;
-	} else if (!reg->active || !reg->generation) {
+	if (!reg->active || !reg->generation) {
 		rc = -ENODEV;
+	} else if (reg->closing || reg->active_users > 0 || reg->dma_inflight > 0) {
+		rc = -EBUSY;
 	} else {
 		reg->active_users++;
 		*gen_out = reg->generation;
@@ -222,14 +222,14 @@ static int host_sim_dma_begin(struct host_sim_region *reg, uint64_t gen)
 	if (!reg || !gen || !reg->lock_init)
 		return -EINVAL;
 	pthread_mutex_lock(&reg->lock);
-	if (reg->closing || reg->cpu_owned)
-		rc = -EBUSY;
-	else if (!reg->active || !reg->generation)
+	if (!reg->active || !reg->generation)
 		rc = -ENODEV;
 	else if (reg->generation != gen)
 		rc = -ESTALE;
 	else if (reg->active_users <= 0)
 		rc = -EINVAL;
+	else if (reg->closing || reg->cpu_owned)
+		rc = -EBUSY;
 	else
 		reg->dma_inflight++;
 	pthread_mutex_unlock(&reg->lock);
@@ -252,15 +252,13 @@ static int host_sim_sync_for_cpu(struct host_sim_region *reg, uint64_t gen)
 	if (!reg || !gen || !reg->lock_init)
 		return -EINVAL;
 	pthread_mutex_lock(&reg->lock);
-	if (reg->closing)
-		rc = -EBUSY;
-	else if (!reg->active || !reg->generation)
+	if (!reg->active || !reg->generation)
 		rc = -ENODEV;
 	else if (reg->generation != gen)
 		rc = -ESTALE;
 	else if (reg->active_users <= 0)
 		rc = -EINVAL;
-	else if (reg->dma_inflight > 0)
+	else if (reg->closing || reg->cpu_owned || reg->dma_inflight > 0)
 		rc = -EBUSY;
 	else
 		reg->cpu_owned = true;
@@ -283,7 +281,7 @@ static int host_sim_sync_for_device(struct host_sim_region *reg, uint64_t gen)
 		rc = -EINVAL;
 	else if (reg->dma_inflight > 0)
 		rc = -EBUSY;
-	else
+	else if (reg->cpu_owned)
 		reg->cpu_owned = false;
 	pthread_mutex_unlock(&reg->lock);
 	return rc;
@@ -374,25 +372,33 @@ static void test_dt_present_rmem_and_cells(void)
 	/* Acquire is exclusive single-owner. */
 	assert(host_sim_acquire(&reg, &gen2) == -EBUSY && gen2 == 0);
 	assert(host_sim_sync_for_cpu(&reg, gen1) == 0 && reg.cpu_owned);
+	assert(host_sim_sync_for_cpu(&reg, gen1) == -EBUSY);
+	assert(host_sim_dma_begin(&reg, gen1 + 99) == -ESTALE);
+	assert(host_sim_sync_for_cpu(&reg, gen1 + 99) == -ESTALE);
 	assert(host_sim_dma_begin(&reg, gen1) == -EBUSY);
 	assert(host_sim_exit_generation(&reg, gen1) == -EBUSY);
 	/* Closing blocks sync_for_cpu/acquire/dma_begin, allows sync_for_device handback. */
 	assert(host_sim_acquire(&reg, &gen2) == -EBUSY && gen2 == 0);
+	assert(host_sim_dma_begin(&reg, gen1 + 99) == -ESTALE);
+	assert(host_sim_sync_for_cpu(&reg, gen1 + 99) == -ESTALE);
 	assert(host_sim_dma_begin(&reg, gen1) == -EBUSY);
 	assert(host_sim_sync_for_cpu(&reg, gen1) == -EBUSY);
 	assert(host_sim_sync_for_device(&reg, gen1) == 0 && !reg.cpu_owned);
+	assert(host_sim_sync_for_device(&reg, gen1) == 0);
 	assert(host_sim_exit_generation(&reg, gen1 + 99) == -ESTALE);
 	host_sim_release(&reg, gen1);
 	assert(host_sim_exit_generation(&reg, gen1) == 0);
 
-	/* Re-init obtains strictly monotonic generation; dma_inflight blocks acquire. */
+	/* Re-init: closing + unborrowed -> -EINVAL before -EBUSY, dma_inflight blocks acquire. */
 	assert(host_sim_init(&pol, 0, 0, 0, 0, ~0ULL, NULL, 0, &reg) == 0);
 	assert(host_sim_acquire(&reg, &gen2) == 0 && gen2 > gen1);
 	assert(host_sim_dma_begin(&reg, gen2) == 0);
 	assert(host_sim_exit_generation(&reg, gen1) == -ESTALE);
-	host_sim_release(&reg, gen2);
-	assert(host_sim_acquire(&reg, &gen1) == -EBUSY);
 	assert(host_sim_exit_generation(&reg, gen2) == -EBUSY);
+	host_sim_release(&reg, gen2);
+	assert(host_sim_dma_begin(&reg, gen2) == -EINVAL);
+	assert(host_sim_sync_for_cpu(&reg, gen2) == -EINVAL);
+	assert(host_sim_acquire(&reg, &gen1) == -EBUSY);
 	host_sim_dma_end(&reg, gen2);
 	assert(host_sim_exit_generation(&reg, gen2) == 0);
 	assert(atomic_load(&g_live_allocs) == 0);
