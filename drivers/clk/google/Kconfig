@@ -7,3 +7,13 @@ config GOOGLE_CPM_CLK
 	help
 	  Enables configuration of Google Tensor G5 (Laguna) LPCM clocks via
 	  the Central Power Manager (CPM) over the common clock framework.
+
+config GOOGLE_LGA_GPU_PF_STATE
+	tristate "Google Laguna GPU PFSM clock provider"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on GOOGLE_MBA_CPM_INTERFACE
+	help
+	  Enables the Google Tensor G5 (Laguna) GPU PFSM clock and fabric
+	  vote provider backed by CPM power-block OPP discovery.
+	  This driver registers a common clock provider for the GPU PF-state
+	  controller and exports dynamic OPP population for GPU devfreq.
