@@ -64,6 +64,7 @@ struct laguna_panel {
 	struct regulator *vddi;
 	struct regulator *vddd;
 	bool prepared;
+	bool rails_enabled;
 };
 
 static inline struct laguna_panel *to_laguna_panel(struct drm_panel *panel)
@@ -349,6 +350,20 @@ static void laguna_panel_rgea_prepare(struct laguna_panel *ctx)
 	laguna_panel_dcs_send(dsi, normal_cmd, sizeof(normal_cmd));
 }
 
+static void laguna_panel_disable_rails(struct laguna_panel *ctx)
+{
+	if (!ctx->rails_enabled)
+		return;
+
+	if (ctx->vddd)
+		regulator_disable(ctx->vddd);
+	if (ctx->vci)
+		regulator_disable(ctx->vci);
+	if (ctx->vddi)
+		regulator_disable(ctx->vddi);
+	ctx->rails_enabled = false;
+}
+
 static int laguna_panel_prepare(struct drm_panel *panel)
 {
 	struct laguna_panel *ctx = to_laguna_panel(panel);
@@ -359,24 +374,27 @@ static int laguna_panel_prepare(struct drm_panel *panel)
 	if (ctx->prepared)
 		return 0;
 
-	if (ctx->vddi) {
-		ret = regulator_enable(ctx->vddi);
-		if (ret)
-			return ret;
-	}
-	if (ctx->vci) {
-		ret = regulator_enable(ctx->vci);
-		if (ret)
-			goto err_vddi;
-		if (do_reset)
-			usleep_range(10000, 11000);
-	}
-	if (ctx->vddd) {
-		ret = regulator_enable(ctx->vddd);
-		if (ret)
-			goto err_vci;
-		if (do_reset)
-			usleep_range(10000, 11000);
+	if (!ctx->rails_enabled) {
+		if (ctx->vddi) {
+			ret = regulator_enable(ctx->vddi);
+			if (ret)
+				return ret;
+		}
+		if (ctx->vci) {
+			ret = regulator_enable(ctx->vci);
+			if (ret)
+				goto err_vddi;
+			if (do_reset)
+				usleep_range(10000, 11000);
+		}
+		if (ctx->vddd) {
+			ret = regulator_enable(ctx->vddd);
+			if (ret)
+				goto err_vci;
+			if (do_reset)
+				usleep_range(10000, 11000);
+		}
+		ctx->rails_enabled = true;
 	}
 
 	if (ctx->reset_gpio) {
@@ -450,19 +468,21 @@ static int laguna_panel_unprepare(struct drm_panel *panel)
 
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 	mipi_dsi_dcs_enter_sleep_mode(ctx->dsi);
-	msleep(20);
+	msleep(120);
 
-	if (do_reset && ctx->reset_gpio) {
-		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-		usleep_range(1000, 1100);
+	/*
+	 * Handoff-only panels (e.g. google-mtea) rely on ABL-calibrated DDIC
+	 * state and have no cold-init DCS sequence. Keep panel rails powered
+	 * in MIPI SLPIN sleep so DPMS/idle wake recovers cleanly without a
+	 * full reset.
+	 */
+	if (do_reset) {
+		if (ctx->reset_gpio) {
+			gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+			usleep_range(1000, 1100);
+		}
+		laguna_panel_disable_rails(ctx);
 	}
-
-	if (ctx->vddd)
-		regulator_disable(ctx->vddd);
-	if (ctx->vci)
-		regulator_disable(ctx->vci);
-	if (ctx->vddi)
-		regulator_disable(ctx->vddi);
 
 	ctx->prepared = false;
 	return 0;
@@ -847,6 +867,7 @@ static void laguna_panel_remove(struct mipi_dsi_device *dsi)
 
 	mipi_dsi_detach(dsi);
 	drm_panel_remove(&ctx->panel);
+	laguna_panel_disable_rails(ctx);
 }
 
 static const struct of_device_id laguna_panel_of_match[] = {

@@ -173,14 +173,16 @@ static void dc9x00_commit_watchdog_fn(struct timer_list *t)
 					  DC9X00_SH_OUTPUT_CURRENT_COORD(pipe->id));
 
 			dev_warn_ratelimited(priv->dev,
-					     "DC9x00 pipe%u watchdog (fe0=%#x be0=%#x be1=%#x coord=%#x req=%#x rev=%#x)\n",
+					     "DC9x00 pipe%u watchdog (id=%#x fe0=%#x be0=%#x be1=%#x coord=%#x req=%#x rev=%#x te=%lld)\n",
 					     pipe->id,
+					     readl(priv->base + DC9X00_CHIP_ID),
 					     readl(priv->base + DC9X00_FE0_INTR_STATUS),
 					     readl(priv->base + DC9X00_BE_INTR_STATUS),
 					     readl(priv->base + DC9X00_BE_INTR_STATUS1),
 					     coord,
 					     readl(priv->base + DC9X00_BE_DEBUG_REQ_BURST_CNT),
-					     readl(priv->base + DC9X00_BE_DEBUG_REV_BURST_CNT));
+					     readl(priv->base + DC9X00_BE_DEBUG_REV_BURST_CNT),
+					     atomic64_read(&pipe->irq_te));
 		}
 	}
 	dc9x00_complete_pending_event(pipe);
