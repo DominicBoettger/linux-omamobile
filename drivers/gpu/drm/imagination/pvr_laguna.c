@@ -32,6 +32,8 @@
 #include <linux/clk.h>
 #include <linux/cred.h>
 #include <linux/delay.h>
+#include <linux/devfreq.h>
+#include <linux/devfreq_cooling.h>
 #include <linux/dma-fence.h>
 #include <linux/errno.h>
 #include <linux/firmware.h>
@@ -44,6 +46,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/refcount.h>
 #include <linux/sched.h>
@@ -52,6 +55,7 @@
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/wait.h>
+#include <soc/google/lga_gpu_pf_state.h>
 
 #if IS_ENABLED(CONFIG_TRUSTY_VIRTIO_IPC)
 #include <linux/trusty/trusty_ipc.h>
@@ -3127,6 +3131,130 @@ static int pvr_laguna_parse_fw_carveout(struct device *dev,
 	return 0;
 }
 
+static int pvr_laguna_devfreq_target(struct device *dev, unsigned long *freq,
+				     u32 flags)
+{
+	struct platform_device *pdev = to_platform_device(dev);
+	struct drm_device *drm_dev = platform_get_drvdata(pdev);
+	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
+	struct pvr_laguna_data *laguna = pvr_dev->laguna;
+	struct dev_pm_opp *opp;
+	unsigned long target_freq;
+	int err;
+
+	if (!laguna || !laguna->pf_state_clk)
+		return -ENODEV;
+
+	opp = devfreq_recommended_opp(dev, freq, flags);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+
+	target_freq = dev_pm_opp_get_freq(opp);
+	dev_pm_opp_put(opp);
+
+	err = clk_set_rate(laguna->pf_state_clk, target_freq);
+	if (err)
+		return err;
+
+	laguna->core_freq_hz = target_freq;
+	*freq = target_freq;
+	return 0;
+}
+
+static int pvr_laguna_devfreq_get_cur_freq(struct device *dev,
+					   unsigned long *freq)
+{
+	struct platform_device *pdev = to_platform_device(dev);
+	struct drm_device *drm_dev = platform_get_drvdata(pdev);
+	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
+
+	*freq = pvr_laguna_get_core_clk_rate(pvr_dev);
+	return 0;
+}
+
+static int pvr_laguna_devfreq_get_dev_status(struct device *dev,
+					     struct devfreq_dev_status *stat)
+{
+	struct platform_device *pdev = to_platform_device(dev);
+	struct drm_device *drm_dev = platform_get_drvdata(pdev);
+	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
+
+	stat->current_frequency = pvr_laguna_get_core_clk_rate(pvr_dev);
+	stat->total_time = 100U;
+	stat->busy_time = pvr_laguna_power_is_idle(pvr_dev) ? 0U : 100U;
+	return 0;
+}
+
+static struct devfreq_dev_profile pvr_laguna_devfreq_profile = {
+	.polling_ms = 50,
+	.target = pvr_laguna_devfreq_target,
+	.get_dev_status = pvr_laguna_devfreq_get_dev_status,
+	.get_cur_freq = pvr_laguna_devfreq_get_cur_freq,
+};
+
+static struct devfreq_simple_ondemand_data pvr_laguna_ondemand_data = {
+	.upthreshold = 45,
+	.downdifferential = 5,
+};
+
+static void pvr_laguna_devfreq_cooling_unregister(void *data)
+{
+	devfreq_cooling_unregister(data);
+}
+
+static void pvr_laguna_devfreq_opps_remove(void *data)
+{
+	dev_pm_opp_remove_all_dynamic(data);
+}
+
+static void pvr_laguna_devfreq_init(struct pvr_device *pvr_dev,
+				    struct pvr_laguna_data *laguna)
+{
+	struct device *dev = from_pvr_device(pvr_dev)->dev;
+	struct thermal_cooling_device *cooling;
+	struct devfreq *df;
+	int err;
+
+	if (!IS_ENABLED(CONFIG_PM_DEVFREQ) || !laguna->pf_state_clk)
+		return;
+
+	err = lga_gpu_pf_state_populate_opps(dev);
+	if (err) {
+		dev_warn(dev, "Laguna GPU OPP discovery skipped (%d)\n", err);
+		return;
+	}
+
+	err = devm_add_action_or_reset(dev, pvr_laguna_devfreq_opps_remove, dev);
+	if (err)
+		return;
+
+	pvr_laguna_devfreq_profile.initial_freq =
+		pvr_laguna_get_core_clk_rate(pvr_dev);
+	df = devm_devfreq_add_device(dev, &pvr_laguna_devfreq_profile,
+				     DEVFREQ_GOV_SIMPLE_ONDEMAND,
+				     &pvr_laguna_ondemand_data);
+	if (IS_ERR(df)) {
+		dev_warn(dev, "Laguna GPU devfreq registration failed (%ld)\n",
+			 PTR_ERR(df));
+		return;
+	}
+
+	laguna->devfreq = df;
+
+	if (IS_ENABLED(CONFIG_DEVFREQ_THERMAL)) {
+		cooling = of_devfreq_cooling_register(dev->of_node, df);
+		if (IS_ERR(cooling)) {
+			dev_warn(dev, "Laguna GPU thermal cooling failed (%ld)\n",
+				 PTR_ERR(cooling));
+		} else {
+			laguna->cooling = cooling;
+			devm_add_action_or_reset(dev,
+						 pvr_laguna_devfreq_cooling_unregister,
+						 cooling);
+		}
+	}
+}
+
 static int pvr_laguna_power_init(struct pvr_device *pvr_dev)
 {
 	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
@@ -3145,13 +3273,16 @@ static int pvr_laguna_power_init(struct pvr_device *pvr_dev)
 	laguna->pvr_dev = pvr_dev;
 	spin_lock_init(&laguna->restart_lock);
 	INIT_WORK(&laguna->restart_work, pvr_laguna_restart_worker);
-	laguna->core_freq_hz = PVR_LAGUNA_GPU_INIT_FREQ_HZ;
+	laguna->core_freq_hz = PVR_LAGUNA_GPU_SOFT_MIN_FREQ_HZ;
 	laguna->pf_state_clk = pvr_dev->core_clk;
 
-	laguna->pfsm = devm_platform_ioremap_resource_byname(pdev, "pfsm");
+	laguna->pfsm = pvr_laguna_ioremap_optional(pdev, "pfsm");
 	if (IS_ERR(laguna->pfsm))
 		return dev_err_probe(dev, PTR_ERR(laguna->pfsm),
 				     "failed to map pfsm registers\n");
+	if (!laguna->pfsm && !laguna->pf_state_clk)
+		return dev_err_probe(dev, -ENODEV,
+				     "missing both pfsm register and gpu_pf_state clock\n");
 
 	laguna->req_pbha_lut =
 		devm_platform_ioremap_resource_byname(pdev, "req_pbha_lut");
@@ -3206,6 +3337,7 @@ static int pvr_laguna_power_init(struct pvr_device *pvr_dev)
 
 	pvr_laguna_tz_init(&laguna->tz, dev);
 	pvr_dev->laguna = laguna;
+	pvr_laguna_devfreq_init(pvr_dev, laguna);
 
 	return 0;
 }
@@ -3232,7 +3364,8 @@ static int pvr_laguna_power_on(struct pvr_device *pvr_dev)
 	}
 
 	/* Read PFSM status to fence power-on before programming SLC/MBA. */
-	(void)readl(laguna->pfsm + PVR_LAGUNA_PFSM_STATUS_OFF);
+	if (laguna->pfsm)
+		(void)readl(laguna->pfsm + PVR_LAGUNA_PFSM_STATUS_OFF);
 
 	/* Re-program OSID 1 SLC PBHA & read-allocate LUTs on every power-on. */
 	pvr_laguna_slc_program_lut(pvr_dev);
