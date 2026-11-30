@@ -91,13 +91,22 @@ static void host_sim_region_destroy(struct host_sim_region *reg)
 
 static int host_sim_parse_mode(const char *mode, enum gxp_logic_work_mode *out)
 {
+	char trimmed[16];
+	size_t len;
+
 	if (!mode || !out)
 		return -EINVAL;
-	if (strcmp(mode, "mcu") == 0) {
+	len = strlen(mode);
+	if (len >= sizeof(trimmed))
+		return -EINVAL;
+	memcpy(trimmed, mode, len + 1);
+	if (len > 0 && trimmed[len - 1] == '\n')
+		trimmed[len - 1] = '\0';
+	if (strcmp(trimmed, "mcu") == 0) {
 		*out = GXP_LOGIC_MODE_MCU;
 		return 0;
 	}
-	if (strcmp(mode, "direct") == 0) {
+	if (strcmp(trimmed, "direct") == 0) {
 		*out = GXP_LOGIC_MODE_DIRECT;
 		return 0;
 	}
@@ -279,9 +288,11 @@ static int host_sim_sync_for_device(struct host_sim_region *reg, uint64_t gen)
 		rc = -ESTALE;
 	else if (reg->active_users <= 0)
 		rc = -EINVAL;
+	else if (!reg->cpu_owned)
+		rc = 0;
 	else if (reg->dma_inflight > 0)
 		rc = -EBUSY;
-	else if (reg->cpu_owned)
+	else
 		reg->cpu_owned = false;
 	pthread_mutex_unlock(&reg->lock);
 	return rc;
@@ -393,8 +404,11 @@ static void test_dt_present_rmem_and_cells(void)
 	assert(host_sim_init(&pol, 0, 0, 0, 0, ~0ULL, NULL, 0, &reg) == 0);
 	assert(host_sim_acquire(&reg, &gen2) == 0 && gen2 > gen1);
 	assert(host_sim_dma_begin(&reg, gen2) == 0);
+	/* Repeated sync_for_device while already device-owned & DMA inflight -> 0. */
+	assert(host_sim_sync_for_device(&reg, gen2) == 0);
 	assert(host_sim_exit_generation(&reg, gen1) == -ESTALE);
 	assert(host_sim_exit_generation(&reg, gen2) == -EBUSY);
+	assert(host_sim_sync_for_device(&reg, gen2) == 0);
 	host_sim_release(&reg, gen2);
 	assert(host_sim_dma_begin(&reg, gen2) == -EINVAL);
 	assert(host_sim_sync_for_cpu(&reg, gen2) == -EINVAL);
@@ -510,6 +524,11 @@ static void test_protected_truncation_malformed_and_modes(void)
 	pol.num_protected = 16;
 	assert(host_sim_init(&pol, 0, 0, 0, 0, ~0ULL, NULL, 0, &reg) == -EACCES);
 
+	assert(host_sim_parse_mode("mcu\n", &m) == 0 &&
+	       m == GXP_LOGIC_MODE_MCU);
+	assert(host_sim_parse_mode("direct\n", &m) == 0 &&
+	       m == GXP_LOGIC_MODE_DIRECT);
+	assert(host_sim_parse_mode("mcu\n\n", &m) == -EINVAL);
 	pol.work_mode = GXP_LOGIC_MODE_MCU;
 	pol.dt_present = false;
 	assert(host_sim_init(&pol, 0, 0, 0, 0, ~0ULL, NULL, 0, &reg) == 0);

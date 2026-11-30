@@ -225,7 +225,10 @@ static void gxp_kunit_test_strict_mode_generation_and_borrow(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_device(&region, 43), 0);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 43), 0);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 43), -EBUSY);
+	/* Repeated sync_for_device while already device-owned & DMA inflight -> 0. */
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_device(&region, 43), 0);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_exit_generation(&region, 43), -EBUSY);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_device(&region, 43), 0);
 	gxp_scratchpad_release(&region, 43);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 43), -EINVAL);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 43), -EINVAL);

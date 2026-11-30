@@ -35,10 +35,13 @@
  *   (sync_for_device() remains permitted while @closing) and ignores stale
  *   generations (-ESTALE). Unversioned gxp_scratchpad_exit(region) is valid
  *   only for externally serialized single-shot teardown.
- * - Driver unbind/remove() paths MUST drain all active borrowers and inflight
- *   DMA completions and retry gxp_scratchpad_exit_generation() /
- *   gxp_scratchpad_exit() until 0 is returned before remove() completes
- *   (get_device(dev) preserves struct device lifetime only, not post-unbind
+ * - Driver unbind/remove() paths MUST first exclude concurrent
+ *   gxp_scratchpad_init() calls through unbind before starting teardown, then
+ *   drain all active borrowers and inflight DMA completions and retry
+ *   gxp_scratchpad_exit_generation() (or externally serialized
+ *   gxp_scratchpad_exit()) until 0 is returned before remove() completes
+ *   (preventing -ESTALE retry races or re-init before DMA/IOMMU teardown;
+ *   get_device(dev) preserves struct device lifetime only, not post-unbind
  *   DMA/IOMMU configuration).
  *
  * Copyright (C) 2026 FreeSilicon Contributors

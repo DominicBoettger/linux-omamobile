@@ -672,13 +672,18 @@ static int gxp_scratchpad_init_locked(struct device *dev,
 		goto out_free_prot;
 	}
 
-	dom = iommu_get_domain_for_dev(dev);
-	iommu_dma = use_dma_iommu(dev);
-	if (iommu_dma && (!dom || !iommu_is_dma_domain(dom))) {
-		rc = -EINVAL;
+	if (get_dma_ops(dev)) {
+		rc = -EOPNOTSUPP;
 		goto out_free_prot;
 	}
-	if (!iommu_dma && get_dma_ops(dev)) {
+	dom = iommu_get_domain_for_dev(dev);
+	iommu_dma = use_dma_iommu(dev);
+	if (iommu_dma) {
+		if (!dom || !iommu_is_dma_domain(dom)) {
+			rc = -EINVAL;
+			goto out_free_prot;
+		}
+	} else if (dom && dom->type != IOMMU_DOMAIN_IDENTITY) {
 		rc = -EOPNOTSUPP;
 		goto out_free_prot;
 	}
@@ -1020,6 +1025,8 @@ int gxp_scratchpad_sync_for_device(struct gxp_scratchpad_region *region, u64 gen
 		rc = -ESTALE;
 	else if (atomic_read(&region->active_users) <= 0)
 		rc = -EINVAL;
+	else if (!region->cpu_owned)
+		rc = 0;
 	else if (atomic_read(&region->dma_inflight) > 0)
 		rc = -EBUSY;
 	else
