@@ -141,9 +141,11 @@ struct pvr_laguna_data {
 	void __iomem *pvtc_pwroff;
 	void __iomem *dts;
 
-	/* Optional PFSM protocol clock ("gpu_pf_state"). */
+	/* Optional PFSM protocol clock ("gpu_pf_state") and devfreq state. */
 	struct clk *pf_state_clk;
 	unsigned long core_freq_hz;
+	struct devfreq *devfreq;
+	struct thermal_cooling_device *cooling;
 
 	/* Reserved memory carveout (gpu_fw@b9f00000, no-map). */
 	phys_addr_t fw_carveout_phys;
