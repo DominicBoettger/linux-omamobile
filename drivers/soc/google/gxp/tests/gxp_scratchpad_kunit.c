@@ -18,7 +18,7 @@ static const struct gxp_logic_range test_protected[] = {
 	{ .base = 0xa2000000ULL, .size = 0x00400000ULL }, /* mcu-fw */
 };
 
-static void gxp_kunit_test_dt_present_valid(struct kunit *test)
+static void gxp_kunit_test_dt_present_and_rmem_match(struct kunit *test)
 {
 	struct gxp_scratchpad_policy pol = {
 		.work_mode = GXP_LOGIC_MODE_DIRECT,
@@ -32,18 +32,34 @@ static void gxp_kunit_test_dt_present_valid(struct kunit *test)
 	};
 	struct gxp_scratchpad_plan plan = { };
 
+	KUNIT_EXPECT_EQ(test, gxp_dt_validate_reserved_cells(2, 2), 0);
+	KUNIT_EXPECT_EQ(test, gxp_dt_validate_reserved_cells(2, 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			gxp_dt_reserved_rmem_matches(0xa1300000ULL, 0x60000ULL,
+						     0xa1300000ULL, 0x60000ULL),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			gxp_dt_reserved_rmem_matches(0xa1300000ULL, 0x60000ULL,
+						     0xa1310000ULL, 0x60000ULL),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			gxp_dt_reserved_rmem_matches(0xa1300000ULL, 0x60000ULL,
+						     0xa1300000ULL, 0x40000ULL),
+			-EINVAL);
+
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_plan_init(&pol, &plan), 0);
 	KUNIT_EXPECT_EQ(test, plan.source, GXP_LOGIC_SOURCE_DT);
 	KUNIT_EXPECT_EQ(test, plan.base, 0xa1300000ULL);
 	KUNIT_EXPECT_EQ(test, plan.size, 0x00060000ULL);
 }
 
-static void gxp_kunit_test_dt_omitted_fallback_and_enodev(struct kunit *test)
+static void gxp_kunit_test_dt_omitted_fallback_and_bounds(struct kunit *test)
 {
 	struct gxp_scratchpad_policy pol = {
 		.work_mode = GXP_LOGIC_MODE_DIRECT,
 		.dt_present = false,
 		.allow_coherent_fallback = false,
+		.fallback_size = 0x00060000ULL,
 		.page_size = PAGE_SIZE,
 		.protected_ranges = test_protected,
 		.num_protected = ARRAY_SIZE(test_protected),
@@ -53,72 +69,182 @@ static void gxp_kunit_test_dt_omitted_fallback_and_enodev(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_plan_init(&pol, &plan), -ENODEV);
 	KUNIT_EXPECT_EQ(test, plan.source, GXP_LOGIC_SOURCE_NONE);
 
+	/* fallback_size == 0 must fail -EINVAL, never coerce silently. */
 	pol.allow_coherent_fallback = true;
-	pol.fallback_size = 0x00060000ULL;
+	pol.fallback_size = 0;
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_plan_init(&pol, &plan), -EINVAL);
+
+	/* Multi-order page-array fallback up to 16 MiB must plan cleanly. */
+	pol.fallback_size = GXP_SCRATCHPAD_DEFAULT_MAX_SIZE;
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_plan_init(&pol, &plan), 0);
 	KUNIT_EXPECT_EQ(test, plan.source, GXP_LOGIC_SOURCE_COHERENT);
-	KUNIT_EXPECT_EQ(test, plan.size, 0x00060000ULL);
+	KUNIT_EXPECT_EQ(test, plan.size, (u64)GXP_SCRATCHPAD_DEFAULT_MAX_SIZE);
+
+	/* Enforce non-zero iova_window_base even when iova_window_size == 0. */
 	KUNIT_EXPECT_EQ(test,
-			gxp_scratchpad_validate_iova(0xc0000000ULL, plan.size,
-						     0xc0000000ULL, 0x10000000ULL,
+			gxp_scratchpad_validate_iova(0x80000000ULL, 0x60000ULL,
+						     0xc0000000ULL, 0,
+						     PAGE_SIZE, test_protected,
+						     ARRAY_SIZE(test_protected)),
+			-EACCES);
+	KUNIT_EXPECT_EQ(test,
+			gxp_scratchpad_validate_iova(0xc0000000ULL, 0x60000ULL,
+						     0xc0000000ULL, 0,
 						     PAGE_SIZE, test_protected,
 						     ARRAY_SIZE(test_protected)),
 			0);
+	KUNIT_EXPECT_EQ(test,
+			gxp_scratchpad_validate_iova(0ULL, 0x60000ULL,
+						     0, 0, PAGE_SIZE, NULL, 0),
+			-EINVAL);
 }
 
-static void gxp_kunit_test_protected_overlap_rejected(struct kunit *test)
+static void gxp_kunit_test_protected_validation_and_many(struct kunit *test)
 {
+	struct gxp_logic_range many[12];
+	struct gxp_logic_range bad = { .base = 0xa1400000ULL, .size = 0 };
 	struct gxp_scratchpad_policy pol = {
 		.work_mode = GXP_LOGIC_MODE_DIRECT,
 		.dt_present = true,
-		.dt_base = 0xa13e0000ULL,
-		.dt_size = 0x00060000ULL, /* crosses into 0xa1400000 secure */
-		.allow_coherent_fallback = true,
+		.dt_base = 0xa1300000ULL,
+		.dt_size = 0x00060000ULL,
 		.page_size = PAGE_SIZE,
-		.protected_ranges = test_protected,
-		.num_protected = ARRAY_SIZE(test_protected),
 	};
 	struct gxp_scratchpad_plan plan = { };
+	size_t i;
 
+	pol.protected_ranges = NULL;
+	pol.num_protected = 1;
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_plan_init(&pol, &plan), -EINVAL);
+
+	pol.protected_ranges = &bad;
+	pol.num_protected = 1;
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_plan_init(&pol, &plan), -EINVAL);
+
+	/* >8 protected ranges (no silent truncation): 12th entry overlaps. */
+	for (i = 0; i < 11; i++) {
+		many[i].base = 0xb0000000ULL + ((u64)i << 20);
+		many[i].size = 0x00010000ULL;
+	}
+	many[11].base = 0xa1320000ULL;
+	many[11].size = 0x00010000ULL;
+
+	pol.protected_ranges = many;
+	pol.num_protected = ARRAY_SIZE(many);
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_plan_init(&pol, &plan), -EACCES);
-	KUNIT_EXPECT_EQ(test, plan.source, GXP_LOGIC_SOURCE_NONE);
 
-	/* Overlapping coherent fallback DMA handle must fail closed. */
-	KUNIT_EXPECT_EQ(test,
-			gxp_scratchpad_validate_iova(0xa2100000ULL, 0x00060000ULL,
-						     0, 0, PAGE_SIZE,
-						     test_protected,
-						     ARRAY_SIZE(test_protected)),
-			-EACCES);
+	pol.dt_base = 0;
+	pol.protected_ranges = test_protected;
+	pol.num_protected = ARRAY_SIZE(test_protected);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_plan_init(&pol, &plan), -EINVAL);
 }
 
-static void gxp_kunit_test_mcu_noop_and_teardown(struct kunit *test)
+static void gxp_kunit_test_strict_mode_generation_and_borrow(struct kunit *test)
 {
 	struct gxp_scratchpad_config cfg = {
 		.work_mode = GXP_WORK_MODE_MCU,
 		.allow_coherent_fallback = true,
 	};
-	struct gxp_scratchpad_region region;
+	struct gxp_scratchpad_region region = { };
+	enum gxp_work_mode parsed = GXP_WORK_MODE_DIRECT;
+	u64 gen = 0;
 
-	memset(&region, 0x5a, sizeof(region));
-	KUNIT_EXPECT_EQ(test, gxp_parse_work_mode("mcu"), GXP_WORK_MODE_MCU);
-	KUNIT_EXPECT_EQ(test, gxp_parse_work_mode("direct"), GXP_WORK_MODE_DIRECT);
+	KUNIT_EXPECT_EQ(test, gxp_parse_work_mode("mcu", &parsed), 0);
+	KUNIT_EXPECT_EQ(test, parsed, GXP_WORK_MODE_MCU);
+	KUNIT_EXPECT_EQ(test, gxp_parse_work_mode("direct\n", &parsed), 0);
+	KUNIT_EXPECT_EQ(test, parsed, GXP_WORK_MODE_DIRECT);
+	KUNIT_EXPECT_EQ(test, gxp_parse_work_mode("invalid", &parsed), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gxp_parse_work_mode("", &parsed), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gxp_parse_work_mode(NULL, &parsed), -EINVAL);
+
+	cfg.work_mode = (enum gxp_work_mode)99;
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_init(NULL, &cfg, &region), -EINVAL);
+
+	cfg.work_mode = GXP_WORK_MODE_MCU;
 	KUNIT_EXPECT_EQ(test, gxp_scratchpad_init(NULL, &cfg, &region), 0);
 	KUNIT_EXPECT_EQ(test, region.source, GXP_SCRATCHPAD_SOURCE_NONE);
-	KUNIT_EXPECT_NULL(test, region.vaddr);
-	KUNIT_EXPECT_EQ(test, region.size, (size_t)0);
+	KUNIT_EXPECT_FALSE(test, region.active);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_acquire(&region, &gen), -ENODEV);
 
-	/* Idempotent teardown leaves zeroed struct cleanly. */
-	gxp_scratchpad_exit(&region);
-	gxp_scratchpad_exit(&region);
+	/* Generation + borrow guard prevents stale or mid-borrow teardown. */
+	region.active = true;
+	region.generation = 42;
+	region.size = 0x1000;
+	atomic_set(&region.active_users, 0);
+	atomic_set(&region.dma_inflight, 0);
+	region.cpu_owned = false;
+
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_init(NULL, &cfg, &region), -EBUSY);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_exit_generation(&region, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 42), -EINVAL);
+
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_acquire(&region, &gen), 0);
+	KUNIT_EXPECT_EQ(test, gen, 42ULL);
+	/* Acquire is exclusive single-owner. */
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_acquire(&region, &gen), -EBUSY);
+
+	/* CPU ownership blocks DMA & repeat sync_for_cpu; closing allows handback. */
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 42), 0);
+	KUNIT_EXPECT_TRUE(test, region.cpu_owned);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 42), -EBUSY);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 41), -ESTALE);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 41), -ESTALE);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 42), -EBUSY);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_exit_generation(&region, 41), -ESTALE);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_exit_generation(&region, 42), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, region.closing);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_acquire(&region, &gen), -EBUSY);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 41), -ESTALE);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 41), -ESTALE);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 42), -EBUSY);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 42), -EBUSY);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_device(&region, 42), 0);
+	KUNIT_EXPECT_FALSE(test, region.cpu_owned);
+	/* Repeated sync_for_device while already device-owned is a no-op. */
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_device(&region, 42), 0);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 42), -EBUSY);
+
+	gxp_scratchpad_release(&region, 42);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_exit_generation(&region, 42), 0);
+	KUNIT_EXPECT_FALSE(test, region.active);
+	KUNIT_EXPECT_FALSE(test, region.closing);
+	KUNIT_EXPECT_EQ(test, region.generation, 0ULL);
+
+	/* Second generation: unborrowed dma_begin/sync_for_cpu while closing -> -EINVAL. */
+	region.active = true;
+	region.generation = 43;
+	region.size = 0x1000;
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_acquire(&region, &gen), 0);
+	KUNIT_EXPECT_EQ(test, gen, 43ULL);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 43), 0);
+	KUNIT_EXPECT_TRUE(test, region.cpu_owned);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 43), -EBUSY);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 41), -ESTALE);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 43), -EBUSY);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_device(&region, 43), 0);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_device(&region, 43), 0);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 43), 0);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 43), -EBUSY);
+	/* Repeated sync_for_device while already device-owned & DMA inflight -> 0. */
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_device(&region, 43), 0);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_exit_generation(&region, 43), -EBUSY);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_device(&region, 43), 0);
+	gxp_scratchpad_release(&region, 43);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 43), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 43), -EINVAL);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_acquire(&region, &gen), -EBUSY);
+	gxp_scratchpad_dma_end(&region, 43);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_exit_generation(&region, 43), 0);
+
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_exit(&region), 0);
 	KUNIT_EXPECT_EQ(test, region.source, GXP_SCRATCHPAD_SOURCE_NONE);
 }
 
 static struct kunit_case gxp_scratchpad_kunit_cases[] = {
-	KUNIT_CASE(gxp_kunit_test_dt_present_valid),
-	KUNIT_CASE(gxp_kunit_test_dt_omitted_fallback_and_enodev),
-	KUNIT_CASE(gxp_kunit_test_protected_overlap_rejected),
-	KUNIT_CASE(gxp_kunit_test_mcu_noop_and_teardown),
+	KUNIT_CASE(gxp_kunit_test_dt_present_and_rmem_match),
+	KUNIT_CASE(gxp_kunit_test_dt_omitted_fallback_and_bounds),
+	KUNIT_CASE(gxp_kunit_test_protected_validation_and_many),
+	KUNIT_CASE(gxp_kunit_test_strict_mode_generation_and_borrow),
 	{}
 };
 

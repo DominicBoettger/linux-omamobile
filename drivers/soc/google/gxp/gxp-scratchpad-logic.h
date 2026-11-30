@@ -11,7 +11,9 @@
 
 #ifdef __KERNEL__
 #include <linux/errno.h>
+#include <linux/limits.h>
 #include <linux/types.h>
+#define GXP_U64_MAX U64_MAX
 #else
 #include <errno.h>
 #include <limits.h>
@@ -20,9 +22,10 @@
 #ifndef u64
 #define u64 unsigned long long
 #endif
-#ifndef UINT64_MAX
-#define UINT64_MAX (~0ULL)
+#ifndef u32
+#define u32 unsigned int
 #endif
+#define GXP_U64_MAX (~0ULL)
 #endif
 
 #define GXP_SCRATCHPAD_DEFAULT_MIN_SIZE		(32U * 1024U)
@@ -30,6 +33,9 @@
 #define GXP_SCRATCHPAD_DEFAULT_MAX_SIZE		(16U * 1024U * 1024U)
 #define GXP_SCRATCHPAD_PAGE_SIZE		(4096U)
 #define GXP_SCRATCHPAD_INIT_FILL_BYTE		0x66U
+
+#define GXP_DT_EXPECTED_ADDR_CELLS		2U
+#define GXP_DT_EXPECTED_SIZE_CELLS		2U
 
 enum gxp_logic_work_mode {
 	GXP_LOGIC_MODE_MCU = 0,
@@ -40,6 +46,12 @@ enum gxp_logic_source {
 	GXP_LOGIC_SOURCE_NONE = 0,
 	GXP_LOGIC_SOURCE_DT = 1,
 	GXP_LOGIC_SOURCE_COHERENT = 2,
+};
+
+enum gxp_logic_lifecycle_state {
+	GXP_STATE_IDLE = 0,
+	GXP_STATE_BUSY = 1,
+	GXP_STATE_ACTIVE = 2,
 };
 
 struct gxp_logic_range {
@@ -69,7 +81,7 @@ struct gxp_scratchpad_plan {
 
 static inline bool gxp_logic_range_end(u64 base, u64 size, u64 *end_out)
 {
-	if (!size || base > UINT64_MAX - size)
+	if (!size || base > GXP_U64_MAX - size)
 		return false;
 	*end_out = base + size;
 	return true;
@@ -91,6 +103,50 @@ static inline bool gxp_logic_ranges_overlap(u64 a_base, u64 a_size,
 }
 
 static inline int
+gxp_dt_validate_reserved_cells(u32 parent_addr_cells, u32 parent_size_cells)
+{
+	if (parent_addr_cells != GXP_DT_EXPECTED_ADDR_CELLS ||
+	    parent_size_cells != GXP_DT_EXPECTED_SIZE_CELLS)
+		return -EINVAL;
+
+	return 0;
+}
+
+static inline int
+gxp_dt_reserved_rmem_matches(u64 rmem_base, u64 rmem_size,
+			     u64 res_start, u64 res_size)
+{
+	if (!rmem_base || !rmem_size || !res_start || !res_size)
+		return -EINVAL;
+	if (rmem_base != res_start || rmem_size != res_size)
+		return -EINVAL;
+
+	return 0;
+}
+
+static inline int
+gxp_scratchpad_validate_protected(const struct gxp_logic_range *protected_ranges,
+				  size_t num_protected)
+{
+	size_t i;
+
+	if (num_protected && !protected_ranges)
+		return -EINVAL;
+
+	for (i = 0; i < num_protected; i++) {
+		u64 p_end;
+
+		if (!protected_ranges[i].base || !protected_ranges[i].size)
+			return -EINVAL;
+		if (!gxp_logic_range_end(protected_ranges[i].base,
+					 protected_ranges[i].size, &p_end))
+			return -EINVAL;
+	}
+
+	return 0;
+}
+
+static inline int
 gxp_scratchpad_validate_region(u64 base, u64 size, u64 min_size, u64 max_size,
 			       u64 page_size,
 			       const struct gxp_logic_range *protected_ranges,
@@ -98,10 +154,11 @@ gxp_scratchpad_validate_region(u64 base, u64 size, u64 min_size, u64 max_size,
 {
 	u64 end;
 	size_t i;
+	int rc;
 
-	if (!page_size || (page_size & (page_size - 1)) != 0)
+	if (!base || !size || !min_size || max_size < min_size)
 		return -EINVAL;
-	if (!size || !min_size || max_size < min_size)
+	if (!page_size || (page_size & (page_size - 1)) != 0)
 		return -EINVAL;
 	if ((base & (page_size - 1)) != 0 || (size & (page_size - 1)) != 0)
 		return -EINVAL;
@@ -110,17 +167,11 @@ gxp_scratchpad_validate_region(u64 base, u64 size, u64 min_size, u64 max_size,
 	if (!gxp_logic_range_end(base, size, &end))
 		return -EINVAL;
 
-	if (num_protected && !protected_ranges)
-		return -EINVAL;
+	rc = gxp_scratchpad_validate_protected(protected_ranges, num_protected);
+	if (rc)
+		return rc;
 
 	for (i = 0; i < num_protected; i++) {
-		u64 p_end;
-
-		if (!protected_ranges[i].size)
-			continue;
-		if (!gxp_logic_range_end(protected_ranges[i].base,
-					 protected_ranges[i].size, &p_end))
-			return -EINVAL;
 		if (gxp_logic_ranges_overlap(base, size,
 					     protected_ranges[i].base,
 					     protected_ranges[i].size))
@@ -133,17 +184,17 @@ gxp_scratchpad_validate_region(u64 base, u64 size, u64 min_size, u64 max_size,
 static inline int
 gxp_scratchpad_validate_iova(u64 addr, u64 size, u64 win_base, u64 win_size,
 			     u64 page_size,
-			     const struct gxp_logic_range *protected_ranges,
-			     size_t num_protected)
+			     const struct gxp_logic_range *iova_protected,
+			     size_t num_iova_protected)
 {
 	u64 addr_end;
 	u64 win_end;
 	size_t i;
+	int rc;
 
-	if (!page_size || (page_size & (page_size - 1)) != 0)
+	if (!addr || !size || !page_size || (page_size & (page_size - 1)) != 0)
 		return -EINVAL;
-	if (!size || (addr & (page_size - 1)) != 0 ||
-	    (size & (page_size - 1)) != 0)
+	if ((addr & (page_size - 1)) != 0 || (size & (page_size - 1)) != 0)
 		return -EINVAL;
 	if (!gxp_logic_range_end(addr, size, &addr_end))
 		return -EINVAL;
@@ -153,17 +204,18 @@ gxp_scratchpad_validate_iova(u64 addr, u64 size, u64 win_base, u64 win_size,
 			return -EINVAL;
 		if (addr < win_base || addr_end > win_end)
 			return -EACCES;
+	} else if (win_base && addr < win_base) {
+		return -EACCES;
 	}
 
-	if (num_protected && !protected_ranges)
-		return -EINVAL;
+	rc = gxp_scratchpad_validate_protected(iova_protected, num_iova_protected);
+	if (rc)
+		return rc;
 
-	for (i = 0; i < num_protected; i++) {
-		if (!protected_ranges[i].size)
-			continue;
+	for (i = 0; i < num_iova_protected; i++) {
 		if (gxp_logic_ranges_overlap(addr, size,
-					     protected_ranges[i].base,
-					     protected_ranges[i].size))
+					     iova_protected[i].base,
+					     iova_protected[i].size))
 			return -EACCES;
 	}
 
@@ -177,7 +229,6 @@ gxp_scratchpad_plan_init(const struct gxp_scratchpad_policy *pol,
 	u64 min_sz;
 	u64 max_sz;
 	u64 pg_sz;
-	u64 fb_sz;
 	int rc;
 
 	if (!pol || !plan)
@@ -197,6 +248,11 @@ gxp_scratchpad_plan_init(const struct gxp_scratchpad_policy *pol,
 	max_sz = pol->max_size ? pol->max_size : GXP_SCRATCHPAD_DEFAULT_MAX_SIZE;
 	pg_sz = pol->page_size ? pol->page_size : GXP_SCRATCHPAD_PAGE_SIZE;
 
+	rc = gxp_scratchpad_validate_protected(pol->protected_ranges,
+					       pol->num_protected);
+	if (rc)
+		return rc;
+
 	if (pol->dt_present) {
 		rc = gxp_scratchpad_validate_region(pol->dt_base, pol->dt_size,
 						    min_sz, max_sz, pg_sz,
@@ -214,16 +270,15 @@ gxp_scratchpad_plan_init(const struct gxp_scratchpad_policy *pol,
 	if (!pol->allow_coherent_fallback)
 		return -ENODEV;
 
-	fb_sz = pol->fallback_size ?
-		pol->fallback_size : GXP_SCRATCHPAD_DEFAULT_FALLBACK_SIZE;
-	if (!pg_sz || (pg_sz & (pg_sz - 1)) != 0)
+	if (!pg_sz || (pg_sz & (pg_sz - 1)) != 0 || max_sz < min_sz)
 		return -EINVAL;
-	if ((fb_sz & (pg_sz - 1)) != 0 || fb_sz < min_sz || fb_sz > max_sz)
+	if (!pol->fallback_size || (pol->fallback_size & (pg_sz - 1)) != 0 ||
+	    pol->fallback_size < min_sz || pol->fallback_size > max_sz)
 		return -EINVAL;
 
 	plan->source = GXP_LOGIC_SOURCE_COHERENT;
 	plan->base = 0;
-	plan->size = fb_sz;
+	plan->size = pol->fallback_size;
 	return 0;
 }
 
