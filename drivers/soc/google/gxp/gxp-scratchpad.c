@@ -49,6 +49,16 @@ module_param(scratchpad_fallback, bool, 0444);
 MODULE_PARM_DESC(scratchpad_fallback,
 		 "Allow guarded DMA scratchpad fallback in direct mode");
 
+static bool allow_retail_direct_mode;
+module_param(allow_retail_direct_mode, bool, 0444);
+MODULE_PARM_DESC(allow_retail_direct_mode,
+		 "Permit work_mode=direct on retail TZPC-locked Aurora (default: false)");
+
+/* Retail parts whose TZPC keeps the Aurora Core 0 CSR block secure-only. */
+static const char *const gxp_retail_tzpc_compatibles[] = {
+	"google,gxp-mbu",
+};
+
 static unsigned long gxp_fallback_size_val = GXP_SCRATCHPAD_DEFAULT_FALLBACK_SIZE;
 
 static const char *const gxp_protected_dt_props[] = {
@@ -538,6 +548,45 @@ static void gxp_reset_region_fields(struct gxp_scratchpad_region *region)
 	region->active = false;
 }
 
+static bool gxp_retail_tzpc_locked(const struct device_node *np)
+{
+	size_t i;
+
+	if (!np)
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(gxp_retail_tzpc_compatibles); i++) {
+		if (of_device_is_compatible(np, gxp_retail_tzpc_compatibles[i]))
+			return true;
+	}
+
+	return false;
+}
+
+static int gxp_check_direct_mode_allowed(struct device *dev)
+{
+	const struct device_node *np = dev->of_node;
+	bool locked = gxp_retail_tzpc_locked(np);
+	bool opt_in = allow_retail_direct_mode ||
+		      (np && of_property_read_bool(np, "google,allow-retail-direct-mode"));
+	int rc;
+
+	rc = gxp_direct_mode_gate(GXP_LOGIC_MODE_DIRECT, locked, opt_in);
+	if (rc) {
+		dev_err(dev,
+			"work_mode=direct refused on retail Aurora (%pOF): TZPC keeps Core 0 CSR (PA %#llx) secure-only and AP access triggers an access-control reset; use work_mode=mcu or opt in via allow_retail_direct_mode / google,allow-retail-direct-mode on non-secure TZPC firmware\n",
+			np, GXP_RETAIL_CORE0_CSR_PA);
+		return rc;
+	}
+
+	if (locked)
+		dev_warn(dev,
+			 "work_mode=direct explicitly enabled on retail Aurora; firmware must program TZPC non-secure for Core 0 CSR (PA %#llx)\n",
+			 GXP_RETAIL_CORE0_CSR_PA);
+
+	return 0;
+}
+
 static int gxp_scratchpad_init_locked(struct device *dev,
 				      const struct gxp_scratchpad_config *cfg,
 				      struct gxp_scratchpad_region *region)
@@ -591,6 +640,10 @@ static int gxp_scratchpad_init_locked(struct device *dev,
 
 	if (!dev)
 		return -EINVAL;
+
+	rc = gxp_check_direct_mode_allowed(dev);
+	if (rc)
+		return rc;
 
 	if (cfg && cfg->num_iova_protected) {
 		size_t i;

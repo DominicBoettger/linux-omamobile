@@ -601,13 +601,30 @@ static void test_concurrent_shared_region_stress(void)
 	host_sim_region_destroy(&shared);
 }
 
+static void test_retail_direct_mode_gate(void)
+{
+	/* work_mode=mcu is always permitted (retail Malibu default). */
+	assert(gxp_direct_mode_gate(GXP_LOGIC_MODE_MCU, true, false) == 0);
+	assert(gxp_direct_mode_gate(GXP_LOGIC_MODE_MCU, false, false) == 0);
+	/* Retail TZPC-locked Aurora fails closed without explicit opt-in. */
+	assert(gxp_direct_mode_gate(GXP_LOGIC_MODE_DIRECT, true, false) == -EPERM);
+	assert(gxp_direct_mode_gate(GXP_LOGIC_MODE_DIRECT, true, true) == 0);
+	/* Non-retail targets keep their existing direct-mode behavior. */
+	assert(gxp_direct_mode_gate(GXP_LOGIC_MODE_DIRECT, false, false) == 0);
+	assert(gxp_direct_mode_gate((enum gxp_logic_work_mode)7, false, true) ==
+	       -EINVAL);
+	assert(GXP_RETAIL_CORE0_CSR_PA == 0x38a04004ULL);
+	assert(GXP_MCU_GSA_PQ_HEADER_SIZE == 0x5000U);
+}
+
 int main(void)
 {
 	test_dt_present_rmem_and_cells();
 	test_dt_omitted_fallback_and_iova_guards();
 	test_protected_truncation_malformed_and_modes();
 	test_concurrent_shared_region_stress();
-	printf("GXP_HOST_C11_VERIFY PASS: 4 suites + 1200 borrow/gen races (teardowns=%d)\n",
+	test_retail_direct_mode_gate();
+	printf("GXP_HOST_C11_VERIFY PASS: 5 suites + 1200 borrow/gen races (teardowns=%d)\n",
 	       atomic_load(&g_teardowns));
 	return 0;
 }

@@ -240,11 +240,39 @@ static void gxp_kunit_test_strict_mode_generation_and_borrow(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, region.source, GXP_SCRATCHPAD_SOURCE_NONE);
 }
 
+static void gxp_kunit_test_retail_direct_mode_gate(struct kunit *test)
+{
+	/* work_mode=mcu is always permitted (retail Malibu default). */
+	KUNIT_EXPECT_EQ(test,
+			gxp_direct_mode_gate(GXP_LOGIC_MODE_MCU, true, false), 0);
+	KUNIT_EXPECT_EQ(test,
+			gxp_direct_mode_gate(GXP_LOGIC_MODE_MCU, false, false), 0);
+
+	/* Retail TZPC-locked Aurora fails closed without explicit opt-in. */
+	KUNIT_EXPECT_EQ(test,
+			gxp_direct_mode_gate(GXP_LOGIC_MODE_DIRECT, true, false),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test,
+			gxp_direct_mode_gate(GXP_LOGIC_MODE_DIRECT, true, true), 0);
+
+	/* Non-retail targets keep their existing direct-mode behavior. */
+	KUNIT_EXPECT_EQ(test,
+			gxp_direct_mode_gate(GXP_LOGIC_MODE_DIRECT, false, false),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			gxp_direct_mode_gate((enum gxp_logic_work_mode)7, false,
+					     true),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, GXP_RETAIL_CORE0_CSR_PA, 0x38a04004ULL);
+	KUNIT_EXPECT_EQ(test, GXP_MCU_GSA_PQ_HEADER_SIZE, 0x5000U);
+}
+
 static struct kunit_case gxp_scratchpad_kunit_cases[] = {
 	KUNIT_CASE(gxp_kunit_test_dt_present_and_rmem_match),
 	KUNIT_CASE(gxp_kunit_test_dt_omitted_fallback_and_bounds),
 	KUNIT_CASE(gxp_kunit_test_protected_validation_and_many),
 	KUNIT_CASE(gxp_kunit_test_strict_mode_generation_and_borrow),
+	KUNIT_CASE(gxp_kunit_test_retail_direct_mode_gate),
 	{}
 };
 
