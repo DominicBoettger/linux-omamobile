@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Google Tensor G6 (Malibu / google,mbu) Stage 2 clean-room SoC topology.
+ *
+ * Encodes the verified Laguna (google,lga) -> Malibu structural deltas for
+ * the accelerator, IOMMU and firmware-carveout fabric:
+ * - SMMUv3 register windows halved from 0x40000 (256 KiB) to 0x20000
+ *   (128 KiB); amb/disp/med/aurdsp controllers renamed or relocated, the
+ *   Laguna inf_smmu removed, and MMU-700 TCU PMCG (SMMUv3 PMU) blocks added
+ *   on amb, disp and med.
+ * - EdgeTPU "santafe" (google,edgetpu-malibu): 5 register windows, 5 host
+ *   stream IDs, 3 guest (VFIO) mailbox apertures and a split host/guest
+ *   firmware carveout. gcip-dma-window and the IIF wait/signal tables are
+ *   preserved from Laguna.
+ * - Aurora DSP (google,gxp-mbu): 2 DSP cores (core2_mba removed),
+ *   aurdsp_smmu at 0x385be000 and the top OPP raised to 1190.4 MHz.
+ * - GPU 3-region register layout and GSA amb_smmu stream ID 0x8701.
+ *
+ * The reserved-memory carveouts below are live. Interrupt, clock, coherency
+ * and power-domain wiring for the device blocks has not been captured for
+ * Malibu yet, so every device node is a disabled stub kept for address and
+ * stream-ID reference. Do not enable a node before its power domain and
+ * interrupts are described: SMMU and accelerator MMIO is only reachable
+ * while its power domain is on.
+ *
+ * Notice:
+ * - No proprietary firmware blobs, serial numbers, IMEIs, or MAC addresses.
+ */
+
+/ {
+	compatible = "google,mbu";
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* EdgeTPU: Laguna's unified 20 MiB tpu_fw@9fc00000 is split. */
+		tpu_fw_rmem: tpu-fw@a0000000 {
+			reg = <0x0 0xa0000000 0x0 0xa00000>;
+			no-map;
+		};
+
+		tpu_guest0_fw_rmem: guest0-tpu-fw@a0a00000 {
+			reg = <0x0 0xa0a00000 0x0 0x200000>;
+			no-map;
+		};
+
+		tpu_guest1_fw_rmem: guest1-tpu-fw@a0c00000 {
+			reg = <0x0 0xa0c00000 0x0 0x200000>;
+			no-map;
+		};
+
+		tpu_guest2_fw_rmem: guest2-tpu-fw@a0e00000 {
+			reg = <0x0 0xa0e00000 0x0 0x200000>;
+			no-map;
+		};
+
+		/* Preserved from Laguna: shared IIF tables (google,iif ABI). */
+		iif_wait_table_rmem: iif-wait-table@a1360000 {
+			reg = <0x0 0xa1360000 0x0 0x20000>;
+			no-map;
+		};
+
+		iif_signal_table_rmem: iif-signal-table@a1380000 {
+			reg = <0x0 0xa1380000 0x0 0x20000>;
+			no-map;
+		};
+
+		/* Preserved from Laguna: Aurora DSP carveouts. */
+		gxp_secure_data_rmem: gxp-secure-data@a1400000 {
+			reg = <0x0 0xa1400000 0x0 0x900000>;
+			no-map;
+		};
+
+		gxp_fw_rmem: gxp-fw@a1d00000 {
+			reg = <0x0 0xa1d00000 0x0 0x300000>;
+			no-map;
+		};
+
+		gxp_mcu_fw_rmem: gxp-mcu-fw@a2000000 {
+			reg = <0x0 0xa2000000 0x0 0x400000>;
+			no-map;
+		};
+
+		/* GSA GME shrinks 0x3db0000 -> 0x7b8000; the log follows it. */
+		gsa_gme: gsa-gme@a2400000 {
+			reg = <0x0 0xa2400000 0x0 0x7b8000>;
+			no-map;
+		};
+
+		/* Base relocated from 0xa61b0000; size carried from Laguna. */
+		gsa_reserved_log: gsa-reserved-log@a2bb8000 {
+			reg = <0x0 0xa2bb8000 0x0 0x4000>;
+			no-map;
+		};
+
+		/* Preserved from Laguna. */
+		gpu_fw_rmem: gpu-fw@b9f00000 {
+			reg = <0x0 0xb9f00000 0x0 0x2100000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * Aurora DSP DVFS: Malibu raises the peak from 1065.6 MHz (Laguna) to
+	 * 1190.4 MHz. Lower steps are pending capture.
+	 */
+	aurdsp_opp_table: opp-table-aurdsp {
+		compatible = "operating-points-v2";
+
+		opp-1190400000 {
+			opp-hz = /bits/ 64 <1190400000>;
+		};
+	};
+
+	gsa: gsa {
+		compatible = "google,gs101-gsa-v1";
+		log-region = <&gsa_reserved_log>;
+		/* amb_smmu stream ID moves 0x8201 (Laguna) -> 0x8701. */
+		iommus = <&amb_smmu 0x8701>;
+		mboxes = <&gsa_ap_0_mba 0>;
+		mbox-channels = <1>;
+		channel-max-pending-msgs = <1>;
+		status = "disabled";
+	};
+
+	soc: soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* Relocated from 0x5b80000. */
+		amb_smmu: iommu@4190000 {
+			compatible = "arm,smmu-v3";
+			reg = <0x0 0x04190000 0x0 0x20000>;
+			#iommu-cells = <1>;
+			status = "disabled";
+		};
+
+		/*
+		 * MMU-700 TCU PMCG pages 0/1 inside the 128 KiB SMMU window, at
+		 * the Arm TCU register-map offsets (+0x02000 / +0x12000). The
+		 * arm-smmu-v3 driver maps only the architected register pages,
+		 * leaving these for the SMMUv3 PMU driver. Offsets and the PMCG
+		 * interrupt are pending confirmation against a Malibu FDT.
+		 */
+		amb_smmu_pmcg: pmu@4192000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x04192000 0x0 0x1000>,
+			      <0x0 0x041a2000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		gsa_mba_syscon: syscon@5a00000 {
+			compatible = "google,gsa-mba-global", "syscon";
+			reg = <0x0 0x05a00000 0x0 0x30>;
+			status = "disabled";
+		};
+
+		gsa_ap_0_mba: mailbox@5a10000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x05a10000 0x0 0x1000>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&gsa_mba_syscon 0>;
+			status = "disabled";
+		};
+
+		/* Laguna dpu_smmu@ed80000, renamed and relocated. */
+		disp_smmu: iommu@f190000 {
+			compatible = "arm,smmu-v3";
+			reg = <0x0 0x0f190000 0x0 0x20000>;
+			#iommu-cells = <1>;
+			status = "disabled";
+		};
+
+		disp_smmu_pmcg: pmu@f192000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x0f192000 0x0 0x1000>,
+			      <0x0 0x0f1a2000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		/* PF-state block relocated from 0x34813000 / 0x5361500. */
+		gpu_pf_state: clock-controller@34812000 {
+			compatible = "google,mbu-gpu-pf-state";
+			reg = <0x0 0x34812000 0x0 0xc>,
+			      <0x0 0x0eb61500 0x0 0x44>;
+			reg-names = "pfsm-ns", "fabric_vote";
+			#clock-cells = <0>;
+			status = "disabled";
+		};
+
+		/* Base unchanged; stream IDs 0x0 and 0x1 preserved. */
+		gpu_smmu: iommu@34c00000 {
+			compatible = "arm,smmu-v3";
+			reg = <0x0 0x34c00000 0x0 0x20000>;
+			#iommu-cells = <1>;
+			status = "disabled";
+		};
+
+		/*
+		 * Laguna's 8 GPU register regions collapse to 3. The IMG core
+		 * compatible is left out until the Malibu core ID is read back.
+		 */
+		gpu0: gpu@34f00000 {
+			compatible = "google,mbu-gpu";
+			reg = <0x0 0x34f00000 0x0 0x100000>,
+			      <0x0 0x34e40000 0x0 0x54>,
+			      <0x0 0x34ea0000 0x0 0x4000>;
+			reg-names = "rgx", "mba_glue", "mba_client";
+			clocks = <&gpu_pf_state>;
+			clock-names = "gpu_pf_state";
+			iommus = <&gpu_smmu 0x0>, <&gpu_smmu 0x1>;
+			memory-region = <&gpu_fw_rmem>;
+			status = "disabled";
+		};
+
+		/* Relocated from 0x36200000. */
+		tpu_smmu: iommu@36100000 {
+			compatible = "arm,smmu-v3";
+			reg = <0x0 0x36100000 0x0 0x20000>;
+			#iommu-cells = <1>;
+			status = "disabled";
+		};
+
+		/*
+		 * Guest (VFIO) EdgeTPU mailbox apertures. Stream-ID windows:
+		 * guest0 0x100..0x190, guest1 0x200..0x290, guest2 0x300..0x390.
+		 * The per-guest stream-ID list and aperture span are pending
+		 * capture; the 0x4000 span is bounded by the node stride.
+		 */
+		tpu_guest0_mbox: tpu-mailboxes@36514000 {
+			reg = <0x0 0x36514000 0x0 0x4000>;
+			status = "disabled";
+		};
+
+		tpu_guest1_mbox: tpu-mailboxes@36518000 {
+			reg = <0x0 0x36518000 0x0 0x4000>;
+			status = "disabled";
+		};
+
+		tpu_guest2_mbox: tpu-mailboxes@3651c000 {
+			reg = <0x0 0x3651c000 0x0 0x4000>;
+			status = "disabled";
+		};
+
+		/*
+		 * Laguna "buenos" (2 regions, 10 host stream IDs 0x00..0x90)
+		 * becomes "santafe": 5 regions and 5 host stream IDs, with the
+		 * remaining contexts moved to the guest mailboxes above.
+		 */
+		santafe: edgetpu@36558000 {
+			compatible = "google,edgetpu-malibu";
+			reg = <0x0 0x36558000 0x0 0x3e9000>,
+			      <0x0 0x36009000 0x0 0xd034>,
+			      <0x0 0x3650c000 0x0 0x2000>,
+			      <0x0 0x3650e000 0x0 0x2000>,
+			      <0x0 0x36510000 0x0 0x2000>;
+			reg-names = "top", "lpcm", "kci_mailbox", "vii_mailbox",
+				    "iif_mailbox";
+			#dma-address-cells = <1>;
+			#dma-size-cells = <2>;
+			/* Preserved from Laguna: 0x84000000 + 0xf7bf00000. */
+			gcip-dma-window = <0x84000000 0xf 0x7bf00000>;
+			iommus = <&tpu_smmu 0x00>, <&tpu_smmu 0x10>,
+				 <&tpu_smmu 0x40>, <&tpu_smmu 0x80>,
+				 <&tpu_smmu 0x90>;
+			memory-region = <&tpu_fw_rmem>;
+			status = "disabled";
+		};
+
+		/* Laguna aur_smmu@385c0000, renamed and moved down 0x2000. */
+		aurdsp_smmu: iommu@385be000 {
+			compatible = "arm,smmu-v3";
+			reg = <0x0 0x385be000 0x0 0x20000>;
+			#iommu-cells = <1>;
+			status = "disabled";
+		};
+
+		/*
+		 * Aurora DSP: 2 cores (core2_mba removed). aur moves to
+		 * 0x388a0000 + 0x240000 and lpm stays at 0x38000000 + 0x40000.
+		 * Mailbox offsets follow the google,gxp-aurora.yaml example,
+		 * relative to the 0x38000000 Aurora block base. Retail parts
+		 * boot in work_mode=mcu (GSA-authenticated 0x5000-byte v2 "_pq"
+		 * header); work_mode=direct fails closed unless
+		 * google,allow-retail-direct-mode is set. Other captured deltas:
+		 * gcip-dma-window 0x2000000 + 0xc0000000 (was 0xee000000),
+		 * pmu-aur-status 0xeb400c0 (was 0x5330044), gxp-tpu-mbx-offset
+		 * 0x5c000 (preserved).
+		 */
+		gxp: gxp@388a0000 {
+			compatible = "google,gxp-mbu";
+			reg = <0x0 0x388a0000 0x0 0x240000>,
+			      <0x0 0x384c0000 0x0 0x1000>,
+			      <0x0 0x384e3000 0x0 0x1000>,
+			      <0x0 0x38440000 0x0 0x1000>,
+			      <0x0 0x38441000 0x0 0x1000>,
+			      <0x0 0x38442000 0x0 0x1000>,
+			      <0x0 0x38000000 0x0 0x40000>;
+			reg-names = "aur", "core0_mba", "core1_mba", "mcu0_kmba",
+				    "mcu0_umba", "iif_mailbox", "lpm";
+			iommus = <&aurdsp_smmu 0x0>;
+			gxp-fw-region = <&gxp_fw_rmem>;
+			gxp-secure-data-region = <&gxp_secure_data_rmem>;
+			gxp-mcu-fw-region = <&gxp_mcu_fw_rmem>;
+			operating-points-v2 = <&aurdsp_opp_table>;
+			status = "disabled";
+		};
+
+		/* Laguna ispfe_smmu@fd00000, renamed and relocated. */
+		med_smmu: iommu@3d190000 {
+			compatible = "arm,smmu-v3";
+			reg = <0x0 0x3d190000 0x0 0x20000>;
+			#iommu-cells = <1>;
+			status = "disabled";
+		};
+
+		med_smmu_pmcg: pmu@3d192000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x3d192000 0x0 0x1000>,
+			      <0x0 0x3d1a2000 0x0 0x1000>;
+			status = "disabled";
+		};
+	};
+};
