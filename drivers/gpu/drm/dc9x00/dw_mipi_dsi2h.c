@@ -516,11 +516,24 @@ static void dw_dsi2h_bridge_atomic_post_disable(struct drm_bridge *bridge,
 
 	mutex_lock(&ctx->lock);
 	ctx->host_ready = false;
-	dw_dsi2h_set_op_mode(ctx, DSI2H_MODE_IDLE);
-	if (readl_poll_timeout(ctx->regs + DSI2H_CORE_STATUS, sts, !sts,
-			       DSI2H_POLL_INTERVAL_US, DSI2H_POLL_TIMEOUT_US))
+	writel(0, ctx->regs + DSI2H_IPI_PIX_PKT_CFG);
+	if (dw_dsi2h_set_op_mode(ctx, DSI2H_MODE_IDLE))
+		writel(DSI2H_MODE_RESET, ctx->regs + DSI2H_MODE_CTRL);
+	/*
+	 * CORE_BUSY (bit 0) remains set while the controller is powered in IDLE
+	 * mode; poll only the FIFO and active engine drain bits so normal
+	 * fold switches complete without a 50 ms timeout while still catching
+	 * genuinely stuck transfers.
+	 */
+	if (readl_poll_timeout(ctx->regs + DSI2H_CORE_STATUS, sts,
+			       !(sts & DSI2H_CORE_DRAIN_MASK),
+			       DSI2H_POLL_INTERVAL_US, DSI2H_POLL_TIMEOUT_US)) {
 		dw_dsi2h_dump_diag(ctx, "post_disable_idle_timeout");
+		writel(0, ctx->regs + DSI2H_CRI_TX_CTRL);
+		writel(DSI2H_MODE_RESET, ctx->regs + DSI2H_MODE_CTRL);
+	}
 	writel(0, ctx->regs + DSI2H_PWR_UP);
+	readl(ctx->regs + DSI2H_PWR_UP);
 	phy_power_off(ctx->phy);
 	phy_exit(ctx->phy);
 	pm_runtime_put_sync(ctx->dev);
