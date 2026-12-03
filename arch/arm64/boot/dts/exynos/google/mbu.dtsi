@@ -142,16 +142,21 @@
 		};
 
 		/*
-		 * MMU-700 TCU PMCG pages 0/1 inside the 128 KiB SMMU window, at
-		 * the Arm TCU register-map offsets (+0x02000 / +0x12000). The
-		 * arm-smmu-v3 driver maps only the architected register pages,
-		 * leaving these for the SMMUv3 PMU driver. Offsets and the PMCG
-		 * interrupt are pending confirmation against a Malibu FDT.
+		 * MMU-700 TCU PMCG at the Arm TCU register-map offsets: page 0
+		 * at SMMU base + 0x02000 and counter page 1 at SMMU base +
+		 * 0x22000. The MMU-700 sets SMMU_PMCG_CFGR.RELOC_CTRS, so the
+		 * SMMUv3 PMU driver accesses the counters through this second
+		 * reg entry. (+0x12000 is TBU PMCG page 1, relative to a TBU
+		 * base, not the TCU.) Page 1 lies beyond the 0x20000 (128 KiB)
+		 * TCU window described above. Keep this node and its disp/med
+		 * siblings disabled until hardware or a stock Malibu DTB
+		 * confirms that the SoC exposes the counter page at +0x22000,
+		 * together with the PMCG interrupt.
 		 */
 		amb_smmu_pmcg: pmu@4192000 {
 			compatible = "arm,smmu-v3-pmcg";
 			reg = <0x0 0x04192000 0x0 0x1000>,
-			      <0x0 0x041a2000 0x0 0x1000>;
+			      <0x0 0x041b2000 0x0 0x1000>;
 			status = "disabled";
 		};
 
@@ -177,10 +182,14 @@
 			status = "disabled";
 		};
 
+		/*
+		 * TCU PMCG pages at +0x02000 / +0x22000, as for amb_smmu_pmcg.
+		 * Page 1 exposure on Malibu is unverified; keep disabled.
+		 */
 		disp_smmu_pmcg: pmu@f192000 {
 			compatible = "arm,smmu-v3-pmcg";
 			reg = <0x0 0x0f192000 0x0 0x1000>,
-			      <0x0 0x0f1a2000 0x0 0x1000>;
+			      <0x0 0x0f1b2000 0x0 0x1000>;
 			status = "disabled";
 		};
 
@@ -320,10 +329,14 @@
 			status = "disabled";
 		};
 
+		/*
+		 * TCU PMCG pages at +0x02000 / +0x22000, as for amb_smmu_pmcg.
+		 * Page 1 exposure on Malibu is unverified; keep disabled.
+		 */
 		med_smmu_pmcg: pmu@3d192000 {
 			compatible = "arm,smmu-v3-pmcg";
 			reg = <0x0 0x3d192000 0x0 0x1000>,
-			      <0x0 0x3d1a2000 0x0 0x1000>;
+			      <0x0 0x3d1b2000 0x0 0x1000>;
 			status = "disabled";
 		};
 	};
