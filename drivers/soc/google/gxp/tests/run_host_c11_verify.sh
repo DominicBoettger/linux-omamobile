@@ -601,13 +601,89 @@ static void test_concurrent_shared_region_stress(void)
 	host_sim_region_destroy(&shared);
 }
 
+static void test_retail_direct_mode_gate(void)
+{
+	/* work_mode=mcu is always permitted (retail Malibu default). */
+	assert(gxp_direct_mode_gate(GXP_LOGIC_MODE_MCU, true, false) == 0);
+	assert(gxp_direct_mode_gate(GXP_LOGIC_MODE_MCU, false, false) == 0);
+	/* Retail TZPC-locked Aurora fails closed without explicit opt-in. */
+	assert(gxp_direct_mode_gate(GXP_LOGIC_MODE_DIRECT, true, false) == -EPERM);
+	assert(gxp_direct_mode_gate(GXP_LOGIC_MODE_DIRECT, true, true) == 0);
+	/* Non-retail targets keep their existing direct-mode behavior. */
+	assert(gxp_direct_mode_gate(GXP_LOGIC_MODE_DIRECT, false, false) == 0);
+	assert(gxp_direct_mode_gate((enum gxp_logic_work_mode)7, false, true) ==
+	       -EINVAL);
+	assert(GXP_RETAIL_CORE0_CSR_PA == 0x38a04004ULL);
+	assert(GXP_MCU_GSA_PQ_HEADER_SIZE == 0x5000U);
+}
+
+/* Mirrors gxp_scratchpad_init_locked(): retail gate before any allocation. */
+static int host_sim_guarded_init(const struct gxp_scratchpad_policy *pol,
+				 bool retail_tzpc_locked, bool opt_in,
+				 struct host_sim_region *reg)
+{
+	int rc;
+
+	if (!pol)
+		return -EINVAL;
+	rc = gxp_direct_mode_gate(pol->work_mode, retail_tzpc_locked, opt_in);
+	if (rc)
+		return rc;
+	return host_sim_init(pol, 0, 0, 0, 0, ~0ULL, NULL, 0, reg);
+}
+
+static void test_retail_gate_precedes_every_entrypoint(void)
+{
+	struct gxp_scratchpad_policy pol = {
+		.work_mode = GXP_LOGIC_MODE_DIRECT,
+		.dt_present = true,
+		.dt_base = 0xa1300000ULL,
+		.dt_size = 0x00060000ULL,
+		.page_size = GXP_SCRATCHPAD_PAGE_SIZE,
+		.protected_ranges = g_protected,
+		.num_protected = 3,
+	};
+	struct host_sim_region reg;
+	int live = atomic_load(&g_live_allocs);
+	uint64_t gen = 0;
+
+	host_sim_region_prepare(&reg);
+
+	/* Retail direct mode without opt-in: refused, nothing allocated. */
+	assert(host_sim_guarded_init(&pol, true, false, &reg) == -EPERM);
+	assert(!reg.active && !reg.vaddr);
+	assert(atomic_load(&g_live_allocs) == live);
+
+	/* No secondary entrypoint can reach an unactivated region. */
+	assert(host_sim_acquire(&reg, &gen) == -ENODEV && gen == 0);
+	assert(host_sim_dma_begin(&reg, 1) == -ENODEV);
+	assert(host_sim_sync_for_cpu(&reg, 1) == -ENODEV);
+	assert(host_sim_sync_for_device(&reg, 1) == -ENODEV);
+	assert(host_sim_exit(&reg) == 0);
+
+	/* Retail work_mode=mcu stays a no-op. */
+	pol.work_mode = GXP_LOGIC_MODE_MCU;
+	assert(host_sim_guarded_init(&pol, true, false, &reg) == 0);
+	assert(!reg.active && atomic_load(&g_live_allocs) == live);
+
+	/* Explicit opt-in activates direct mode normally. */
+	pol.work_mode = GXP_LOGIC_MODE_DIRECT;
+	assert(host_sim_guarded_init(&pol, true, true, &reg) == 0);
+	assert(reg.active && atomic_load(&g_live_allocs) == live + 1);
+	assert(host_sim_exit(&reg) == 0);
+	assert(atomic_load(&g_live_allocs) == live);
+	host_sim_region_destroy(&reg);
+}
+
 int main(void)
 {
 	test_dt_present_rmem_and_cells();
 	test_dt_omitted_fallback_and_iova_guards();
 	test_protected_truncation_malformed_and_modes();
 	test_concurrent_shared_region_stress();
-	printf("GXP_HOST_C11_VERIFY PASS: 4 suites + 1200 borrow/gen races (teardowns=%d)\n",
+	test_retail_direct_mode_gate();
+	test_retail_gate_precedes_every_entrypoint();
+	printf("GXP_HOST_C11_VERIFY PASS: 6 suites + 1200 borrow/gen races (teardowns=%d)\n",
 	       atomic_load(&g_teardowns));
 	return 0;
 }

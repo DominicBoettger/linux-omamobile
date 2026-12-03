@@ -12,6 +12,11 @@ config GOOGLE_GXP_SCRATCHPAD
 	  (gxp-secure-data-region and gxp-mcu-fw-region), while leaving
 	  default work_mode=mcu behavior untouched.
 
+	  On retail TZPC-locked Aurora parts (google,gxp-mbu), work_mode=direct
+	  fails closed with -EPERM unless explicitly enabled through the
+	  allow_retail_direct_mode module parameter or the
+	  google,allow-retail-direct-mode DT property.
+
 	  See Documentation/devicetree/bindings/soc/google/google,gxp-aurora.yaml
 	  and drivers/soc/google/gxp/dts/gxp-direct-scratchpad.dtso.
 

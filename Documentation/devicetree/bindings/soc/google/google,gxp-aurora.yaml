@@ -23,6 +23,12 @@ description:
   /reserved-memory node must preserve the base DT #address-cells (<2>) and
   #size-cells (<2>) properties with 4-cell reg entries.
 
+  Retail google,gxp-mbu (Malibu) parts default to work_mode=mcu, where GSA
+  authenticates the MCU firmware and TZPC keeps the Aurora Core 0 CSR block
+  (PA 0x38a04004) secure-only. On these parts work_mode=direct fails closed
+  with -EPERM unless google,allow-retail-direct-mode is present (or the
+  allow_retail_direct_mode module parameter is set).
+
 properties:
   compatible:
     enum:
@@ -85,6 +91,16 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
       Reserved memory region for MCU firmware and control tables.
+
+  google,allow-retail-direct-mode:
+    type: boolean
+    description:
+      Explicit opt-in permitting work_mode=direct on retail TZPC-locked
+      Aurora silicon (google,gxp-mbu). Absent by default, so direct mode
+      fails closed with -EPERM. Only set this on firmware that programs the
+      TZPC so the AP may access the Aurora Core 0 CSR block non-securely.
+
+  operating-points-v2: true
 
 required:
   - compatible

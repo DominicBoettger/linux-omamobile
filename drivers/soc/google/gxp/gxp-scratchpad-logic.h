@@ -282,4 +282,32 @@ gxp_scratchpad_plan_init(const struct gxp_scratchpad_policy *pol,
 	return 0;
 }
 
+/*
+ * Retail execution-mode policy for TZPC-locked Aurora parts (google,gxp-mbu).
+ *
+ * Retail silicon boots Aurora in work_mode=mcu: GSA authenticates the MCU
+ * firmware from a 0x5000-byte v2 "_pq" header and the Core 0 CSR block
+ * (PA 0x38a04004) stays TZPC-isolated behind the secure MCU boot. A
+ * non-secure AP access to that CSR on retail TrustZone raises an immediate
+ * access-control warm reset, so work_mode=direct must fail closed on these
+ * parts unless the integrator explicitly opts in on firmware that programs
+ * the TZPC non-secure.
+ */
+#define GXP_RETAIL_CORE0_CSR_PA			0x38a04004ULL
+#define GXP_MCU_GSA_PQ_HEADER_SIZE		0x5000U
+
+static inline int
+gxp_direct_mode_gate(enum gxp_logic_work_mode mode, bool retail_tzpc_locked,
+		     bool allow_retail_direct)
+{
+	if (mode == GXP_LOGIC_MODE_MCU)
+		return 0;
+	if (mode != GXP_LOGIC_MODE_DIRECT)
+		return -EINVAL;
+	if (retail_tzpc_locked && !allow_retail_direct)
+		return -EPERM;
+
+	return 0;
+}
+
 #endif /* _GXP_SCRATCHPAD_LOGIC_H */

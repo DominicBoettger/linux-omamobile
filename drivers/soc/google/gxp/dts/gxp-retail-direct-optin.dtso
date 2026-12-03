@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * Clean-room DT overlay that explicitly opts a retail TZPC-locked Aurora DSP
+ * (google,gxp-mbu) into work_mode=direct.
+ *
+ * Retail parts default to work_mode=mcu: GSA authenticates the MCU firmware
+ * and TZPC keeps the Aurora Core 0 CSR block (PA 0x38a04004) secure-only, so
+ * a non-secure AP access raises an access-control warm reset. Without this
+ * property gxp_scratchpad_init() refuses work_mode=direct with -EPERM.
+ *
+ * Only apply this on firmware that programs the TZPC non-secure for that
+ * block, together with gxp-direct-scratchpad.dtso (the scratchpad carveout
+ * must be in the boot-time DTB).
+ *
+ * Copyright (C) 2026 FreeSilicon Contributors
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target = <&gxp>;
+
+		__overlay__ {
+			google,allow-retail-direct-mode;
+		};
+	};
+};
