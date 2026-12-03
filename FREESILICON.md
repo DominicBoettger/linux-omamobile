@@ -39,18 +39,28 @@ Upstream Linux kernel documentation remains untouched in [`README`](README) so r
 - TZPC keeps the Aurora Core 0 CSR block (`PA 0x38a04004`) secure-only on retail firmware. A non-secure AP access raises an immediate access-control warm reset, so the AP must never touch it on retail firmware.
 - For `google,gxp-mbu` devices, `gxp_scratchpad_init()` refuses `work_mode=direct` with `-EPERM` and logs the reason. It only allows direct mode after an explicit opt-in: the `allow_retail_direct_mode=1` module parameter or the `google,allow-retail-direct-mode` DT property (`drivers/soc/google/gxp/dts/gxp-retail-direct-optin.dtso`). Only opt in on firmware that programs the TZPC non-secure, and only with `gxp-direct-scratchpad.dtso` merged into the boot-time DTB.
 - Non-retail compatibles (`google,gxp-aurora`) keep their existing direct-mode behaviour.
+- Guard scope in this tree: `drivers/soc/google/gxp/` has no platform driver, probe routine or Aurora CSR mapping, and nothing in-tree outside that directory calls its API. The only entrypoint that maps or allocates direct-mode memory is the exported `gxp_scratchpad_init()`. It takes the lifecycle mutex and calls `gxp_scratchpad_init_locked()`, which returns early for `work_mode=mcu`. Otherwise it runs `gxp_check_direct_mode_allowed()` before it parses DT ranges, calls `request_mem_region()` or `memremap()`, or allocates and DMA-maps fallback pages.
+- The other exported calls only work on a region that `gxp_scratchpad_init()` has already activated. On an inactive region, `acquire`, `dma_begin`, `sync_for_cpu` and `sync_for_device` return `-ENODEV`. `release` and `dma_end` warn and do nothing, and `exit` only clears the fields. `gxp_parse_work_mode()` and the `work_mode` module parameter only parse and store the mode. KUnit (`gxp_kunit_test_inactive_region_entrypoints`) and `tests/run_host_c11_verify.sh` cover this ordering. The guard does not cover out-of-tree drivers that program Aurora CSRs directly; they must make the same check.
 
 ### Path C RAM boot (NS-EL1 `arm-smmu-v3`, no pKVM)
 
 Path C runs the mainline `arm-smmu-v3` driver and the SMMUv3 PMCG PMU from non-secure EL1, with no pKVM hypervisor taking the SMMUs over for host Stage-2. It does not touch `PA 0x38a04004`.
 
+**Boot DTB prerequisite.** Path C supplies a kernel and a config fragment only. It does not ship a Malibu boot DTB. `mbu.dtsi` is a Stage 2 topology scaffold: no board `.dts` includes it, and its `arm,smmu-v3` and `arm,smmu-v3-pmcg` nodes are `status = "disabled"` with no interrupt, clock or power-domain wiring. The in-tree topology therefore cannot produce SMMU or PMCG devices. With `fastboot boot`, the kernel uses whatever DTB the bootloader passes, which is normally the stock `vendor_boot` Malibu DTB. You can also supply a complete board DTB. Either way, the SMMU and PMCG checks in step 4 apply only if the active DTB has:
+
+- enabled (`okay`) `arm,smmu-v3` MMU-700 nodes with their interrupt or MSI routing, clocks and power domains; and
+- for the PMCG check, enabled `arm,smmu-v3-pmcg` nodes with their own interrupt routing.
+
+Stock Malibu DTBs describe the SMMUv3 instances. Whether a given build exposes them through mainline-compatible `arm,smmu-v3` bindings, and whether it includes and enables PMCG nodes, depends on the shipped DTB. If the active DTB lacks these nodes, step 4 tells you nothing about this kernel or its configuration.
+
 1. Build: `make ARCH=arm64 defconfig malibu_path_c.config && make ARCH=arm64 Image.gz`. The fragment sets `ARM_SMMU_V3=y`, `ARM_SMMU_V3_PMU=y`, `GOOGLE_GXP_SCRATCHPAD=y` and `# CONFIG_KVM is not set`.
 2. Package the kernel into a boot image using the same header version as the device's stock boot image. Append `id_aa64mmfr1.vh=0` to the command line so the kernel stays at EL1 under the EL2 hyp stub. For measurement runs, also append `arm64.nomte`.
-3. RAM-boot it on an owned, bootloader-unlocked device with `fastboot boot <image>`. Never `fastboot flash`; a reboot returns to the stock slot.
+3. RAM-boot it on an owned, bootloader-unlocked device with `fastboot boot <image>`. Never `fastboot flash`; a reboot returns to the stock slot. The kernel runs on the bootloader-supplied DTB (see the boot DTB prerequisite above).
 4. Check the result:
-   - `dmesg | grep -i smmu` shows the arm-smmu-v3 probe.
-   - `ls /sys/bus/event_source/devices/ | grep smmuv3_pmcg` lists the PMCG PMUs.
-   - `cat /sys/module/gxp_scratchpad/parameters/work_mode` reports `mcu`.
+   - Check the active DTB first: `grep -rl --include=compatible -e arm,smmu-v3 -e arm,smmu-v3-pmcg /sys/firmware/devicetree/base` lists the SMMU and PMCG nodes, and each node's `status` file must be absent or read `okay`.
+   - Only if enabled `arm,smmu-v3` nodes are present: `dmesg | grep -i smmu` shows the arm-smmu-v3 probe.
+   - Only if enabled `arm,smmu-v3-pmcg` nodes are present: `ls /sys/bus/event_source/devices/ | grep smmuv3_pmcg` lists the PMCG PMUs.
+   - Regardless of the DTB: `cat /sys/module/gxp_scratchpad/parameters/work_mode` reports `mcu`.
 
 ---
 

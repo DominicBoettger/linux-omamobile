@@ -267,12 +267,46 @@ static void gxp_kunit_test_retail_direct_mode_gate(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, GXP_MCU_GSA_PQ_HEADER_SIZE, 0x5000U);
 }
 
+/*
+ * gxp_scratchpad_init() is the only entrypoint that maps or allocates
+ * direct-mode memory, and it runs gxp_check_direct_mode_allowed() first.
+ * Every other exported call must refuse a region it has not activated.
+ */
+static void gxp_kunit_test_inactive_region_entrypoints(struct kunit *test)
+{
+	struct gxp_scratchpad_config cfg = { .work_mode = GXP_WORK_MODE_DIRECT };
+	struct gxp_scratchpad_region region;
+	u64 gen = 0;
+
+	memset(&region, 0, sizeof(region));
+
+	/* Direct mode with no device is rejected before the retail guard. */
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_init(NULL, &cfg, &region), -EINVAL);
+	KUNIT_EXPECT_FALSE(test, region.active);
+
+	/* work_mode=mcu is a no-op that never activates the region. */
+	cfg.work_mode = GXP_WORK_MODE_MCU;
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_init(NULL, &cfg, &region), 0);
+	KUNIT_EXPECT_FALSE(test, region.active);
+	KUNIT_EXPECT_EQ(test, region.source, GXP_SCRATCHPAD_SOURCE_NONE);
+
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_acquire(&region, &gen), -ENODEV);
+	KUNIT_EXPECT_EQ(test, gen, 0ULL);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_dma_begin(&region, 1), -ENODEV);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_cpu(&region, 1), -ENODEV);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_sync_for_device(&region, 1), -ENODEV);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_exit(&region), 0);
+	KUNIT_EXPECT_FALSE(test, region.active);
+	KUNIT_EXPECT_NULL(test, region.vaddr);
+}
+
 static struct kunit_case gxp_scratchpad_kunit_cases[] = {
 	KUNIT_CASE(gxp_kunit_test_dt_present_and_rmem_match),
 	KUNIT_CASE(gxp_kunit_test_dt_omitted_fallback_and_bounds),
 	KUNIT_CASE(gxp_kunit_test_protected_validation_and_many),
 	KUNIT_CASE(gxp_kunit_test_strict_mode_generation_and_borrow),
 	KUNIT_CASE(gxp_kunit_test_retail_direct_mode_gate),
+	KUNIT_CASE(gxp_kunit_test_inactive_region_entrypoints),
 	{}
 };
 
