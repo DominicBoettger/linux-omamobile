@@ -86,7 +86,9 @@
  * end's CSIS core, whose image logical channel (LoCH) takes a link's data
  * type on one virtual channel and writes it to memory through its Bayer
  * WDMA (zumapro-csis-core.h). Without the core's registers in the device
- * tree the link runs alone (as link_only), counting frames.
+ * tree the link runs alone (as link_only), counting frames. zuma (Tensor G3)
+ * takes the same path; its core and link registers are assumed to match
+ * zumapro's (see gs201_csis_zuma).
  */
 struct gs201_csis_soc {
 	bool wdma;		/* gs201's CSIS WDMA, routing and CSIS sysreg */
@@ -144,7 +146,7 @@ struct gs201_csis_stats {
 	u32 dropped;
 	u32 missed_fe;
 	u32 link_irqs;
-	u32 core_irqs;		/* zumapro: core interrupts this link handled */
+	u32 core_irqs;		/* zuma/zumapro: core interrupts this link handled */
 	u32 core_last_agg;
 	u32 core_last_proc;
 	u32 wdma_started_at;	/* the link frame end the WDMA started at */
@@ -165,13 +167,13 @@ struct gs201_csis_stats {
 struct gs201_csis {
 	struct dev_pm_qos_request mif_req;	/* MIF floor while the WDMA runs */
 	const struct gs201_csis_soc *soc;
-	void __iomem *core;	/* zumapro: the CSIS core page, or NULL */
-	unsigned int loch;	/* zumapro: the image LoCH this link writes through */
-	void *sq_buf;		/* zumapro: the LoCH's status queue */
+	void __iomem *core;	/* zuma/zumapro: the CSIS core page, or NULL */
+	unsigned int loch;	/* zuma/zumapro: the image LoCH this link writes through */
+	void *sq_buf;		/* zuma/zumapro: the LoCH's status queue */
 	dma_addr_t sq_dma;
-	struct clk *fe_clk;	/* zumapro: the ISP front end's NOC clock */
+	struct clk *fe_clk;	/* zuma/zumapro: the ISP front end's NOC clock */
 	unsigned long fe_rate_old;
-	void *scratch;		/* zumapro: frames with no buffer go here */
+	void *scratch;		/* zuma/zumapro: frames with no buffer go here */
 	dma_addr_t scratch_dma;
 	size_t scratch_size;
 	struct device *dev;
@@ -358,24 +360,29 @@ MODULE_PARM_DESC(wdma_line_irq, "Count WDMA line ends per channel (bring-up; man
  * stock uses quad, 2), to try how a C-PHY link hands its lines to the
  * WDMA.
  */
-/* zumapro bring-up: the CSIS core's memory format and the link's parallel mode */
+/*
+ * zuma/zumapro bring-up: the CSIS core's memory format and the link's
+ * parallel mode
+ */
 static int zp_mem_fmt = -1;
 module_param(zp_mem_fmt, int, 0644);
-MODULE_PARM_DESC(zp_mem_fmt, "zumapro Bayer WDMA memory format (bring-up; default RAW10 packed 4, 2 RAW16)");
+MODULE_PARM_DESC(zp_mem_fmt, "zuma/zumapro Bayer WDMA memory format (bring-up; default RAW10 packed 4, 2 RAW16)");
 
 /*
- * zumapro: ABL leaves the front end's NOC clock at a sixth of SHARED3
- * (111 MHz); the main camera's C-PHY link (18.8 Gbps) then overruns the
- * front end (link ERR_DESKEW_OVER, short frames). While a link streams, the
+ * Measured on zumapro (zuma uses the same default, unmeasured): ABL leaves
+ * the front end's NOC clock at a sixth of SHARED3 (111 MHz); the main
+ * camera's C-PHY link (18.8 Gbps) then overruns the front end (link
+ * ERR_DESKEW_OVER, short frames). While a link streams, the
  * INT DVFS domain (the clock's rail) goes up first, then the clock.
  */
 static unsigned int fe_khz = 331776;
 module_param(fe_khz, uint, 0644);
-MODULE_PARM_DESC(fe_khz, "zumapro ISP-FE NOC clock in kHz while streaming (0: leave it)");
+MODULE_PARM_DESC(fe_khz, "zuma/zumapro ISP-FE NOC clock in kHz while streaming (0: leave it)");
 
+/* TODO: zumapro's INT rate; whether zuma's INT has this operating point is unknown */
 static unsigned int fe_int_khz = 533000;
 module_param(fe_int_khz, uint, 0644);
-MODULE_PARM_DESC(fe_int_khz, "zumapro INT DVFS rate in kHz while streaming, before the ISP-FE clock (0: leave it)");
+MODULE_PARM_DESC(fe_int_khz, "zuma/zumapro INT DVFS rate in kHz while streaming, before the ISP-FE clock (default zumapro's point; 0: leave it)");
 
 static int cmn_ctrl_extra = -1;
 module_param(cmn_ctrl_extra, int, 0644);
@@ -383,7 +390,7 @@ MODULE_PARM_DESC(cmn_ctrl_extra, "Extra link CMN_CTRL bits (bring-up; default th
 
 static int zp_dt = -1;
 module_param(zp_dt, int, 0644);
-MODULE_PARM_DESC(zp_dt, "zumapro LoCH data type code (bring-up; default from the CSI-2 data type)");
+MODULE_PARM_DESC(zp_dt, "zuma/zumapro LoCH data type code (bring-up; default from the CSI-2 data type)");
 
 static int parallel_mode = -1;
 module_param(parallel_mode, int, 0644);
@@ -391,7 +398,7 @@ MODULE_PARM_DESC(parallel_mode, "Link channel parallel mode, ISP_CONFIG bits 15:
 
 static int pixel_mode = -1;
 module_param(pixel_mode, int, 0644);
-MODULE_PARM_DESC(pixel_mode, "Link channel pixel mode, 0-3 (bring-up; default the SoC's: gs201 2, quad; zumapro 3)");
+MODULE_PARM_DESC(pixel_mode, "Link channel pixel mode, 0-3 (bring-up; default the SoC's: gs201 2, quad; zumapro 3, zuma the same, unverified)");
 
 /*
  * Bring-up: start the WDMA channel only at the link's Nth frame end after
@@ -710,7 +717,7 @@ static void gs201_csis_link_start(struct gs201_csis *csis,
 }
 
 /* -----------------------------------------------------------------------------
- * Hardware: the zumapro CSIS core's image LoCH
+ * Hardware: the zuma/zumapro CSIS core's image LoCH
  */
 
 static inline u32 core_read(struct gs201_csis *csis, u32 reg)
@@ -1254,9 +1261,9 @@ static irqreturn_t gs201_csis_wdma_irq(int irq, void *data)
 }
 
 /*
- * zumapro: the CSIS core's interrupt is shared by every LoCH. Start of frame
- * latched the slot address: that buffer becomes active and the next is
- * programmed; DMA done completes it.
+ * zuma/zumapro: the CSIS core's interrupt is shared by every LoCH. Start of
+ * frame latched the slot address: that buffer becomes active and the next
+ * is programmed; DMA done completes it.
  */
 static irqreturn_t zp_core_irq(int irq, void *data)
 {
@@ -1932,7 +1939,7 @@ static void gs201_csis_buf_queue(struct vb2_buffer *vb)
 
 	spin_lock_irqsave(&csis->slock, flags);
 	list_add_tail(&buf->list, &csis->pending);
-	/* zumapro programs the slot at frame start only */
+	/* the zuma/zumapro core programs the slot at frame start only */
 	if (!csis->next && vb2_start_streaming_called(vb->vb2_queue) &&
 	    !csis->core)
 		gs201_csis_next_buffer(csis);
@@ -2502,7 +2509,7 @@ static int gs201_csis_probe(struct platform_device *pdev)
 		return PTR_ERR(csis->link);
 
 	if (!csis->soc->wdma) {
-		/* zumapro: the CSIS core page, optional (without it, link only) */
+		/* zuma/zumapro: the CSIS core page, optional (without it, link only) */
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "core");
 		if (res) {
 			csis->core = devm_ioremap(dev, res->start, resource_size(res));
@@ -2691,8 +2698,29 @@ static const struct gs201_csis_soc gs201_csis_zumapro = {
 	.dma_bits = ZP_ADDR_BITS,
 };
 
+/*
+ * zuma (Tensor G3): the zumapro path. Google's zuma event table puts the
+ * CSIS core's aggregate and LoCH image interrupt registers at zumapro's
+ * offsets; the rest of the core and link is unverified on zuma.
+ */
+static const struct gs201_csis_soc gs201_csis_zuma = {
+	/* Links 0-11: IRQ_CSIS0..11_ISPFE in Google's zuma DT */
+	.num_links = 12,
+	/* TODO: zumapro HAL value; zuma's CMN_CTRL bits 15:12 are unknown */
+	.cmn_ctrl_extra = ZP_LINK_CMN_CTRL_F12,
+	/* TODO: zumapro's pixel mode; unverified on zuma */
+	.pixel_mode = ZP_LINK_PIXEL_MODE,
+	/* TODO: zumapro's WDMA address width; unverified on zuma */
+	.dma_bits = ZP_ADDR_BITS,
+	/*
+	 * TODO: dbg_bit23 and phy_cmn_ctrl left off as on zumapro; zuma's
+	 * camera software is not read for either, nor its link version.
+	 */
+};
+
 static const struct of_device_id gs201_csis_of_match[] = {
 	{ .compatible = "google,gs201-csis", .data = &gs201_csis_gs201 },
+	{ .compatible = "google,zuma-csis", .data = &gs201_csis_zuma },
 	{ .compatible = "google,zumapro-csis", .data = &gs201_csis_zumapro },
 	{ }
 };
@@ -2708,5 +2736,5 @@ static struct platform_driver gs201_csis_driver = {
 };
 module_platform_driver(gs201_csis_driver);
 
-MODULE_DESCRIPTION("Google gs201 CSIS camera receiver and WDMA driver");
+MODULE_DESCRIPTION("Google gs201, zuma and zumapro CSIS camera receiver driver");
 MODULE_LICENSE("GPL");
