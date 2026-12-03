@@ -7,9 +7,13 @@
  * Copyright (C) 2026 FreeSilicon Contributors
  */
 
+#include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/gxp/gxp-scratchpad.h>
+#include <linux/of.h>
+#include <linux/property.h>
 #include <linux/string.h>
 
 static const struct gxp_logic_range test_protected[] = {
@@ -300,6 +304,107 @@ static void gxp_kunit_test_inactive_region_entrypoints(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, region.vaddr);
 }
 
+static const char gxp_kunit_mbu_compatible[] = "google,gxp-mbu";
+
+/*
+ * Build a minimal static-lifetime OF node carrying the retail compatible,
+ * optionally with the google,allow-retail-direct-mode boolean property.
+ */
+static struct device_node *gxp_kunit_mbu_node(struct kunit *test, bool opt_in)
+{
+	struct property *compat;
+	struct device_node *np;
+
+	np = kunit_kzalloc(test, sizeof(*np), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	compat = kunit_kzalloc(test, sizeof(*compat), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, compat);
+
+	compat->name = "compatible";
+	compat->value = (void *)gxp_kunit_mbu_compatible;
+	compat->length = sizeof(gxp_kunit_mbu_compatible);
+
+	if (opt_in) {
+		struct property *allow;
+
+		allow = kunit_kzalloc(test, sizeof(*allow), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, allow);
+		allow->name = "google,allow-retail-direct-mode";
+		compat->next = allow;
+	}
+
+	np->name = "gxp";
+	np->full_name = "gxp@388a0000";
+	np->properties = compat;
+	of_node_init(np);
+
+	return np;
+}
+
+/*
+ * Drive the exported gxp_scratchpad_init() with a device whose OF node
+ * carries the retail google,gxp-mbu compatible. Without an opt-in, the
+ * retail guard must refuse work_mode=direct with -EPERM and leave the
+ * region inactive. With the DT opt-in, init must get past the guard; it
+ * then fails in the policy step because the node describes no scratchpad
+ * region and the coherent fallback is disabled, so nothing is mapped.
+ */
+static void gxp_kunit_test_retail_init_refuses_direct(struct kunit *test)
+{
+	struct gxp_scratchpad_config cfg = {
+		.work_mode = GXP_WORK_MODE_DIRECT,
+		.allow_coherent_fallback = false,
+	};
+	bool saved_opt_in = allow_retail_direct_mode;
+	struct gxp_scratchpad_region region;
+	struct device_node *np;
+	struct device *dev;
+	u64 gen = 0;
+	int rc;
+
+	dev = kunit_device_register(test, "gxp-mbu-retail");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	/* Retail node, no DT opt-in, module parameter off. */
+	np = gxp_kunit_mbu_node(test, false);
+	KUNIT_EXPECT_GT(test, of_device_is_compatible(np, "google,gxp-mbu"), 0);
+	KUNIT_EXPECT_FALSE(test,
+			   of_property_read_bool(np, "google,allow-retail-direct-mode"));
+
+	memset(&region, 0, sizeof(region));
+	allow_retail_direct_mode = false;
+	device_set_node(dev, of_fwnode_handle(np));
+	rc = gxp_scratchpad_init(dev, &cfg, &region);
+	device_set_node(dev, NULL);
+	allow_retail_direct_mode = saved_opt_in;
+
+	KUNIT_EXPECT_EQ(test, rc, -EPERM);
+	KUNIT_EXPECT_FALSE(test, region.active);
+	KUNIT_EXPECT_FALSE(test, region.closing);
+	KUNIT_EXPECT_EQ(test, region.source, GXP_SCRATCHPAD_SOURCE_NONE);
+	KUNIT_EXPECT_NULL(test, region.vaddr);
+	KUNIT_EXPECT_EQ(test, region.generation, 0ULL);
+	KUNIT_EXPECT_EQ(test, gxp_scratchpad_acquire(&region, &gen), -ENODEV);
+	KUNIT_EXPECT_EQ(test, gen, 0ULL);
+
+	/* Same retail node with the DT opt-in: the guard no longer refuses. */
+	np = gxp_kunit_mbu_node(test, true);
+	KUNIT_EXPECT_TRUE(test,
+			  of_property_read_bool(np, "google,allow-retail-direct-mode"));
+
+	memset(&region, 0, sizeof(region));
+	allow_retail_direct_mode = false;
+	device_set_node(dev, of_fwnode_handle(np));
+	rc = gxp_scratchpad_init(dev, &cfg, &region);
+	device_set_node(dev, NULL);
+	allow_retail_direct_mode = saved_opt_in;
+
+	KUNIT_EXPECT_NE(test, rc, -EPERM);
+	KUNIT_EXPECT_EQ(test, rc, -ENODEV);
+	KUNIT_EXPECT_FALSE(test, region.active);
+	KUNIT_EXPECT_NULL(test, region.vaddr);
+}
+
 static struct kunit_case gxp_scratchpad_kunit_cases[] = {
 	KUNIT_CASE(gxp_kunit_test_dt_present_and_rmem_match),
 	KUNIT_CASE(gxp_kunit_test_dt_omitted_fallback_and_bounds),
@@ -307,6 +412,7 @@ static struct kunit_case gxp_scratchpad_kunit_cases[] = {
 	KUNIT_CASE(gxp_kunit_test_strict_mode_generation_and_borrow),
 	KUNIT_CASE(gxp_kunit_test_retail_direct_mode_gate),
 	KUNIT_CASE(gxp_kunit_test_inactive_region_entrypoints),
+	KUNIT_CASE(gxp_kunit_test_retail_init_refuses_direct),
 	{}
 };
 
