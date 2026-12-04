@@ -35,6 +35,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
@@ -82,6 +83,13 @@ struct dc9x00_pipe {
 	bool underrun_enabled;
 };
 
+enum {
+	DC9X00_QOS_FABHBW = 0,
+	DC9X00_QOS_MEMSS,
+	DC9X00_QOS_GMC,
+	DC9X00_QOS_NUM_DEVS,
+};
+
 struct dc9x00_drm {
 	struct drm_device drm;
 	struct device *dev;
@@ -94,10 +102,86 @@ struct dc9x00_drm {
 
 	/* Serializes pipeline enable/disable and HW reset across pipes */
 	struct mutex hw_lock;
+	/* Serializes display-active memory fabric PM QoS floor votes */
+	struct mutex qos_lock;
+	struct device *qos_devs[DC9X00_QOS_NUM_DEVS];
+	struct dev_pm_qos_request qos_reqs[DC9X00_QOS_NUM_DEVS];
 	/* Protects BE_INTR_ENABLE, POST_PROCESS_OUT, CLK_ISO, and pipe flags */
 	spinlock_t intr_lock;
 	u32 active_mask;
 };
+
+static const struct {
+	const char *dev_name;
+	s32 active_min_khz;
+} dc9x00_fabric_qos_cfg[DC9X00_QOS_NUM_DEVS] = {
+	[DC9X00_QOS_FABHBW] = { .dev_name = "fabhbw-freq", .active_min_khz = 480000 },
+	[DC9X00_QOS_MEMSS] = { .dev_name = "memss-freq", .active_min_khz = 466000 },
+	[DC9X00_QOS_GMC] = { .dev_name = "gmc-freq", .active_min_khz = 1536000 },
+};
+
+static void dc9x00_update_fabric_qos(struct dc9x00_drm *priv)
+{
+	bool active;
+	unsigned int i;
+
+	mutex_lock(&priv->qos_lock);
+	active = READ_ONCE(priv->active_mask) != 0;
+
+	for (i = 0; i < DC9X00_QOS_NUM_DEVS; i++) {
+		s32 target_khz = active ? dc9x00_fabric_qos_cfg[i].active_min_khz :
+					  PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE;
+		struct device *qdev = priv->qos_devs[i];
+		int ret;
+
+		if (!qdev) {
+			if (!active)
+				continue;
+			qdev = bus_find_device_by_name(&platform_bus_type, NULL,
+						       dc9x00_fabric_qos_cfg[i].dev_name);
+			if (!qdev)
+				continue;
+			ret = dev_pm_qos_add_request(qdev, &priv->qos_reqs[i],
+						     DEV_PM_QOS_MIN_FREQUENCY,
+						     target_khz);
+			if (ret < 0) {
+				dev_warn(priv->dev, "failed PM QoS add on %s: %d\n",
+					 dc9x00_fabric_qos_cfg[i].dev_name, ret);
+				put_device(qdev);
+				continue;
+			}
+			priv->qos_devs[i] = qdev;
+			continue;
+		}
+
+		if (dev_pm_qos_request_active(&priv->qos_reqs[i])) {
+			ret = dev_pm_qos_update_request(&priv->qos_reqs[i], target_khz);
+			if (ret < 0)
+				dev_warn_ratelimited(priv->dev,
+						     "failed PM QoS update on %s: %d\n",
+						     dc9x00_fabric_qos_cfg[i].dev_name,
+						     ret);
+		}
+	}
+	mutex_unlock(&priv->qos_lock);
+}
+
+static void dc9x00_release_fabric_qos(void *data)
+{
+	struct dc9x00_drm *priv = data;
+	unsigned int i;
+
+	mutex_lock(&priv->qos_lock);
+	for (i = 0; i < DC9X00_QOS_NUM_DEVS; i++) {
+		if (dev_pm_qos_request_active(&priv->qos_reqs[i]))
+			dev_pm_qos_remove_request(&priv->qos_reqs[i]);
+		if (priv->qos_devs[i]) {
+			put_device(priv->qos_devs[i]);
+			priv->qos_devs[i] = NULL;
+		}
+	}
+	mutex_unlock(&priv->qos_lock);
+}
 
 static inline struct dc9x00_drm *to_dc9x00(struct drm_device *drm)
 {
@@ -173,14 +257,16 @@ static void dc9x00_commit_watchdog_fn(struct timer_list *t)
 					  DC9X00_SH_OUTPUT_CURRENT_COORD(pipe->id));
 
 			dev_warn_ratelimited(priv->dev,
-					     "DC9x00 pipe%u watchdog (fe0=%#x be0=%#x be1=%#x coord=%#x req=%#x rev=%#x)\n",
+					     "DC9x00 pipe%u watchdog (id=%#x fe0=%#x be0=%#x be1=%#x coord=%#x req=%#x rev=%#x te=%lld)\n",
 					     pipe->id,
+					     readl(priv->base + DC9X00_CHIP_ID),
 					     readl(priv->base + DC9X00_FE0_INTR_STATUS),
 					     readl(priv->base + DC9X00_BE_INTR_STATUS),
 					     readl(priv->base + DC9X00_BE_INTR_STATUS1),
 					     coord,
 					     readl(priv->base + DC9X00_BE_DEBUG_REQ_BURST_CNT),
-					     readl(priv->base + DC9X00_BE_DEBUG_REV_BURST_CNT));
+					     readl(priv->base + DC9X00_BE_DEBUG_REV_BURST_CNT),
+					     atomic64_read(&pipe->irq_te));
 		}
 	}
 	dc9x00_complete_pending_event(pipe);
@@ -545,12 +631,15 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	urgent = readl(priv->base + DC9X00_SH_OUTPUT_URGENT_VALUE(id));
 	urgent = (urgent & ~DC9X00_URGENT_VALUE_MASK) |
-		 FIELD_PREP(DC9X00_URGENT_VALUE_MASK, 3);
+		 FIELD_PREP(DC9X00_URGENT_VALUE_MASK, 3) |
+		 DC9X00_URGENT_ENABLE;
 	writel(urgent, priv->base + DC9X00_SH_OUTPUT_URGENT_VALUE(id));
 
 	WRITE_ONCE(pipe->active, true);
-	priv->active_mask |= BIT(id);
+	WRITE_ONCE(priv->active_mask, priv->active_mask | BIT(id));
 	mutex_unlock(&priv->hw_lock);
+
+	dc9x00_update_fabric_qos(priv);
 
 	drm_crtc_vblank_on(crtc);
 }
@@ -610,7 +699,7 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 	writel(0, priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
 	writel(0, priv->base + DC9X00_OUTPUT_START(id));
 
-	priv->active_mask &= ~BIT(id);
+	WRITE_ONCE(priv->active_mask, priv->active_mask & ~BIT(id));
 	if (!priv->active_mask) {
 		unsigned int i;
 
@@ -625,6 +714,8 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	pm_runtime_put_sync(priv->dev);
 	mutex_unlock(&priv->hw_lock);
+
+	dc9x00_update_fabric_qos(priv);
 
 	dc9x00_send_crtc_vblank_event(crtc, cstate);
 }
@@ -1070,7 +1161,11 @@ static int dc9x00_probe(struct platform_device *pdev)
 	drm = &priv->drm;
 	priv->dev = dev;
 	mutex_init(&priv->hw_lock);
+	mutex_init(&priv->qos_lock);
 	spin_lock_init(&priv->intr_lock);
+	ret = devm_add_action_or_reset(dev, dc9x00_release_fabric_qos, priv);
+	if (ret)
+		return ret;
 	priv->pipes[0].bridge = bridge0;
 	priv->num_pipes = 1;
 	if (bridge1) {

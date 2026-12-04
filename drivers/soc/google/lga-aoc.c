@@ -15,14 +15,18 @@
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/cdev.h>
 #include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/fs.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/jiffies.h>
+#include <linux/kthread.h>
+#include <linux/list.h>
 #include <linux/mailbox_client.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -32,8 +36,10 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/poll.h>
 #include <linux/random.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sched.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -41,6 +47,7 @@
 #include <linux/soc/google/lga-aoc.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/unaligned.h>
 #include <linux/wait.h>
 
 #define LGA_AOC_AUTH_MAGIC		0x00434f41U	/* "AOC" */
@@ -75,6 +82,11 @@
 
 #define LGA_AOC_MAX_SERVICES		256U
 #define LGA_AOC_MAX_IOMMU_MAPS		33U
+#define LGA_AOC_MAX_CHARDEVS		32U
+#define LGA_AOC_AOCC_MAX_MSG		1024U
+#define LGA_AOC_AOCC_MAX_PENDING	128U
+#define LGA_AOC_AOCC_BLOCK_THRESH	64U
+#define LGA_AOC_AOCC_MAX_CHAN		((1U << 30) - 1U)
 #define LGA_AOC_START_TIMEOUT_MS	10000U
 #define LGA_AOC_START_POLL_MS		50U
 #define LGA_AOC_PD_OFF_TIMEOUT_MS	5000U
@@ -230,6 +242,52 @@ enum lga_aoc_supply_id {
 	LGA_AOC_NUM_SUPPLIES	= 3,
 };
 
+enum lga_aoc_chan_cmd {
+	LGA_AOC_CHAN_CMD_OPEN		= 0,
+	LGA_AOC_CHAN_CMD_CLOSE		= 1,
+	LGA_AOC_CHAN_CMD_BLOCK		= 2,
+	LGA_AOC_CHAN_CMD_UNBLOCK	= 3,
+};
+
+struct lga_aoc_chan_ctrl_msg {
+	__le32 channel_id;	/* 0 for control messages */
+	__le32 command;
+	__le32 target_channel;
+} __packed;
+
+struct lga_aoc_chan_msg {
+	struct list_head node;
+	size_t len;
+	u8 data[];
+};
+
+struct lga_aoc_chardev {
+	struct lga_aoc *aoc;
+	struct device dev;
+	struct cdev cdev;
+	struct list_head list;
+	struct lga_aoc_service_info svc;
+	u32 svc_idx;
+	bool channelized;
+	bool has_up;
+	bool has_down;
+	bool dead;
+	struct mutex open_lock;
+	bool opened;		/* raw mode single-open guard */
+	struct task_struct *demux_task;
+};
+
+struct lga_aoc_chardev_file {
+	struct lga_aoc_chardev *entry;
+	struct list_head client_node;
+	u32 channel_id;
+	struct list_head rx_queue;
+	struct mutex rx_lock;
+	wait_queue_head_t read_wq;
+	atomic_t rx_count;
+	bool rx_blocked;
+};
+
 struct lga_aoc {
 	struct device *dev;
 	struct device *gsa;
@@ -287,8 +345,18 @@ struct lga_aoc {
 	bool loaded;
 	bool online;
 
-	struct mutex lock; /* serializes load, lifecycle, and IPC access */
+	struct mutex lifecycle_lock; /* serializes load/start/stop/chardevs */
+	struct mutex lock; /* serializes IPC ring access and state */
 	wait_queue_head_t ipc_wq;
+
+	struct class *chardev_class;
+	dev_t chardev_base;
+	struct mutex chardev_lock; /* protects chardevs list */
+	struct list_head chardevs;
+	struct mutex chan_clients_lock; /* protects chan_clients list */
+	struct list_head chan_clients;
+	atomic_t chan_id_seq;
+
 	struct dentry *debugfs;
 };
 
@@ -319,6 +387,16 @@ static bool reset_sswrp_on_stop = true;
 module_param(reset_sswrp_on_stop, bool, 0644);
 MODULE_PARM_DESC(reset_sswrp_on_stop,
 		 "Power-cycle sswrp_aoc_pd after GSA unload on debugfs stop");
+
+static char *chardev_services = "com.google.usf,com.google.usf.non_wake_up";
+module_param(chardev_services, charp, 0444);
+MODULE_PARM_DESC(chardev_services,
+		 "Comma-separated AoC services exposed as channelized /dev/acd-* chardevs");
+
+static char *raw_chardev_services = "";
+module_param(raw_chardev_services, charp, 0444);
+MODULE_PARM_DESC(raw_chardev_services,
+		 "Comma-separated AoC services exposed as raw /dev/acd-* chardevs");
 
 static const char * const lga_aoc_supply_names[LGA_AOC_NUM_SUPPLIES] = {
 	[LGA_AOC_SUPPLY_1V8] = "sensor-1v8",
@@ -1737,6 +1815,756 @@ ssize_t lga_aoc_ipc_read_timeout(struct device *dev, u32 service_idx,
 }
 EXPORT_SYMBOL_GPL(lga_aoc_ipc_read_timeout);
 
+/* Character device interface (/dev/acd-<service>) */
+
+static char *lga_aoc_chardev_devnode(const struct device *dev, umode_t *mode)
+{
+	if (mode)
+		*mode = 0660;
+	return NULL;
+}
+
+static void lga_aoc_chardev_dev_release(struct device *dev)
+{
+	struct lga_aoc_chardev *entry =
+		container_of(dev, struct lga_aoc_chardev, dev);
+
+	mutex_destroy(&entry->open_lock);
+	kfree(entry);
+}
+
+static int lga_aoc_chan_send_ctrl(struct lga_aoc_chardev *entry,
+				  enum lga_aoc_chan_cmd cmd, u32 target_chan,
+				  unsigned long timeout)
+{
+	struct lga_aoc_chan_ctrl_msg ctrl = {
+		.channel_id = cpu_to_le32(0),
+		.command = cpu_to_le32(cmd),
+		.target_channel = cpu_to_le32(target_chan),
+	};
+	ssize_t ret;
+
+	if (!entry->has_down)
+		return 0;
+
+	if (timeout)
+		ret = lga_aoc_ipc_write_timeout(entry->aoc->dev, entry->svc_idx,
+						&ctrl, sizeof(ctrl), timeout);
+	else
+		ret = lga_aoc_ipc_write(entry->aoc->dev, entry->svc_idx,
+					&ctrl, sizeof(ctrl));
+	return ret < 0 ? (int)ret : 0;
+}
+
+static void lga_aoc_chan_dispatch(struct lga_aoc_chardev *entry,
+				  const u8 *buf, size_t len)
+{
+	struct lga_aoc *aoc = entry->aoc;
+	struct lga_aoc_chardev_file *client;
+	struct lga_aoc_chan_msg *msg;
+	u32 hdr_word, chan_id;
+	size_t payload_len;
+	bool found = false, send_block = false;
+
+	if (len < sizeof(__le32))
+		return;
+
+	hdr_word = get_unaligned_le32(buf);
+	chan_id = hdr_word & GENMASK(30, 0);
+	payload_len = len - sizeof(__le32);
+
+	mutex_lock(&aoc->chan_clients_lock);
+	list_for_each_entry(client, &aoc->chan_clients, client_node) {
+		int pending;
+
+		if (client->channel_id != chan_id)
+			continue;
+
+		found = true;
+		if (atomic_read(&client->rx_count) >= LGA_AOC_AOCC_MAX_PENDING) {
+			dev_warn_ratelimited(aoc->dev,
+					     "dropping %zuB rx on busy channel %u (%s)\n",
+					     payload_len, chan_id, entry->svc.name);
+			break;
+		}
+
+		msg = kmalloc(struct_size(msg, data, payload_len), GFP_KERNEL);
+		if (!msg)
+			break;
+
+		msg->len = payload_len;
+		if (payload_len)
+			memcpy(msg->data, buf + sizeof(__le32), payload_len);
+
+		mutex_lock(&client->rx_lock);
+		list_add_tail(&msg->node, &client->rx_queue);
+		pending = atomic_inc_return(&client->rx_count);
+		if (pending > LGA_AOC_AOCC_BLOCK_THRESH &&
+		    !client->rx_blocked && entry->has_down) {
+			client->rx_blocked = true;
+			send_block = true;
+		}
+		mutex_unlock(&client->rx_lock);
+
+		wake_up_interruptible(&client->read_wq);
+		break;
+	}
+	mutex_unlock(&aoc->chan_clients_lock);
+
+	if (send_block)
+		lga_aoc_chan_send_ctrl(entry, LGA_AOC_CHAN_CMD_BLOCK,
+				       chan_id, 0);
+
+	if (!found && chan_id != 0 && entry->has_down) {
+		dev_warn_ratelimited(aoc->dev,
+				     "no open client for AoC channel %u on %s\n",
+				     chan_id, entry->svc.name);
+		lga_aoc_chan_send_ctrl(entry, LGA_AOC_CHAN_CMD_CLOSE,
+				       chan_id, 0);
+	}
+}
+
+static int lga_aoc_chan_demux_fn(void *data)
+{
+	struct lga_aoc_chardev *entry = data;
+	struct lga_aoc *aoc = entry->aoc;
+	size_t buf_size;
+	u8 *buf;
+
+	if (entry->svc.up_size <= sizeof(struct lga_aoc_ipc_msg_hdr))
+		return -EINVAL;
+
+	buf_size = entry->svc.up_size - sizeof(struct lga_aoc_ipc_msg_hdr);
+	buf = kmalloc(buf_size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	while (!kthread_should_stop()) {
+		ssize_t n;
+
+		if (READ_ONCE(entry->dead) || !lga_aoc_is_online(aoc->dev)) {
+			wait_event_interruptible_timeout(aoc->ipc_wq,
+							 kthread_should_stop(),
+							 msecs_to_jiffies(250));
+			continue;
+		}
+
+		n = lga_aoc_ipc_read(aoc->dev, entry->svc_idx, buf, buf_size);
+		if (n == -EAGAIN) {
+			wait_event_interruptible_timeout(aoc->ipc_wq,
+							 kthread_should_stop() ||
+							 READ_ONCE(entry->dead) ||
+							 !lga_aoc_is_online(aoc->dev) ||
+							 lga_aoc_ipc_can_read(aoc->dev,
+									      entry->svc_idx),
+							 msecs_to_jiffies(250));
+			continue;
+		}
+		if (n < 0) {
+			wait_event_interruptible_timeout(aoc->ipc_wq,
+							 kthread_should_stop(),
+							 msecs_to_jiffies(50));
+			continue;
+		}
+
+		lga_aoc_chan_dispatch(entry, buf, (size_t)n);
+	}
+
+	kfree(buf);
+	return 0;
+}
+
+static int lga_aoc_chardev_open(struct inode *inode, struct file *file)
+{
+	struct lga_aoc_chardev *entry =
+		container_of(inode->i_cdev, struct lga_aoc_chardev, cdev);
+	struct lga_aoc *aoc = entry->aoc;
+	struct lga_aoc_chardev_file *priv;
+	int ret;
+
+	mutex_lock(&aoc->chardev_lock);
+	if (READ_ONCE(entry->dead) || !lga_aoc_is_online(aoc->dev)) {
+		mutex_unlock(&aoc->chardev_lock);
+		return -ENODEV;
+	}
+	mutex_unlock(&aoc->chardev_lock);
+
+	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+
+	priv->entry = entry;
+	INIT_LIST_HEAD(&priv->client_node);
+	INIT_LIST_HEAD(&priv->rx_queue);
+	mutex_init(&priv->rx_lock);
+	init_waitqueue_head(&priv->read_wq);
+
+	if (!entry->channelized) {
+		mutex_lock(&entry->open_lock);
+		if (entry->opened) {
+			mutex_unlock(&entry->open_lock);
+			mutex_destroy(&priv->rx_lock);
+			kfree(priv);
+			return -EBUSY;
+		}
+		entry->opened = true;
+		mutex_unlock(&entry->open_lock);
+
+		get_device(aoc->dev);
+		file->private_data = priv;
+		return 0;
+	}
+
+	if (atomic_read(&aoc->chan_id_seq) >= (int)LGA_AOC_AOCC_MAX_CHAN) {
+		mutex_destroy(&priv->rx_lock);
+		kfree(priv);
+		return -EMFILE;
+	}
+
+	priv->channel_id = (u32)atomic_inc_return(&aoc->chan_id_seq);
+	if (priv->channel_id == 0 || priv->channel_id > LGA_AOC_AOCC_MAX_CHAN) {
+		mutex_destroy(&priv->rx_lock);
+		kfree(priv);
+		return -EMFILE;
+	}
+
+	mutex_lock(&aoc->chan_clients_lock);
+	list_add_tail(&priv->client_node, &aoc->chan_clients);
+	mutex_unlock(&aoc->chan_clients_lock);
+
+	ret = lga_aoc_chan_send_ctrl(entry, LGA_AOC_CHAN_CMD_OPEN,
+				     priv->channel_id, msecs_to_jiffies(1000));
+	if (ret) {
+		mutex_lock(&aoc->chan_clients_lock);
+		list_del_init(&priv->client_node);
+		mutex_unlock(&aoc->chan_clients_lock);
+		mutex_destroy(&priv->rx_lock);
+		kfree(priv);
+		return ret;
+	}
+
+	get_device(aoc->dev);
+	file->private_data = priv;
+	return 0;
+}
+
+static int lga_aoc_chardev_release(struct inode *inode, struct file *file)
+{
+	struct lga_aoc_chardev_file *priv = file->private_data;
+	struct lga_aoc_chardev *entry;
+	struct lga_aoc *aoc;
+	struct lga_aoc_chan_msg *msg, *tmp;
+
+	if (!priv)
+		return 0;
+
+	entry = priv->entry;
+	aoc = entry->aoc;
+
+	if (!entry->channelized) {
+		mutex_lock(&entry->open_lock);
+		entry->opened = false;
+		mutex_unlock(&entry->open_lock);
+	} else {
+		mutex_lock(&aoc->chan_clients_lock);
+		list_del_init(&priv->client_node);
+		mutex_unlock(&aoc->chan_clients_lock);
+
+		mutex_lock(&priv->rx_lock);
+		list_for_each_entry_safe(msg, tmp, &priv->rx_queue, node) {
+			list_del(&msg->node);
+			kfree(msg);
+		}
+		atomic_set(&priv->rx_count, 0);
+		mutex_unlock(&priv->rx_lock);
+
+		if (!READ_ONCE(entry->dead) && lga_aoc_is_online(aoc->dev))
+			lga_aoc_chan_send_ctrl(entry, LGA_AOC_CHAN_CMD_CLOSE,
+					       priv->channel_id, 0);
+	}
+
+	mutex_destroy(&priv->rx_lock);
+	kfree(priv);
+	file->private_data = NULL;
+	put_device(aoc->dev);
+	return 0;
+}
+
+static ssize_t lga_aoc_chardev_read_raw(struct file *file,
+					struct lga_aoc_chardev *entry,
+					char __user *ubuf, size_t count)
+{
+	struct lga_aoc *aoc = entry->aoc;
+	size_t up_max, alloc_sz, to_copy;
+	ssize_t n;
+	u8 *kbuf;
+
+	if (!entry->has_up)
+		return -EOPNOTSUPP;
+	if (!count)
+		return 0;
+
+	if (entry->svc.type == LGA_AOC_SVC_QUEUE) {
+		if (entry->svc.up_size <= sizeof(struct lga_aoc_ipc_msg_hdr))
+			return -EIO;
+		up_max = entry->svc.up_size - sizeof(struct lga_aoc_ipc_msg_hdr);
+	} else {
+		up_max = min_t(size_t, count, entry->svc.up_size);
+	}
+
+	alloc_sz = min_t(size_t, max_t(size_t, up_max, 1U), SZ_64K);
+	kbuf = kmalloc(alloc_sz, GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
+
+	for (;;) {
+		int ret;
+
+		if (READ_ONCE(entry->dead) || !lga_aoc_is_online(aoc->dev)) {
+			n = -ESHUTDOWN;
+			break;
+		}
+
+		n = lga_aoc_ipc_read(aoc->dev, entry->svc_idx, kbuf, alloc_sz);
+		if (n != -EAGAIN)
+			break;
+		if (file->f_flags & O_NONBLOCK)
+			break;
+
+		ret = wait_event_interruptible(aoc->ipc_wq,
+					       READ_ONCE(entry->dead) ||
+					       !lga_aoc_is_online(aoc->dev) ||
+					       lga_aoc_ipc_can_read(aoc->dev,
+								    entry->svc_idx));
+		if (ret) {
+			n = ret;
+			break;
+		}
+	}
+
+	if (n > 0) {
+		to_copy = min_t(size_t, count, (size_t)n);
+		if (copy_to_user(ubuf, kbuf, to_copy))
+			n = -EFAULT;
+		else
+			n = (ssize_t)to_copy;
+	}
+
+	kfree(kbuf);
+	return n;
+}
+
+static ssize_t lga_aoc_chardev_read(struct file *file, char __user *ubuf,
+				    size_t count, loff_t *off)
+{
+	struct lga_aoc_chardev_file *priv = file->private_data;
+	struct lga_aoc_chardev *entry;
+	struct lga_aoc *aoc;
+	struct lga_aoc_chan_msg *msg = NULL;
+	size_t to_copy;
+	bool send_unblock = false;
+	int ret;
+
+	if (!priv)
+		return -ENODEV;
+
+	entry = priv->entry;
+	aoc = entry->aoc;
+
+	if (!entry->channelized)
+		return lga_aoc_chardev_read_raw(file, entry, ubuf, count);
+
+	if (!entry->has_up)
+		return -EOPNOTSUPP;
+	if (!count)
+		return 0;
+
+	for (;;) {
+		if (atomic_read(&priv->rx_count) > 0) {
+			mutex_lock(&priv->rx_lock);
+			msg = list_first_entry_or_null(&priv->rx_queue,
+						       struct lga_aoc_chan_msg,
+						       node);
+			if (msg) {
+				list_del(&msg->node);
+				if (atomic_dec_return(&priv->rx_count) <
+				    LGA_AOC_AOCC_BLOCK_THRESH &&
+				    priv->rx_blocked && entry->has_down) {
+					priv->rx_blocked = false;
+					send_unblock = true;
+				}
+			}
+			mutex_unlock(&priv->rx_lock);
+			if (msg)
+				break;
+		}
+
+		if (READ_ONCE(entry->dead) || !lga_aoc_is_online(aoc->dev))
+			return -ESHUTDOWN;
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+
+		ret = wait_event_interruptible(priv->read_wq,
+					       READ_ONCE(entry->dead) ||
+					       !lga_aoc_is_online(aoc->dev) ||
+					       atomic_read(&priv->rx_count) > 0);
+		if (ret)
+			return ret;
+	}
+
+	if (send_unblock && !READ_ONCE(entry->dead) && lga_aoc_is_online(aoc->dev))
+		lga_aoc_chan_send_ctrl(entry, LGA_AOC_CHAN_CMD_UNBLOCK,
+				       priv->channel_id, 0);
+
+	to_copy = min(count, msg->len);
+	if (to_copy && copy_to_user(ubuf, msg->data, to_copy)) {
+		kfree(msg);
+		return -EFAULT;
+	}
+
+	kfree(msg);
+	return (ssize_t)to_copy;
+}
+
+static ssize_t lga_aoc_chardev_write(struct file *file, const char __user *ubuf,
+				     size_t count, loff_t *off)
+{
+	struct lga_aoc_chardev_file *priv = file->private_data;
+	struct lga_aoc_chardev *entry;
+	struct lga_aoc *aoc;
+	size_t hdr_len, down_max, max_payload, total_len;
+	u8 *kbuf;
+	ssize_t ret;
+
+	if (!priv)
+		return -ENODEV;
+
+	entry = priv->entry;
+	aoc = entry->aoc;
+
+	if (READ_ONCE(entry->dead) || !lga_aoc_is_online(aoc->dev))
+		return -ESHUTDOWN;
+	if (!entry->has_down)
+		return -EOPNOTSUPP;
+	if (!count)
+		return -EINVAL;
+
+	if (entry->svc.type == LGA_AOC_SVC_QUEUE) {
+		if (entry->svc.down_size <= sizeof(struct lga_aoc_ipc_msg_hdr))
+			return -EIO;
+		down_max = entry->svc.down_size - sizeof(struct lga_aoc_ipc_msg_hdr);
+	} else {
+		down_max = entry->svc.down_size;
+	}
+
+	hdr_len = entry->channelized ? sizeof(__le32) : 0;
+	if (entry->channelized)
+		down_max = min_t(size_t, down_max, LGA_AOC_AOCC_MAX_MSG);
+	if (down_max <= hdr_len)
+		return -EIO;
+
+	max_payload = down_max - hdr_len;
+	if (count > max_payload)
+		return -EMSGSIZE;
+
+	total_len = count + hdr_len;
+	kbuf = kmalloc(total_len, GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
+
+	if (entry->channelized)
+		put_unaligned_le32(priv->channel_id, kbuf);
+
+	if (copy_from_user(kbuf + hdr_len, ubuf, count)) {
+		kfree(kbuf);
+		return -EFAULT;
+	}
+
+	if (file->f_flags & O_NONBLOCK) {
+		ret = lga_aoc_ipc_write(aoc->dev, entry->svc_idx, kbuf, total_len);
+		if (ret == -ENOSPC)
+			ret = -EAGAIN;
+	} else {
+		ret = lga_aoc_ipc_write_timeout(aoc->dev, entry->svc_idx, kbuf,
+						total_len, msecs_to_jiffies(5000));
+	}
+
+	kfree(kbuf);
+	if (ret < 0)
+		return ret;
+
+	return (ssize_t)count;
+}
+
+static __poll_t lga_aoc_chardev_poll(struct file *file, poll_table *wait)
+{
+	struct lga_aoc_chardev_file *priv = file->private_data;
+	struct lga_aoc_chardev *entry;
+	struct lga_aoc *aoc;
+	__poll_t mask = 0;
+
+	if (!priv)
+		return EPOLLERR;
+
+	entry = priv->entry;
+	aoc = entry->aoc;
+
+	if (entry->channelized)
+		poll_wait(file, &priv->read_wq, wait);
+	poll_wait(file, &aoc->ipc_wq, wait);
+
+	if (READ_ONCE(entry->dead) || !lga_aoc_is_online(aoc->dev))
+		return EPOLLHUP | EPOLLERR | EPOLLIN | EPOLLRDNORM;
+
+	if (entry->channelized) {
+		if (atomic_read(&priv->rx_count) > 0)
+			mask |= EPOLLIN | EPOLLRDNORM;
+	} else if (entry->has_up && lga_aoc_ipc_can_read(aoc->dev, entry->svc_idx)) {
+		mask |= EPOLLIN | EPOLLRDNORM;
+	}
+
+	if (entry->has_down && lga_aoc_ipc_can_write(aoc->dev, entry->svc_idx))
+		mask |= EPOLLOUT | EPOLLWRNORM;
+
+	return mask;
+}
+
+static const struct file_operations lga_aoc_chardev_fops = {
+	.owner = THIS_MODULE,
+	.open = lga_aoc_chardev_open,
+	.release = lga_aoc_chardev_release,
+	.read = lga_aoc_chardev_read,
+	.write = lga_aoc_chardev_write,
+	.poll = lga_aoc_chardev_poll,
+};
+
+static int lga_aoc_chardev_add_one(struct lga_aoc *aoc,
+				   const struct lga_aoc_service_info *svc,
+				   bool channelized, unsigned int minor)
+{
+	struct lga_aoc_chardev *entry;
+	bool has_up, has_down;
+	int ret;
+
+	if (svc->type == LGA_AOC_SVC_BUFFER)
+		return 0;
+	if (channelized && svc->type != LGA_AOC_SVC_QUEUE) {
+		dev_warn(aoc->dev,
+			 "skipping channelized chardev for non-queue service '%s'\n",
+			 svc->name);
+		return 0;
+	}
+
+	has_up = svc->up_slots > 0 && svc->up_size > 0;
+	has_down = svc->down_slots > 0 && svc->down_size > 0;
+	if (!has_up && !has_down)
+		return 0;
+
+	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry)
+		return -ENOMEM;
+
+	entry->aoc = aoc;
+	entry->svc = *svc;
+	entry->svc_idx = svc->index;
+	entry->channelized = channelized;
+	entry->has_up = has_up;
+	entry->has_down = has_down;
+	mutex_init(&entry->open_lock);
+	INIT_LIST_HEAD(&entry->list);
+
+	device_initialize(&entry->dev);
+	entry->dev.devt = MKDEV(MAJOR(aoc->chardev_base), minor);
+	entry->dev.class = aoc->chardev_class;
+	entry->dev.parent = aoc->dev;
+	entry->dev.release = lga_aoc_chardev_dev_release;
+	ret = dev_set_name(&entry->dev, "acd-%s", svc->name);
+	if (ret) {
+		put_device(&entry->dev);
+		return ret;
+	}
+
+	cdev_init(&entry->cdev, &lga_aoc_chardev_fops);
+	entry->cdev.owner = THIS_MODULE;
+
+	if (channelized && has_up) {
+		entry->demux_task = kthread_run(lga_aoc_chan_demux_fn, entry,
+						"lga-aoc-%s", svc->name);
+		if (IS_ERR(entry->demux_task)) {
+			ret = PTR_ERR(entry->demux_task);
+			entry->demux_task = NULL;
+			put_device(&entry->dev);
+			return ret;
+		}
+	}
+
+	ret = cdev_device_add(&entry->cdev, &entry->dev);
+	if (ret) {
+		if (entry->demux_task) {
+			WRITE_ONCE(entry->dead, true);
+			wake_up_all(&aoc->ipc_wq);
+			kthread_stop(entry->demux_task);
+			entry->demux_task = NULL;
+		}
+		put_device(&entry->dev);
+		return ret;
+	}
+
+	mutex_lock(&aoc->chardev_lock);
+	list_add_tail(&entry->list, &aoc->chardevs);
+	mutex_unlock(&aoc->chardev_lock);
+
+	dev_info(aoc->dev, "exposed /dev/acd-%s (%s, idx=%u mbox=%u)\n",
+		 svc->name, channelized ? "channelized" : "raw",
+		 svc->index, svc->mbox_index);
+	return 0;
+}
+
+static bool lga_aoc_chardev_exists(struct lga_aoc *aoc, const char *name)
+{
+	struct lga_aoc_chardev *entry;
+	bool found = false;
+
+	mutex_lock(&aoc->chardev_lock);
+	list_for_each_entry(entry, &aoc->chardevs, list) {
+		if (!strcmp(entry->svc.name, name)) {
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&aoc->chardev_lock);
+	return found;
+}
+
+static void lga_aoc_register_chardev_list(struct lga_aoc *aoc,
+					  const char *csv,
+					  bool channelized,
+					  unsigned int *minor)
+{
+	char *copy, *cur, *tok;
+
+	if (!csv || !*csv)
+		return;
+
+	copy = kstrdup(csv, GFP_KERNEL);
+	if (!copy)
+		return;
+
+	cur = copy;
+	while ((tok = strsep(&cur, ",")) != NULL) {
+		struct lga_aoc_service_info svc;
+		int ret;
+
+		tok = strim(tok);
+		if (!*tok)
+			continue;
+		if (*minor >= LGA_AOC_MAX_CHARDEVS) {
+			dev_warn(aoc->dev, "reached max %u AoC chardevs\n",
+				 LGA_AOC_MAX_CHARDEVS);
+			break;
+		}
+		if (lga_aoc_chardev_exists(aoc, tok))
+			continue;
+		if (lga_aoc_find_service(aoc->dev, tok, &svc))
+			continue;
+
+		ret = lga_aoc_chardev_add_one(aoc, &svc, channelized, *minor);
+		if (ret) {
+			dev_warn(aoc->dev,
+				 "failed to expose /dev/acd-%s: %d\n",
+				 tok, ret);
+			continue;
+		}
+		(*minor)++;
+	}
+
+	kfree(copy);
+}
+
+static void lga_aoc_register_chardevs(struct lga_aoc *aoc)
+{
+	unsigned int minor = 0;
+
+	if (!aoc->chardev_class || !aoc->chardev_base)
+		return;
+
+	lga_aoc_register_chardev_list(aoc, chardev_services, true, &minor);
+	lga_aoc_register_chardev_list(aoc, raw_chardev_services, false, &minor);
+}
+
+static void lga_aoc_unregister_chardevs(struct lga_aoc *aoc)
+{
+	struct lga_aoc_chardev *entry, *tmp;
+	struct lga_aoc_chardev_file *client;
+	LIST_HEAD(dead_list);
+
+	mutex_lock(&aoc->chardev_lock);
+	list_for_each_entry(entry, &aoc->chardevs, list)
+		WRITE_ONCE(entry->dead, true);
+	list_splice_init(&aoc->chardevs, &dead_list);
+	mutex_unlock(&aoc->chardev_lock);
+
+	if (list_empty(&dead_list))
+		return;
+
+	mutex_lock(&aoc->chan_clients_lock);
+	list_for_each_entry(client, &aoc->chan_clients, client_node)
+		wake_up_interruptible(&client->read_wq);
+	mutex_unlock(&aoc->chan_clients_lock);
+
+	wake_up_all(&aoc->ipc_wq);
+
+	list_for_each_entry_safe(entry, tmp, &dead_list, list) {
+		list_del(&entry->list);
+		if (entry->demux_task) {
+			kthread_stop(entry->demux_task);
+			entry->demux_task = NULL;
+		}
+		cdev_device_del(&entry->cdev, &entry->dev);
+		put_device(&entry->dev);
+	}
+}
+
+static void lga_aoc_chardev_cleanup(void *data)
+{
+	struct lga_aoc *aoc = data;
+
+	lga_aoc_unregister_chardevs(aoc);
+
+	if (!IS_ERR_OR_NULL(aoc->chardev_class)) {
+		class_destroy(aoc->chardev_class);
+		aoc->chardev_class = NULL;
+	}
+	if (aoc->chardev_base) {
+		unregister_chrdev_region(aoc->chardev_base, LGA_AOC_MAX_CHARDEVS);
+		aoc->chardev_base = 0;
+	}
+}
+
+static int lga_aoc_chardev_init(struct lga_aoc *aoc)
+{
+	int ret;
+
+	ret = alloc_chrdev_region(&aoc->chardev_base, 0, LGA_AOC_MAX_CHARDEVS,
+				  "lga_aoc_char");
+	if (ret) {
+		aoc->chardev_base = 0;
+		return ret;
+	}
+
+	aoc->chardev_class = class_create("lga_aoc_char");
+	if (IS_ERR(aoc->chardev_class)) {
+		ret = PTR_ERR(aoc->chardev_class);
+		aoc->chardev_class = NULL;
+		unregister_chrdev_region(aoc->chardev_base, LGA_AOC_MAX_CHARDEVS);
+		aoc->chardev_base = 0;
+		return ret;
+	}
+	aoc->chardev_class->devnode = lga_aoc_chardev_devnode;
+
+	return devm_add_action_or_reset(aoc->dev, lga_aoc_chardev_cleanup, aoc);
+}
+
 /* debugfs bring-up interface */
 
 static int lga_aoc_info_show(struct seq_file *s, void *unused)
@@ -1790,9 +2618,11 @@ static ssize_t lga_aoc_load_write(struct file *file, const char __user *ubuf,
 	use_default = !strcmp(name, "1") || !*name;
 	fw = use_default ? aoc->fw_name : name;
 
+	mutex_lock(&aoc->lifecycle_lock);
 	mutex_lock(&aoc->lock);
 	ret = lga_aoc_load_locked(aoc, fw, use_default);
 	mutex_unlock(&aoc->lock);
+	mutex_unlock(&aoc->lifecycle_lock);
 	return ret ?: count;
 }
 
@@ -1814,9 +2644,14 @@ static ssize_t lga_aoc_start_write(struct file *file, const char __user *ubuf,
 	if (!en)
 		return -EINVAL;
 
+	mutex_lock(&aoc->lifecycle_lock);
 	mutex_lock(&aoc->lock);
 	ret = lga_aoc_start_locked(aoc, &became_online);
 	mutex_unlock(&aoc->lock);
+
+	if (became_online)
+		lga_aoc_register_chardevs(aoc);
+	mutex_unlock(&aoc->lifecycle_lock);
 
 	if (became_online)
 		blocking_notifier_call_chain(&lga_aoc_notifiers,
@@ -1834,7 +2669,7 @@ static ssize_t lga_aoc_stop_write(struct file *file, const char __user *ubuf,
 				  size_t count, loff_t *ppos)
 {
 	struct lga_aoc *aoc = file->private_data;
-	bool en, was_online = false;
+	bool en, was_online = false, dummy = false;
 	int ret;
 
 	ret = kstrtobool_from_user(ubuf, count, &en);
@@ -1843,9 +2678,19 @@ static ssize_t lga_aoc_stop_write(struct file *file, const char __user *ubuf,
 	if (!en)
 		return -EINVAL;
 
+	mutex_lock(&aoc->lifecycle_lock);
 	mutex_lock(&aoc->lock);
-	ret = lga_aoc_stop_locked(aoc, &was_online, true);
+	was_online = aoc->online;
+	aoc->online = false;
+	wake_up_all(&aoc->ipc_wq);
 	mutex_unlock(&aoc->lock);
+
+	lga_aoc_unregister_chardevs(aoc);
+
+	mutex_lock(&aoc->lock);
+	ret = lga_aoc_stop_locked(aoc, &dummy, true);
+	mutex_unlock(&aoc->lock);
+	mutex_unlock(&aoc->lifecycle_lock);
 
 	if (was_online)
 		blocking_notifier_call_chain(&lga_aoc_notifiers,
@@ -2363,8 +3208,14 @@ static int lga_aoc_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	aoc->dev = dev;
+	mutex_init(&aoc->lifecycle_lock);
 	mutex_init(&aoc->lock);
 	init_waitqueue_head(&aoc->ipc_wq);
+	mutex_init(&aoc->chardev_lock);
+	INIT_LIST_HEAD(&aoc->chardevs);
+	mutex_init(&aoc->chan_clients_lock);
+	INIT_LIST_HEAD(&aoc->chan_clients);
+	atomic_set(&aoc->chan_id_seq, 0);
 
 	ret = of_reserved_mem_region_to_resource(np, 0, &rmem);
 	if (ret)
@@ -2446,6 +3297,10 @@ static int lga_aoc_probe(struct platform_device *pdev)
 		aoc->fw_name = LGA_AOC_DEFAULT_FW;
 	lga_aoc_read_soc_info(aoc);
 
+	ret = lga_aoc_chardev_init(aoc);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to init AoC chardevs\n");
+
 	platform_set_drvdata(pdev, aoc);
 	pm_runtime_enable(dev);
 
@@ -2474,11 +3329,16 @@ static int lga_aoc_probe(struct platform_device *pdev)
 	if (autoload) {
 		bool became_online = false;
 
+		mutex_lock(&aoc->lifecycle_lock);
 		mutex_lock(&aoc->lock);
 		ret = lga_aoc_load_locked(aoc, aoc->fw_name, true);
 		if (!ret)
 			ret = lga_aoc_start_locked(aoc, &became_online);
 		mutex_unlock(&aoc->lock);
+		if (!ret && became_online)
+			lga_aoc_register_chardevs(aoc);
+		mutex_unlock(&aoc->lifecycle_lock);
+
 		if (ret)
 			dev_warn(dev, "autoload failed: %d\n", ret);
 		else if (became_online)
@@ -2492,7 +3352,7 @@ static int lga_aoc_probe(struct platform_device *pdev)
 static void lga_aoc_remove(struct platform_device *pdev)
 {
 	struct lga_aoc *aoc = platform_get_drvdata(pdev);
-	bool was_online = false;
+	bool was_online = false, dummy = false;
 
 	debugfs_remove_recursive(aoc->debugfs);
 
@@ -2501,13 +3361,23 @@ static void lga_aoc_remove(struct platform_device *pdev)
 		lga_aoc_active_dev = NULL;
 	mutex_unlock(&lga_aoc_dev_lock);
 
+	mutex_lock(&aoc->lifecycle_lock);
 	mutex_lock(&aoc->lock);
-	if (aoc->loaded || aoc->online)
-		lga_aoc_stop_locked(aoc, &was_online, false);
+	was_online = aoc->online;
+	aoc->online = false;
+	wake_up_all(&aoc->ipc_wq);
+	mutex_unlock(&aoc->lock);
+
+	lga_aoc_unregister_chardevs(aoc);
+
+	mutex_lock(&aoc->lock);
+	if (aoc->loaded || was_online)
+		lga_aoc_stop_locked(aoc, &dummy, false);
 	else
 		lga_aoc_set_supplies(aoc, false);
 	lga_aoc_unmap_iommu(aoc);
 	mutex_unlock(&aoc->lock);
+	mutex_unlock(&aoc->lifecycle_lock);
 
 	if (was_online)
 		blocking_notifier_call_chain(&lga_aoc_notifiers,

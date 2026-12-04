@@ -64,6 +64,8 @@ struct laguna_panel {
 	struct regulator *vddi;
 	struct regulator *vddd;
 	bool prepared;
+	bool rails_enabled;
+	bool initialized;
 };
 
 static inline struct laguna_panel *to_laguna_panel(struct drm_panel *panel)
@@ -71,25 +73,35 @@ static inline struct laguna_panel *to_laguna_panel(struct drm_panel *panel)
 	return container_of(panel, struct laguna_panel, panel);
 }
 
-static void laguna_panel_dcs_send(struct mipi_dsi_device *dsi,
-				  const u8 *cmd, size_t len)
+static int laguna_panel_dcs_send(struct mipi_dsi_device *dsi,
+				 const u8 *cmd, size_t len)
 {
 	ssize_t ret;
 
 	ret = mipi_dsi_dcs_write_buffer(dsi, cmd, len);
-	if (ret < 0)
+	if (ret < 0) {
 		dev_warn(&dsi->dev, "DCS %#02x (%zu bytes) returned %zd\n",
 			 cmd[0], len, ret);
+		return ret;
+	}
+
+	return 0;
 }
 
-static void laguna_panel_dcs_seq(struct mipi_dsi_device *dsi,
-				 const struct laguna_dcs_cmd *cmds,
-				 size_t count)
+static int laguna_panel_dcs_seq(struct mipi_dsi_device *dsi,
+				const struct laguna_dcs_cmd *cmds,
+				size_t count)
 {
 	size_t i;
+	int ret;
 
-	for (i = 0; i < count; i++)
-		laguna_panel_dcs_send(dsi, cmds[i].data, cmds[i].len);
+	for (i = 0; i < count; i++) {
+		ret = laguna_panel_dcs_send(dsi, cmds[i].data, cmds[i].len);
+		if (ret < 0)
+			return ret;
+	}
+
+	return 0;
 }
 
 static int laguna_panel_dcs_window(struct mipi_dsi_device *dsi, u16 w, u16 h)
@@ -103,7 +115,48 @@ static int laguna_panel_dcs_window(struct mipi_dsi_device *dsi, u16 w, u16 h)
 	return mipi_dsi_dcs_set_page_address(dsi, 0, h - 1);
 }
 
-static void laguna_panel_rgeb_prepare(struct laguna_panel *ctx)
+static int laguna_panel_send_dsc_and_mode(struct laguna_panel *ctx,
+					  const u8 *dbv_cmd, size_t dbv_len,
+					  bool send_dsc_reg)
+{
+	static const u8 dsc_on_cmd[] = { 0x9d, 0x01 };
+	static const u8 wrctrld_cmd[] = { MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20 };
+	static const u8 normal_cmd[] = { MIPI_DCS_ENTER_NORMAL_MODE };
+	struct mipi_dsi_device *dsi = ctx->dsi;
+	struct drm_dsc_picture_parameter_set pps;
+	int ret;
+
+	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
+	ret = mipi_dsi_compression_mode(dsi, true);
+	if (ret < 0) {
+		dev_warn(&dsi->dev, "compression enable returned %d\n", ret);
+		return ret;
+	}
+
+	ret = mipi_dsi_picture_parameter_set(dsi, &pps);
+	if (ret < 0) {
+		dev_warn(&dsi->dev, "PPS write returned %d\n", ret);
+		return ret;
+	}
+
+	if (send_dsc_reg) {
+		ret = laguna_panel_dcs_send(dsi, dsc_on_cmd, sizeof(dsc_on_cmd));
+		if (ret < 0)
+			return ret;
+	}
+
+	ret = laguna_panel_dcs_send(dsi, wrctrld_cmd, sizeof(wrctrld_cmd));
+	if (ret < 0)
+		return ret;
+
+	ret = laguna_panel_dcs_send(dsi, dbv_cmd, dbv_len);
+	if (ret < 0)
+		return ret;
+
+	return laguna_panel_dcs_send(dsi, normal_cmd, sizeof(normal_cmd));
+}
+
+static int laguna_panel_rgeb_prepare(struct laguna_panel *ctx)
 {
 	static const struct laguna_dcs_cmd crosstalk_cmds[] = {
 		LAGUNA_DCS_CMD(0xf0, 0x5a, 0x5a),
@@ -141,53 +194,57 @@ static void laguna_panel_rgeb_prepare(struct laguna_panel *ctx)
 		LAGUNA_DCS_CMD(0xf7, 0x2f),
 		LAGUNA_DCS_CMD(0xf0, 0xa5, 0xa5),
 	};
-	static const u8 wrctrld_cmd[] = { MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20 };
 	static const u8 dbv_cmd[] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0x04, 0xb9 };
-	static const u8 normal_cmd[] = { MIPI_DCS_ENTER_NORMAL_MODE };
 	struct mipi_dsi_device *dsi = ctx->dsi;
-	struct drm_dsc_picture_parameter_set pps;
 	u16 w = ctx->desc->mode.hdisplay;
 	u16 h = ctx->desc->mode.vdisplay;
 	u8 rev_id = 0;
 	int ret;
 
-	laguna_panel_dcs_seq(dsi, crosstalk_cmds, ARRAY_SIZE(crosstalk_cmds));
+	ret = laguna_panel_dcs_seq(dsi, crosstalk_cmds, ARRAY_SIZE(crosstalk_cmds));
+	if (ret < 0)
+		return ret;
 
 	ret = mipi_dsi_dcs_exit_sleep_mode(dsi);
-	if (ret < 0)
+	if (ret < 0) {
 		dev_warn(&dsi->dev, "rgeb SLPOUT returned %d\n", ret);
+		return ret;
+	}
 	msleep(120);
 
 	ret = mipi_dsi_dcs_set_tear_on(dsi, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
-	if (ret < 0)
+	if (ret < 0) {
 		dev_warn(&dsi->dev, "rgeb set_tear_on returned %d\n", ret);
+		return ret;
+	}
 
 	ret = laguna_panel_dcs_window(dsi, w, h);
-	if (ret < 0)
+	if (ret < 0) {
 		dev_warn(&dsi->dev, "rgeb window update returned %d\n", ret);
+		return ret;
+	}
 
-	laguna_panel_dcs_seq(dsi, init_ffc_cmds, ARRAY_SIZE(init_ffc_cmds));
+	ret = laguna_panel_dcs_seq(dsi, init_ffc_cmds, ARRAY_SIZE(init_ffc_cmds));
+	if (ret < 0)
+		return ret;
 
 	ret = mipi_dsi_dcs_read(dsi, 0xdb, &rev_id, sizeof(rev_id));
-	if (ret != sizeof(rev_id) || (rev_id >> 3) >= 8)
-		laguna_panel_dcs_seq(dsi, evt1_vddd_cmds,
-				     ARRAY_SIZE(evt1_vddd_cmds));
+	if (ret != sizeof(rev_id) || (rev_id >> 3) >= 8) {
+		ret = laguna_panel_dcs_seq(dsi, evt1_vddd_cmds,
+					   ARRAY_SIZE(evt1_vddd_cmds));
+		if (ret < 0)
+			return ret;
+	}
 
-	laguna_panel_dcs_seq(dsi, lock_cmds, ARRAY_SIZE(lock_cmds));
-	laguna_panel_dcs_seq(dsi, mode_60hz_cmds, ARRAY_SIZE(mode_60hz_cmds));
-
-	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
-	ret = mipi_dsi_compression_mode(dsi, true);
+	ret = laguna_panel_dcs_seq(dsi, lock_cmds, ARRAY_SIZE(lock_cmds));
 	if (ret < 0)
-		dev_warn(&dsi->dev, "rgeb compression enable returned %d\n", ret);
+		return ret;
 
-	ret = mipi_dsi_picture_parameter_set(dsi, &pps);
+	ret = laguna_panel_dcs_seq(dsi, mode_60hz_cmds, ARRAY_SIZE(mode_60hz_cmds));
 	if (ret < 0)
-		dev_warn(&dsi->dev, "rgeb PPS write returned %d\n", ret);
+		return ret;
 
-	laguna_panel_dcs_send(dsi, wrctrld_cmd, sizeof(wrctrld_cmd));
-	laguna_panel_dcs_send(dsi, dbv_cmd, sizeof(dbv_cmd));
-	laguna_panel_dcs_send(dsi, normal_cmd, sizeof(normal_cmd));
+	return laguna_panel_send_dsc_and_mode(ctx, dbv_cmd, sizeof(dbv_cmd), false);
 }
 
 static void laguna_panel_handoff_prepare(struct laguna_panel *ctx)
@@ -266,7 +323,7 @@ static void laguna_panel_handoff_prepare(struct laguna_panel *ctx)
 	laguna_panel_dcs_send(dsi, normal_cmd, sizeof(normal_cmd));
 }
 
-static void laguna_panel_rgea_prepare(struct laguna_panel *ctx)
+static int laguna_panel_rgea_prepare(struct laguna_panel *ctx)
 {
 	static const struct laguna_dcs_cmd init_cmds[] = {
 		LAGUNA_DCS_CMD(0xf0, 0x5a, 0x5a),
@@ -300,63 +357,107 @@ static void laguna_panel_rgea_prepare(struct laguna_panel *ctx)
 		LAGUNA_DCS_CMD(0xf7, 0x2f),
 		LAGUNA_DCS_CMD(0xf0, 0xa5, 0xa5),
 	};
-	static const u8 dsc_on_cmd[] = { 0x9d, 0x01 };
-	static const u8 wrctrld_cmd[] = { MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20 };
 	static const u8 dbv_cmd[] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0x04, 0x4f };
-	static const u8 normal_cmd[] = { MIPI_DCS_ENTER_NORMAL_MODE };
 	struct mipi_dsi_device *dsi = ctx->dsi;
-	struct drm_dsc_picture_parameter_set pps;
 	u16 w = ctx->desc->mode.hdisplay;
 	u16 h = ctx->desc->mode.vdisplay;
 	u8 rev_id = 0;
 	int ret;
 
 	ret = mipi_dsi_dcs_exit_sleep_mode(dsi);
-	if (ret < 0)
+	if (ret < 0) {
 		dev_warn(&dsi->dev, "rgea SLPOUT returned %d\n", ret);
+		return ret;
+	}
 	msleep(120);
 
 	ret = mipi_dsi_dcs_set_tear_on(dsi, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
-	if (ret < 0)
+	if (ret < 0) {
 		dev_warn(&dsi->dev, "rgea set_tear_on returned %d\n", ret);
+		return ret;
+	}
 
-	laguna_panel_dcs_seq(dsi, init_cmds, ARRAY_SIZE(init_cmds));
+	ret = laguna_panel_dcs_seq(dsi, init_cmds, ARRAY_SIZE(init_cmds));
+	if (ret < 0)
+		return ret;
 
 	ret = mipi_dsi_dcs_read(dsi, 0xdb, &rev_id, sizeof(rev_id));
-	if (ret != sizeof(rev_id) || (rev_id >> 3) >= 0x10)
-		laguna_panel_dcs_seq(dsi, dvt1_timing_cmds,
-				     ARRAY_SIZE(dvt1_timing_cmds));
+	if (ret != sizeof(rev_id) || (rev_id >> 3) >= 0x10) {
+		ret = laguna_panel_dcs_seq(dsi, dvt1_timing_cmds,
+					   ARRAY_SIZE(dvt1_timing_cmds));
+		if (ret < 0)
+			return ret;
+	}
 
-	laguna_panel_dcs_seq(dsi, mode_60hz_lock_cmds,
-			     ARRAY_SIZE(mode_60hz_lock_cmds));
+	ret = laguna_panel_dcs_seq(dsi, mode_60hz_lock_cmds,
+				   ARRAY_SIZE(mode_60hz_lock_cmds));
+	if (ret < 0)
+		return ret;
 
 	ret = laguna_panel_dcs_window(dsi, w, h);
-	if (ret < 0)
+	if (ret < 0) {
 		dev_warn(&dsi->dev, "rgea window update returned %d\n", ret);
+		return ret;
+	}
 
-	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
-	ret = mipi_dsi_compression_mode(dsi, true);
-	if (ret < 0)
-		dev_warn(&dsi->dev, "rgea compression enable returned %d\n", ret);
-
-	ret = mipi_dsi_picture_parameter_set(dsi, &pps);
-	if (ret < 0)
-		dev_warn(&dsi->dev, "rgea PPS write returned %d\n", ret);
-
-	laguna_panel_dcs_send(dsi, dsc_on_cmd, sizeof(dsc_on_cmd));
-	laguna_panel_dcs_send(dsi, wrctrld_cmd, sizeof(wrctrld_cmd));
-	laguna_panel_dcs_send(dsi, dbv_cmd, sizeof(dbv_cmd));
-	laguna_panel_dcs_send(dsi, normal_cmd, sizeof(normal_cmd));
+	return laguna_panel_send_dsc_and_mode(ctx, dbv_cmd, sizeof(dbv_cmd), true);
 }
 
-static int laguna_panel_prepare(struct drm_panel *panel)
+static int laguna_panel_warm_prepare(struct laguna_panel *ctx)
 {
-	struct laguna_panel *ctx = to_laguna_panel(panel);
+	static const u8 rgeb_dbv_cmd[] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0x04, 0xb9 };
+	static const u8 rgea_dbv_cmd[] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0x04, 0x4f };
 	struct mipi_dsi_device *dsi = ctx->dsi;
-	bool do_reset = ctx->desc->cold_init || panel_full_reset;
+	bool is_rgea = ctx->desc->type == LAGUNA_PANEL_RGEA;
+	u16 w = ctx->desc->mode.hdisplay;
+	u16 h = ctx->desc->mode.vdisplay;
 	int ret;
 
-	if (ctx->prepared)
+	ret = mipi_dsi_dcs_exit_sleep_mode(dsi);
+	if (ret < 0) {
+		dev_warn(&dsi->dev, "warm SLPOUT returned %d\n", ret);
+		return ret;
+	}
+	msleep(120);
+
+	ret = mipi_dsi_dcs_set_tear_on(dsi, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
+	if (ret < 0) {
+		dev_warn(&dsi->dev, "warm set_tear_on returned %d\n", ret);
+		return ret;
+	}
+
+	ret = laguna_panel_dcs_window(dsi, w, h);
+	if (ret < 0) {
+		dev_warn(&dsi->dev, "warm window update returned %d\n", ret);
+		return ret;
+	}
+
+	return laguna_panel_send_dsc_and_mode(ctx,
+					      is_rgea ? rgea_dbv_cmd : rgeb_dbv_cmd,
+					      is_rgea ? sizeof(rgea_dbv_cmd) :
+							sizeof(rgeb_dbv_cmd),
+					      is_rgea);
+}
+
+static void laguna_panel_disable_rails(struct laguna_panel *ctx)
+{
+	if (!ctx->rails_enabled)
+		return;
+
+	if (ctx->vddd)
+		regulator_disable(ctx->vddd);
+	if (ctx->vci)
+		regulator_disable(ctx->vci);
+	if (ctx->vddi)
+		regulator_disable(ctx->vddi);
+	ctx->rails_enabled = false;
+}
+
+static int laguna_panel_enable_rails(struct laguna_panel *ctx, bool reset_delays)
+{
+	int ret;
+
+	if (ctx->rails_enabled)
 		return 0;
 
 	if (ctx->vddi) {
@@ -368,39 +469,17 @@ static int laguna_panel_prepare(struct drm_panel *panel)
 		ret = regulator_enable(ctx->vci);
 		if (ret)
 			goto err_vddi;
-		if (do_reset)
+		if (reset_delays)
 			usleep_range(10000, 11000);
 	}
 	if (ctx->vddd) {
 		ret = regulator_enable(ctx->vddd);
 		if (ret)
 			goto err_vci;
-		if (do_reset)
+		if (reset_delays)
 			usleep_range(10000, 11000);
 	}
-
-	if (ctx->reset_gpio) {
-		if (do_reset) {
-			gpiod_direction_output(ctx->reset_gpio, 0);
-			usleep_range(1000, 1100);
-			gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-			usleep_range(10000, 11000);
-		} else {
-			/* Keep reset deasserted without pulsing to preserve ABL state */
-			gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-		}
-	}
-
-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-
-	if (do_reset && ctx->desc->type == LAGUNA_PANEL_RGEB)
-		laguna_panel_rgeb_prepare(ctx);
-	else if (do_reset && ctx->desc->type == LAGUNA_PANEL_RGEA)
-		laguna_panel_rgea_prepare(ctx);
-	else
-		laguna_panel_handoff_prepare(ctx);
-
-	ctx->prepared = true;
+	ctx->rails_enabled = true;
 	return 0;
 
 err_vci:
@@ -412,6 +491,106 @@ err_vddi:
 	return ret;
 }
 
+static void laguna_panel_pulse_reset(struct laguna_panel *ctx)
+{
+	if (!ctx->reset_gpio)
+		return;
+
+	gpiod_direction_output(ctx->reset_gpio, 0);
+	usleep_range(1000, 1100);
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	usleep_range(10000, 11000);
+}
+
+static void laguna_panel_power_down(struct laguna_panel *ctx)
+{
+	ctx->initialized = false;
+	if (ctx->reset_gpio) {
+		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+		usleep_range(1000, 1100);
+	}
+	laguna_panel_disable_rails(ctx);
+}
+
+static int laguna_panel_cold_prepare(struct laguna_panel *ctx)
+{
+	int ret;
+
+	ret = laguna_panel_enable_rails(ctx, true);
+	if (ret)
+		return ret;
+
+	laguna_panel_pulse_reset(ctx);
+
+	if (ctx->desc->type == LAGUNA_PANEL_RGEB)
+		ret = laguna_panel_rgeb_prepare(ctx);
+	else
+		ret = laguna_panel_rgea_prepare(ctx);
+
+	if (ret < 0) {
+		laguna_panel_power_down(ctx);
+		return ret;
+	}
+
+	ctx->initialized = true;
+	return 0;
+}
+
+static int laguna_panel_prepare(struct drm_panel *panel)
+{
+	struct laguna_panel *ctx = to_laguna_panel(panel);
+	struct mipi_dsi_device *dsi = ctx->dsi;
+	bool do_reset;
+	int ret;
+
+	if (ctx->prepared)
+		return 0;
+
+	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+
+	if (!ctx->desc->cold_init) {
+		do_reset = panel_full_reset;
+		ret = laguna_panel_enable_rails(ctx, do_reset);
+		if (ret)
+			return ret;
+
+		if (do_reset)
+			laguna_panel_pulse_reset(ctx);
+		else if (ctx->reset_gpio)
+			/* Keep reset deasserted without pulsing to preserve ABL state */
+			gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+
+		laguna_panel_handoff_prepare(ctx);
+		ctx->prepared = true;
+		return 0;
+	}
+
+	do_reset = panel_full_reset || !ctx->initialized || !ctx->rails_enabled;
+	if (!do_reset) {
+		if (ctx->reset_gpio)
+			gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+
+		ret = laguna_panel_warm_prepare(ctx);
+		if (!ret) {
+			ctx->prepared = true;
+			return 0;
+		}
+
+		dev_warn(&dsi->dev,
+			 "warm SLPOUT failed (%d), falling back to cold reset\n",
+			 ret);
+		laguna_panel_power_down(ctx);
+		usleep_range(10000, 11000);
+	}
+
+	ret = laguna_panel_cold_prepare(ctx);
+	if (ret < 0)
+		return ret;
+
+	ctx->prepared = true;
+	return 0;
+}
+
 static int laguna_panel_enable(struct drm_panel *panel)
 {
 	struct laguna_panel *ctx = to_laguna_panel(panel);
@@ -419,10 +598,18 @@ static int laguna_panel_enable(struct drm_panel *panel)
 	int ret;
 
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-	laguna_panel_dcs_send(ctx->dsi, normal_cmd, sizeof(normal_cmd));
+	ret = laguna_panel_dcs_send(ctx->dsi, normal_cmd, sizeof(normal_cmd));
+	if (ret < 0) {
+		ctx->initialized = false;
+		return ret;
+	}
+
 	ret = mipi_dsi_dcs_set_display_on(ctx->dsi);
-	if (ret < 0)
+	if (ret < 0) {
 		dev_warn(&ctx->dsi->dev, "DISPON returned %d\n", ret);
+		ctx->initialized = false;
+		return ret;
+	}
 
 	return 0;
 }
@@ -434,8 +621,10 @@ static int laguna_panel_disable(struct drm_panel *panel)
 
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 	ret = mipi_dsi_dcs_set_display_off(ctx->dsi);
-	if (ret < 0)
+	if (ret < 0) {
 		dev_warn(&ctx->dsi->dev, "DISPOFF returned %d\n", ret);
+		ctx->initialized = false;
+	}
 
 	return 0;
 }
@@ -443,26 +632,29 @@ static int laguna_panel_disable(struct drm_panel *panel)
 static int laguna_panel_unprepare(struct drm_panel *panel)
 {
 	struct laguna_panel *ctx = to_laguna_panel(panel);
-	bool do_reset = ctx->desc->cold_init || panel_full_reset;
+	bool do_reset;
+	int ret;
 
 	if (!ctx->prepared)
 		return 0;
 
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-	mipi_dsi_dcs_enter_sleep_mode(ctx->dsi);
-	msleep(20);
-
-	if (do_reset && ctx->reset_gpio) {
-		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-		usleep_range(1000, 1100);
+	ret = mipi_dsi_dcs_enter_sleep_mode(ctx->dsi);
+	if (ret < 0) {
+		dev_warn(&ctx->dsi->dev, "SLPIN returned %d\n", ret);
+		ctx->initialized = false;
 	}
+	msleep(120);
 
-	if (ctx->vddd)
-		regulator_disable(ctx->vddd);
-	if (ctx->vci)
-		regulator_disable(ctx->vci);
-	if (ctx->vddi)
-		regulator_disable(ctx->vddi);
+	/*
+	 * Keep panel rails powered in MIPI SLPIN sleep across DPMS/idle and
+	 * fold switches once initialized (or for handoff-only panels such as
+	 * google-mtea), only cutting rails on panel_full_reset, error, or
+	 * driver removal.
+	 */
+	do_reset = panel_full_reset || (ctx->desc->cold_init && !ctx->initialized);
+	if (do_reset)
+		laguna_panel_power_down(ctx);
 
 	ctx->prepared = false;
 	return 0;
@@ -847,6 +1039,7 @@ static void laguna_panel_remove(struct mipi_dsi_device *dsi)
 
 	mipi_dsi_detach(dsi);
 	drm_panel_remove(&ctx->panel);
+	laguna_panel_disable_rails(ctx);
 }
 
 static const struct of_device_id laguna_panel_of_match[] = {
