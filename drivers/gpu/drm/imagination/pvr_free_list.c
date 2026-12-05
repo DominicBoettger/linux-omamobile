@@ -439,6 +439,31 @@ void pvr_free_list_process_grow_req(struct pvr_device *pvr_dev,
 	pvr_free_list_put(free_list);
 }
 
+static int pvr_free_list_reserve_id(struct pvr_free_list *fl)
+{
+	struct pvr_device *dev = fl->pvr_dev;
+	u32 id;
+	int err;
+
+	if (dev->laguna) {
+		/* A delayed firmware request must never match a recycled ID.
+		 * Stock reserves bit 63 to mark failed reconstruction replies.
+		 */
+		long last = atomic_long_fetch_add_unless(&dev->laguna->last_freelist_id,
+							 1, LONG_MAX);
+
+		if (last == LONG_MAX)
+			return -ENOSPC;
+		fl->fw_id = last + 1;
+		return xa_insert(&dev->free_list_ids, fl->fw_id, NULL, GFP_KERNEL);
+	}
+
+	err = xa_alloc(&dev->free_list_ids, &id, NULL, xa_limit_32b, GFP_KERNEL);
+	if (!err)
+		fl->fw_id = id;
+	return err;
+}
+
 /**
  * pvr_free_list_create() - Create a new free list and return an object pointer
  * @pvr_file: Pointer to pvr_file structure.
@@ -471,11 +496,7 @@ pvr_free_list_create(struct pvr_file *pvr_file,
 		goto err_free;
 
 	/* Reserve the firmware ID until its backing pages and descriptor are ready. */
-	err = xa_alloc(&pvr_file->pvr_dev->free_list_ids,
-		       &free_list->fw_id,
-		       NULL,
-		       xa_limit_32b,
-		       GFP_KERNEL);
+	err = pvr_free_list_reserve_id(free_list);
 	if (err)
 		goto err_destroy_kernel_structure;
 
@@ -535,7 +556,7 @@ pvr_free_list_release(struct kref *ref_count)
 	if (free_list->pvr_dev->laguna) {
 		if (err)
 			drm_warn(from_pvr_device(free_list->pvr_dev),
-				 "Laguna freelist %u cleanup failed (%d)\n",
+				 "Laguna freelist %lu cleanup failed (%d)\n",
 				 free_list->fw_id, err);
 	} else {
 		WARN_ON(err);
