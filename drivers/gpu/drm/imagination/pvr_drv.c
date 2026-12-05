@@ -33,6 +33,7 @@
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -1440,6 +1441,9 @@ pvr_probe(struct platform_device *plat_dev)
 	struct drm_device *drm_dev;
 	int err;
 
+	if (!of_device_is_compatible(plat_dev->dev.of_node, "google,lga-gpu"))
+		return -ENODEV;
+
 	pvr_dev = devm_drm_dev_alloc(&plat_dev->dev, &pvr_drm_driver,
 				     struct pvr_device, base);
 	if (IS_ERR(pvr_dev))
@@ -1471,6 +1475,9 @@ pvr_probe(struct platform_device *plat_dev)
 	err = pvr_device_init(pvr_dev);
 	if (err)
 		goto err_watchdog_fini;
+
+	if (pvr_laguna_is_wedged(pvr_dev))
+		return 0;
 
 	err = drm_dev_register(drm_dev, 0);
 	if (err)
@@ -1557,7 +1564,15 @@ static const struct of_device_id dt_match[] = {
 };
 MODULE_DEVICE_TABLE(of, dt_match);
 
+static int pvr_diag_prepare_sleep(struct device *dev)
+{
+	struct drm_device *drm = dev_get_drvdata(dev);
+
+	return drm && pvr_laguna_is_wedged(to_pvr_device(drm)) ? -EBUSY : 0;
+}
+
 static const struct dev_pm_ops pvr_pm_ops = {
+	.prepare = pvr_diag_prepare_sleep,
 	RUNTIME_PM_OPS(pvr_power_device_suspend, pvr_power_device_resume, pvr_power_device_idle)
 };
 
@@ -1566,6 +1581,7 @@ static struct platform_driver pvr_driver = {
 	.remove = pvr_remove,
 	.driver = {
 		.name = PVR_DRIVER_NAME,
+		.suppress_bind_attrs = true,
 		.pm = &pvr_pm_ops,
 		.of_match_table = dt_match,
 	},

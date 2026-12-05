@@ -526,6 +526,11 @@ static int pvr_laguna_tz_xchg(struct pvr_laguna_tz *tz,
 }
 #endif
 
+static void pvr_laguna_diag_close_channel(void *data)
+{
+	pvr_laguna_tz_close(data);
+}
+
 static void pvr_laguna_tz_init(struct pvr_laguna_tz *tz, struct device *dev)
 {
 	tz->dev = dev;
@@ -3067,6 +3072,37 @@ static int pvr_laguna_read_opp_info(struct pvr_device *pvr_dev)
 	return 0;
 }
 
+/* Dedicated Rango diagnostic build. Opt in at module insertion only. */
+static bool handshake_once;
+module_param(handshake_once, bool, 0444);
+MODULE_PARM_DESC(handshake_once, "Run a single Laguna shared-memory boot handshake");
+static atomic_t handshake_claimed = ATOMIC_INIT(0);
+
+static int pvr_laguna_diag_wait(struct pvr_device *pvr_dev)
+{
+	struct drm_device *drm = from_pvr_device(pvr_dev);
+	struct pvr_laguna_fwif_sysinit *sys = pvr_dev->laguna->fwif_sysinit;
+	ktime_t start = ktime_get();
+	s64 elapsed, next_log = 0;
+
+	for (;;) {
+		u8 started = READ_ONCE(sys->firmware_started);
+
+		elapsed = ktime_us_delta(ktime_get(), start);
+		if (started || elapsed >= PVR_LAGUNA_FW_BOOT_TIMEOUT_US || elapsed >= next_log) {
+			drm_info(drm, "Laguna handshake DRAM elapsed_us=%lld started=%u marker=%#x ts=%u\n",
+				 elapsed, started, READ_ONCE(sys->marker_val),
+				 READ_ONCE(sys->firmware_started_timestamp));
+			next_log = elapsed + 100000;
+		}
+		if (started)
+			return 0;
+		if (elapsed >= PVR_LAGUNA_FW_BOOT_TIMEOUT_US)
+			return -ETIMEDOUT;
+		usleep_range(500, 1000);
+	}
+}
+
 int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 {
 	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
@@ -3076,6 +3112,9 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 
 	if (!laguna)
 		return -ENODEV;
+
+	if (!handshake_once || atomic_cmpxchg(&handshake_claimed, 0, 1))
+		return -ECANCELED;
 
 	fw_dev->defs = &pvr_fw_defs_laguna;
 
@@ -3144,14 +3183,26 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 	if (err)
 		goto err_remove_secure_rsvd;
 
+	drm_info(drm_dev, "Laguna handshake before START abi=%u cm_data_off=%#llx opps=%u\n",
+		 laguna->fw_abi_version, laguna->fw_coremem_data_carveout_off,
+		 laguna->opp_info.max_opp + 1);
+	/* Publish all writes to the WC firmware heap before releasing the core. */
+	wmb();
 	err = pvr_laguna_fw_start(pvr_dev);
 	if (err)
 		goto err_destroy_fwif;
 
-	pvr_laguna_fw_wait_boot(pvr_dev);
-
-	WRITE_ONCE(fw_dev->initialised, true);
-	return 0;
+	err = pvr_laguna_diag_wait(pvr_dev);
+	drm_info(drm_dev, "Laguna handshake result=%d, issuing STOP\n", err);
+	if (pvr_laguna_fw_stop(pvr_dev)) {
+		/* Keep the bound device, PM reference, VM and carveouts alive. */
+		__module_get(THIS_MODULE);
+		drm_err(drm_dev, "Laguna STOP unconfirmed; holding power and memory until reboot\n");
+		return 0;
+	}
+	drm_info(drm_dev, "Laguna handshake STOP acknowledged, ending probe\n");
+	if (!err)
+		err = -ECANCELED;
 
 err_destroy_fwif:
 	pvr_laguna_fwif_destroy_structures(pvr_dev);
@@ -3442,6 +3493,9 @@ static int pvr_laguna_power_init(struct pvr_device *pvr_dev)
 		return err;
 
 	pvr_laguna_tz_init(&laguna->tz, dev);
+	err = devm_add_action_or_reset(dev, pvr_laguna_diag_close_channel, &laguna->tz);
+	if (err)
+		return err;
 	pvr_dev->laguna = laguna;
 	return pvr_laguna_devfreq_init(pvr_dev, laguna);
 }

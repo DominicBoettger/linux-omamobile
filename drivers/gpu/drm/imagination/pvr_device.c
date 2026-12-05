@@ -840,6 +840,10 @@ pvr_device_init(struct pvr_device *pvr_dev)
 	if (err)
 		goto err_pm_runtime_put;
 
+	/* Diagnostic STOP failure retains the original runtime PM reference. */
+	if (pvr_laguna_is_wedged(pvr_dev))
+		return 0;
+
 	err = pvr_device_irq_init(pvr_dev);
 	if (err)
 		goto err_device_gpu_fini;
