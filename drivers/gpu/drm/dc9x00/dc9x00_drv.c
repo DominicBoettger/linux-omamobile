@@ -540,6 +540,23 @@ static void dc9x00_program_te_counters(struct dc9x00_pipe *pipe,
 	writel(200 * 100, priv->base + DC9X00_OUTPUT_SYS_DELAY_COUNTER(id));
 }
 
+/* Both before panel prepare and after a BE reset, release isolation
+ * before accessing the output clock CSR. The readbacks flush posted writes.
+ */
+static void dc9x00_enable_output_clock(struct dc9x00_drm *priv, u8 id)
+{
+	u32 iso;
+
+	lockdep_assert_held(&priv->hw_lock);
+	lockdep_assert_held(&priv->intr_lock);
+	iso = readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
+	writel(iso & ~DC9X00_CLK_DOMAIN_ISO_DSI(id),
+	       priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
+	readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
+	writel(1, priv->base + DC9X00_SH_OUTPUT_CLK_EN(id));
+	readl(priv->base + DC9X00_SH_OUTPUT_CLK_EN(id));
+}
+
 static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 				      struct drm_atomic_commit *state)
 {
@@ -568,17 +585,12 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 	u32 vsa = mode->vsync_end - mode->vsync_start;
 	u32 vbp = mode->vtotal - mode->vsync_end;
 	u32 urgent;
-	u32 intr_bits, intr_en, iso;
+	u32 intr_bits, intr_en;
 	unsigned long flags;
-	int ret;
 
-	ret = pm_runtime_resume_and_get(priv->dev);
-	if (ret < 0) {
-		dev_err(priv->dev, "failed to power on DPU domains: %d\n", ret);
-		return;
-	}
-
-	mutex_lock(&priv->hw_lock);
+	lockdep_assert_held(&priv->hw_lock);
+	/* Keep one reference per running pipe after the commit reference drops. */
+	pm_runtime_get_noresume(priv->dev);
 
 	dev_info(priv->dev, "DC9x00 pipe%u ID=%#x Rev=%#x Prod=%#x (%ux%u)\n",
 		 id, readl(priv->base + DC9X00_CHIP_ID),
@@ -602,14 +614,7 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 		    DC9X00_BE_OUTPATH_TE_RISING(id);
 
 	spin_lock_irqsave(&priv->intr_lock, flags);
-	iso = readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
-	iso &= ~DC9X00_CLK_DOMAIN_ISO_DSI(id);
-	writel(iso, priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
-	readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
-
-	/* Output clock must be enabled before writing Output CSRs */
-	writel(1, priv->base + DC9X00_SH_OUTPUT_CLK_EN(id));
-	readl(priv->base + DC9X00_SH_OUTPUT_CLK_EN(id));
+	dc9x00_enable_output_clock(priv, id);
 
 	writel(intr_bits | DC9X00_BE_OUTPATH_UNDERRUN(id),
 	       priv->base + DC9X00_BE_INTR_STATUS);
@@ -674,7 +679,6 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	WRITE_ONCE(pipe->active, true);
 	WRITE_ONCE(priv->active_mask, priv->active_mask | BIT(id));
-	mutex_unlock(&priv->hw_lock);
 
 	dc9x00_update_fabric_qos(priv);
 
@@ -710,9 +714,8 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 	dc9x00_complete_pending_event(pipe);
 	drm_crtc_vblank_off(crtc);
 
-	mutex_lock(&priv->hw_lock);
+	lockdep_assert_held(&priv->hw_lock);
 	if (!pipe->active) {
-		mutex_unlock(&priv->hw_lock);
 		dc9x00_send_crtc_vblank_event(crtc, cstate);
 		return;
 	}
@@ -751,7 +754,6 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
 
 	pm_runtime_put_sync(priv->dev);
-	mutex_unlock(&priv->hw_lock);
 
 	dc9x00_update_fabric_qos(priv);
 
@@ -838,37 +840,44 @@ static int dc9x00_dumb_create(struct drm_file *file_priv, struct drm_device *dev
 	return drm_gem_dma_dumb_create_internal(file_priv, dev, args);
 }
 
-static void dc9x00_prepare_active_pipe_clocks(struct drm_device *dev,
-					      struct drm_atomic_commit *state)
+struct dc9x00_modeset_pipes {
+	u32 enabling;
+	bool changed;
+};
+
+static struct dc9x00_modeset_pipes dc9x00_modeset_pipes(struct drm_atomic_commit *state)
 {
-	struct dc9x00_drm *priv = to_dc9x00(dev);
+	struct dc9x00_modeset_pipes masks = {};
 	struct drm_crtc *crtc;
 	struct drm_crtc_state *cstate;
-	unsigned long flags;
-	u32 iso;
 	int i;
 
-	mutex_lock(&priv->hw_lock);
-	if (!priv->active_mask) {
-		mutex_unlock(&priv->hw_lock);
-		return;
-	}
-
-	spin_lock_irqsave(&priv->intr_lock, flags);
-	iso = readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
 	for_each_new_crtc_in_state(state, crtc, cstate, i) {
-		struct dc9x00_pipe *pipe = pipe_from_crtc(crtc);
-
-		if (!cstate->active || !drm_atomic_crtc_needs_modeset(cstate))
+		if (!drm_atomic_crtc_needs_modeset(cstate))
 			continue;
 
-		iso &= ~DC9X00_CLK_DOMAIN_ISO_DSI(pipe->id);
-		writel(1, priv->base + DC9X00_SH_OUTPUT_CLK_EN(pipe->id));
+		masks.changed = true;
+		if (cstate->active)
+			masks.enabling |= BIT(pipe_from_crtc(crtc)->id);
 	}
-	writel(iso, priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
-	readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
+	return masks;
+}
+
+static void dc9x00_prepare_active_pipe_clocks(struct dc9x00_drm *priv, u32 enabling)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	lockdep_assert_held(&priv->hw_lock);
+	if (!priv->active_mask)
+		dc9x00_force_be_csr_read(priv);
+
+	spin_lock_irqsave(&priv->intr_lock, flags);
+	for (i = 0; i < priv->num_pipes; i++) {
+		if (enabling & BIT(i))
+			dc9x00_enable_output_clock(priv, i);
+	}
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
-	mutex_unlock(&priv->hw_lock);
 }
 
 /* Observe fresh TE edges. In particular, a second switch must not use a
@@ -980,9 +989,8 @@ static bool dc9x00_try_refresh_switch(struct drm_atomic_commit *state)
 		goto fallback;
 	}
 
-	mutex_lock(&pipe->priv->hw_lock);
+	lockdep_assert_held(&pipe->priv->hw_lock);
 	dc9x00_program_te_counters(pipe, &after->adjusted_mode);
-	mutex_unlock(&pipe->priv->hw_lock);
 	drm_dbg_kms(state->dev, "pipe%u live refresh %u -> %u Hz\n", pipe->id, hz,
 		    drm_mode_vrefresh(&after->adjusted_mode));
 	return true;
@@ -996,8 +1004,16 @@ fallback:
 static void dc9x00_atomic_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_device *dev = state->dev;
+	struct dc9x00_drm *priv = to_dc9x00(dev);
+	struct dc9x00_modeset_pipes masks = dc9x00_modeset_pipes(state);
 
-	if (dc9x00_try_refresh_switch(state)) {
+	/* Disjoint CRTCs can have concurrent commit workers. A last-disable
+	 * on the other pipe must not gate clocks during bridge pre_enable.
+	 */
+	if (masks.changed)
+		mutex_lock(&priv->hw_lock);
+
+	if (masks.enabling && dc9x00_try_refresh_switch(state)) {
 		drm_atomic_helper_update_legacy_modeset_state(dev, state);
 		drm_atomic_helper_calc_timestamping_constants(state);
 		drm_atomic_helper_commit_crtc_set_mode(dev, state);
@@ -1008,7 +1024,8 @@ static void dc9x00_atomic_commit_tail(struct drm_atomic_commit *state)
 		 * Ensure enabling pipes have their DPU-to-DSI clock domain un-isolated
 		 * and output CSR clock active before DSI2H/panel pre_enable runs.
 		 */
-		dc9x00_prepare_active_pipe_clocks(dev, state);
+		if (masks.enabling)
+			dc9x00_prepare_active_pipe_clocks(priv, masks.enabling);
 
 		/*
 		 * Enable the DSI2H/CDPHY/panel chain before resetting BE and bringing
@@ -1018,6 +1035,11 @@ static void dc9x00_atomic_commit_tail(struct drm_atomic_commit *state)
 		drm_atomic_helper_commit_encoder_bridge_enable(dev, state);
 		drm_atomic_helper_commit_crtc_enable(dev, state);
 	}
+
+	if (masks.changed)
+		mutex_unlock(&priv->hw_lock);
+	if (masks.enabling)
+		pm_runtime_put(priv->dev);
 
 	drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
 
@@ -1031,10 +1053,32 @@ static const struct drm_mode_config_helper_funcs dc9x00_mode_config_helper_funcs
 	.atomic_commit_tail = dc9x00_atomic_commit_tail,
 };
 
+static int dc9x00_atomic_commit(struct drm_device *dev, struct drm_atomic_commit *state,
+				bool nonblock)
+{
+	struct dc9x00_drm *priv = to_dc9x00(dev);
+	int ret;
+
+	if (state->async_update || !dc9x00_modeset_pipes(state).enabling)
+		return drm_atomic_helper_commit(dev, state, nonblock);
+
+	/* Resume before swap_state so a power failure is returned to the
+	 * caller. On success the blocking or queued tail drops this reference.
+	 */
+	ret = pm_runtime_resume_and_get(priv->dev);
+	if (ret < 0)
+		return ret;
+
+	ret = drm_atomic_helper_commit(dev, state, nonblock);
+	if (ret)
+		pm_runtime_put(priv->dev);
+	return ret;
+}
+
 static const struct drm_mode_config_funcs dc9x00_mode_config_funcs = {
 	.fb_create = drm_gem_fb_create,
 	.atomic_check = drm_atomic_helper_check,
-	.atomic_commit = drm_atomic_helper_commit,
+	.atomic_commit = dc9x00_atomic_commit,
 };
 
 DEFINE_DRM_GEM_DMA_FOPS(dc9x00_fops);
