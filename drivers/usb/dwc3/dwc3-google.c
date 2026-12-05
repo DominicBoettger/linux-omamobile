@@ -18,6 +18,7 @@
 #include <linux/pm_domain.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
+#include <linux/usb/otg.h>
 #include "core.h"
 #include "glue.h"
 
@@ -392,10 +393,8 @@ static int dwc3_google_probe(struct platform_device *pdev)
 	google->host_cfg_offset = args[0];
 	google->usbint_cfg_offset = args[1];
 
-	if (device_property_match_string(dev, "phy-names", "usb3-phy") < 0) {
+	if (device_property_match_string(dev, "phy-names", "usb3-phy") < 0)
 		google->is_usb2only = true;
-		dwc3_google_program_usb2only(google);
-	}
 
 	ret = devm_clk_bulk_get_all_enabled(dev, &google->clks);
 	if (ret < 0) {
@@ -415,6 +414,9 @@ static int dwc3_google_probe(struct platform_device *pdev)
 		ret = dev_err_probe(dev, ret, "failed to deassert rsts\n");
 		goto err_deinit_pdom;
 	}
+
+	if (google->is_usb2only)
+		dwc3_google_program_usb2only(google);
 
 	ret = dwc3_google_request_irq(google, pdev, "hs_pme", "USB HS wakeup");
 	if (ret < 0) {
@@ -436,7 +438,9 @@ static int dwc3_google_probe(struct platform_device *pdev)
 		goto err_reset_assert;
 	}
 
-	device_init_wakeup(dev, true);
+	device_init_wakeup(dev,
+			   usb_get_dr_mode(dev) != USB_DR_MODE_PERIPHERAL ||
+			   of_property_read_bool(dev->of_node, "wakeup-source"));
 
 	google->dwc.dev = dev;
 	probe_data.dwc = &google->dwc;
@@ -511,9 +515,6 @@ static int dwc3_google_resume(struct dwc3_google *google, pm_message_t msg)
 		return 0;
 	}
 
-	if (google->is_usb2only)
-		dwc3_google_program_usb2only(google);
-
 	ret = clk_bulk_prepare_enable(google->num_clks, google->clks);
 	if (ret)
 		return ret;
@@ -523,6 +524,9 @@ static int dwc3_google_resume(struct dwc3_google *google, pm_message_t msg)
 		clk_bulk_disable_unprepare(google->num_clks, google->clks);
 		return ret;
 	}
+
+	if (google->is_usb2only)
+		dwc3_google_program_usb2only(google);
 
 	return 0;
 }
