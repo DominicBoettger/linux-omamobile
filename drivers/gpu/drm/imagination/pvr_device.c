@@ -704,25 +704,13 @@ pvr_device_gpu_init(struct pvr_device *pvr_dev)
 		if (err)
 			return err;
 
-		pvr_dev->fw_version.major = 1;
-		pvr_dev->fw_version.minor = 1;
-		pvr_dev->fw_dev.processor_type = PVR_FW_PROCESSOR_TYPE_RISCV;
-
-		pvr_stream_create_musthave_masks(pvr_dev);
-
-		err = pvr_set_dma_info(pvr_dev);
-		if (err)
-			return err;
-
-		pvr_dev->kernel_vm_ctx = pvr_vm_create_context(pvr_dev, false);
-		if (IS_ERR(pvr_dev->kernel_vm_ctx))
-			return PTR_ERR(pvr_dev->kernel_vm_ctx);
-
-		err = pvr_laguna_fw_init(pvr_dev);
-		if (err)
-			goto err_vm_ctx_put;
-
-		return 0;
+		/*
+		 * Diagnostic build for Rango: leave through the existing probe
+		 * unwind before allocating a GPU VM or invoking secure firmware.
+		 */
+		drm_info(from_pvr_device(pvr_dev),
+			 "Laguna preflight complete; skipping firmware setup and start\n");
+		return -ECANCELED;
 	}
 
 	err = pvr_request_firmware(pvr_dev);

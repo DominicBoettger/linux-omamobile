@@ -133,6 +133,13 @@ struct pvr_laguna_fw_info_hdr {
 	__le32 flags;
 } __packed;
 
+/* DDK version fields follow the original header in FW_INFO_VERSION >= 2. */
+struct pvr_laguna_fw_ddk_version {
+	__le16 major;
+	__le16 minor;
+	__le32 build;
+} __packed;
+
 struct pvr_laguna_fw_layout_entry {
 	__le32 id;
 	__le32 type;
@@ -554,6 +561,7 @@ static int pvr_laguna_smc_gpu_control(struct pvr_device *pvr_dev,
 }
 
 struct pvr_laguna_fw_parsed {
+	struct pvr_laguna_fw_ddk_version ddk;
 	u32 hdr_file_off;
 	u32 hdr_size;
 	u32 hdr_magic_off;
@@ -647,6 +655,12 @@ static int pvr_laguna_parse_fw_layout(const u8 *body, u32 body_size,
 	    entry_num == 0 || entry_num > PVR_LAGUNA_FW_LAYOUT_MAX_ENTRIES ||
 	    (u64)hdr_len + (u64)entry_num * entry_size > PVR_LAGUNA_FW_BLOCK_SIZE)
 		return -EINVAL;
+
+	if (le32_to_cpu(info.info_version) >= 2) {
+		if (hdr_len < sizeof(info) + sizeof(out->ddk))
+			return -EINVAL;
+		memcpy(&out->ddk, trailer + sizeof(info), sizeof(out->ddk));
+	}
 
 	for (u32 i = 0; i < entry_num; i++) {
 		struct pvr_laguna_fw_layout_entry ent;
@@ -859,6 +873,19 @@ int pvr_laguna_request_signed_firmware(struct pvr_device *pvr_dev)
 			PVR_LAGUNA_SIGNED_FW_NAME, fw->size, err);
 		release_firmware(fw);
 		return err;
+	}
+
+	drm_info(drm_dev,
+		 "Laguna preflight: GPU BVNC=%#llx image BVNC=%#llx ABI=%#x FW DDK=%u.%u@%u\n",
+		 pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id), parsed.bvnc,
+		 parsed.abi_version, le16_to_cpu(parsed.ddk.major),
+		 le16_to_cpu(parsed.ddk.minor), le32_to_cpu(parsed.ddk.build));
+	if (parsed.bvnc != pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id) ||
+	    le16_to_cpu(parsed.ddk.major) != 25 || le16_to_cpu(parsed.ddk.minor) != 3 ||
+	    le32_to_cpu(parsed.ddk.build) != 6908880) {
+		drm_err(drm_dev, "Laguna preflight: image outside host FWIF 25.3@6908880\n");
+		release_firmware(fw);
+		return -EPROTONOSUPPORT;
 	}
 
 	laguna->fw_hdr_file_off = parsed.hdr_file_off;
