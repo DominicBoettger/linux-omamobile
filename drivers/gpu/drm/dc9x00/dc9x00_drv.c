@@ -1279,6 +1279,28 @@ static const struct of_device_id dc9x00_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, dc9x00_of_match);
 
+/* Sample acknowledged TE edges without accessing registers on an idle pipe. */
+static ssize_t te_counts_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct dc9x00_drm *priv = dev_get_drvdata(dev);
+	ssize_t len = 0;
+	unsigned int i;
+
+	for (i = 0; i < priv->num_pipes; i++)
+		len += sysfs_emit_at(buf, len, "%s%lld", i ? " " : "",
+				     atomic64_read(&priv->pipes[i].irq_te));
+
+	return len + sysfs_emit_at(buf, len, "\n");
+}
+static DEVICE_ATTR_RO(te_counts);
+
+static struct attribute *dc9x00_attrs[] = {
+	&dev_attr_te_counts.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(dc9x00);
+
 static struct platform_driver dc9x00_platform_driver = {
 	.probe = dc9x00_probe,
 	.remove = dc9x00_remove,
@@ -1286,6 +1308,7 @@ static struct platform_driver dc9x00_platform_driver = {
 	.driver = {
 		.name = "dc9x00",
 		.of_match_table = dc9x00_of_match,
+		.dev_groups = dc9x00_groups,
 	},
 };
 
