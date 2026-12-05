@@ -1174,12 +1174,19 @@ static int brcmf_revinfo_read(struct seq_file *s, void *data)
  * teardown.  The remove path sets ->removing and drains the work while
  * holding bus_reset_lock, so a racing armer is either drained or skips it.
  */
-static void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
+bool brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
 {
+	bool scheduled = false;
+
 	mutex_lock(&bus_if->bus_reset_lock);
-	if (bus_if->drvr && bus_if->drvr->bus_reset.func && !bus_if->removing)
-		schedule_work(&bus_if->drvr->bus_reset);
+	if (bus_if->drvr && bus_if->drvr->bus_reset.func && !bus_if->removing) {
+		/* Not during a system sleep: the bus may be powered down. */
+		queue_work(system_freezable_wq, &bus_if->drvr->bus_reset);
+		scheduled = true;
+	}
 	mutex_unlock(&bus_if->bus_reset_lock);
+
+	return scheduled;
 }
 
 void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if)

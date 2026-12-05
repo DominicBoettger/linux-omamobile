@@ -5,13 +5,16 @@
 
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/completion.h>
 #include <linux/firmware.h>
+#include <linux/suspend.h>
 #include <linux/pci.h>
 #include <linux/vmalloc.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-map-ops.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/bcma/bcma.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
@@ -145,6 +148,9 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
 
 #define BRCMF_PCIE_BAR0_WRAPBASE_DMP_OFFSET	0x1000
 #define BRCMF_PCIE_BARO_PCIE_ENUM_OFFSET	0x2000
+
+/* A firmware load takes a few seconds */
+#define BRCMF_PCIE_SETUP_TIMEOUT_MS		8000
 
 #define BRCMF_PCIE_ARMCR4REG_BANKIDX		0x40
 #define BRCMF_PCIE_ARMCR4REG_BANKPDA		0x4C
@@ -420,7 +426,12 @@ struct brcmf_pciedev_info {
 	/* How the last D3 ACK arrived, for the log. */
 	const char *d3_ack_via;
 	bool irq_allocated;
+	bool irq_disabled;
 	bool wowl_enabled;
+	bool d3_suspended;
+	/* Completed while no firmware load is under way */
+	struct completion setup_done;
+	struct notifier_block pm_notifier;
 	u8 dma_idx_sz;
 	void *idxbuf;
 	u32 idxbuf_sz;
@@ -1087,7 +1098,7 @@ static void brcmf_pcie_attach(struct brcmf_pciedev_info *devinfo)
 	config = brcmf_pcie_read_reg32(devinfo, BRCMF_PCIE_PCIE2REG_CONFIGDATA);
 	brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_CONFIGDATA, config);
 
-	device_wakeup_enable(&devinfo->pdev->dev);
+	device_set_wakeup_enable(&devinfo->pdev->dev, false);
 }
 
 
@@ -1356,6 +1367,10 @@ static irqreturn_t brcmf_pcie_quick_check_isr(int irq, void *arg)
 {
 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)arg;
 
+	if (READ_ONCE(devinfo->state) != BRCMFMAC_PCIE_STATE_UP ||
+	    READ_ONCE(devinfo->d3_suspended))
+		return IRQ_NONE;
+
 	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->mailboxint)) {
 		brcmf_pcie_intr_disable(devinfo);
 		brcmf_dbg(PCIE, "Enter\n");
@@ -1437,6 +1452,10 @@ static irqreturn_t brcmf_pcie_isr_thread(int irq, void *arg)
 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)arg;
 	u32 status;
 
+	if (READ_ONCE(devinfo->state) != BRCMFMAC_PCIE_STATE_UP ||
+	    READ_ONCE(devinfo->d3_suspended))
+		return IRQ_HANDLED;
+
 	devinfo->in_irq = true;
 	status = brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->mailboxint);
 	brcmf_dbg(PCIE, "Enter %x\n", status);
@@ -1487,6 +1506,8 @@ static int brcmf_pcie_request_irq(struct brcmf_pciedev_info *devinfo)
 		return -EIO;
 	}
 	devinfo->irq_allocated = true;
+	devinfo->irq_disabled = false;
+	irq_set_status_flags(pdev->irq, IRQ_DISABLE_UNLAZY);
 	return 0;
 }
 
@@ -1518,6 +1539,7 @@ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo)
 	brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->mailboxint, status);
 
 	devinfo->irq_allocated = false;
+	devinfo->irq_disabled = false;
 }
 
 
@@ -2178,7 +2200,8 @@ static int brcmf_pcie_reset(struct device *dev)
 	 * interrupt thread and the poll from re-arming. brcmf_pcie_setup()
 	 * sets it UP again.
 	 */
-	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+	reinit_completion(&devinfo->setup_done);
+	WRITE_ONCE(devinfo->state, BRCMFMAC_PCIE_STATE_DOWN);
 	brcmf_pcie_fwcon_timer(devinfo, false);
 	brcmf_pcie_intr_disable(devinfo);
 	if (devinfo->irq_allocated)
@@ -2197,15 +2220,21 @@ static int brcmf_pcie_reset(struct device *dev)
 	fwreq = brcmf_pcie_prepare_fw_request(devinfo);
 	if (!fwreq) {
 		dev_err(dev, "Failed to prepare FW request\n");
-		return -ENOMEM;
+		err = -ENOMEM;
+		goto err_setup_done;
 	}
 
 	err = brcmf_fw_get_firmwares(dev, fwreq, brcmf_pcie_setup);
 	if (err) {
 		dev_err(dev, "Failed to prepare FW request\n");
 		kfree(fwreq);
+		goto err_setup_done;
 	}
 
+	return 0;
+
+err_setup_done:
+	complete_all(&devinfo->setup_done);
 	return err;
 }
 
@@ -3024,7 +3053,8 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 	if (ret)
 		goto fail;
 
-	devinfo->state = BRCMFMAC_PCIE_STATE_UP;
+	WRITE_ONCE(devinfo->state, BRCMFMAC_PCIE_STATE_UP);
+	WRITE_ONCE(devinfo->d3_suspended, false);
 
 	ret = brcmf_pcie_init_ringbuffers(devinfo);
 	if (ret)
@@ -3074,6 +3104,8 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 
 	brcmf_pcie_fwcon_timer(devinfo, true);
 
+	complete_all(&devinfo->setup_done);
+
 	return;
 
 fail:
@@ -3087,6 +3119,7 @@ fail:
 	 */
 	brcmf_bus_cancel_reset_work(bus);
 	brcmf_fw_crashed(dev);
+	complete_all(&devinfo->setup_done);
 	device_release_driver(dev);
 }
 
@@ -3309,6 +3342,26 @@ static void brcmf_pcie_tcm_win_setup(struct brcmf_pciedev_info *devinfo)
 		  devinfo->ci->rambase, end, devinfo->tcm_size / 1024);
 }
 
+/* A sleep must not cut a firmware load: it runs in a work and takes seconds. */
+static int brcmf_pcie_pm_notify(struct notifier_block *nb,
+				unsigned long action, void *data)
+{
+	struct brcmf_pciedev_info *devinfo =
+		container_of(nb, struct brcmf_pciedev_info, pm_notifier);
+
+	if (action != PM_SUSPEND_PREPARE)
+		return NOTIFY_DONE;
+
+	if (!wait_for_completion_timeout(&devinfo->setup_done,
+					 msecs_to_jiffies(BRCMF_PCIE_SETUP_TIMEOUT_MS))) {
+		dev_warn(&devinfo->pdev->dev,
+			 "firmware load still running, refusing to sleep\n");
+		return notifier_from_errno(-EBUSY);
+	}
+
+	return NOTIFY_DONE;
+}
+
 static int
 brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
@@ -3339,6 +3392,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		of_property_read_bool(pdev->dev.of_node, "brcm,requires-restricted-dma");
 	spin_lock_init(&devinfo->tcm_lock);
 	mutex_init(&devinfo->rx_lock);
+	init_completion(&devinfo->setup_done);
 	INIT_DELAYED_WORK(&devinfo->poll_work, brcmf_pcie_poll_worker);
 	pcie_bus_dev = NULL;
 	devinfo->ci = brcmf_chip_attach(devinfo, pdev->device,
@@ -3435,8 +3489,16 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto fail_brcmf;
 	}
 
+	devinfo->pm_notifier.notifier_call = brcmf_pcie_pm_notify;
+	ret = register_pm_notifier(&devinfo->pm_notifier);
+	if (ret) {
+		kfree(fwreq);
+		goto fail_brcmf;
+	}
+
 	ret = brcmf_fw_get_firmwares(bus->dev, fwreq, brcmf_pcie_setup);
 	if (ret < 0) {
+		unregister_pm_notifier(&devinfo->pm_notifier);
 		kfree(fwreq);
 		goto fail_brcmf;
 	}
@@ -3476,7 +3538,7 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	brcmf_pcie_bus_console_read(devinfo, false);
 	brcmf_pcie_fwcon_timer(devinfo, false);
 
-	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+	WRITE_ONCE(devinfo->state, BRCMFMAC_PCIE_STATE_DOWN);
 	cancel_delayed_work_sync(&devinfo->poll_work);
 	if (devinfo->ci)
 		brcmf_pcie_intr_disable(devinfo);
@@ -3485,6 +3547,8 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 		synchronize_irq(pdev->irq);
 
 	brcmf_bus_cancel_reset_work(bus);
+	complete_all(&devinfo->setup_done);
+	unregister_pm_notifier(&devinfo->pm_notifier);
 
 	brcmf_detach(&pdev->dev);
 	brcmf_free(&pdev->dev);
@@ -3586,7 +3650,8 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	dev_dbg(dev, "D3 ACK by %s after %lld us\n", devinfo->d3_ack_via,
 		ktime_us_delta(ktime_get(), start));
 
-	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+	WRITE_ONCE(devinfo->d3_suspended, true);
+	WRITE_ONCE(devinfo->state, BRCMFMAC_PCIE_STATE_DOWN);
 	/*
 	 * The interrupt thread that published the ACK may still be running
 	 * and, having seen STATE_UP, unmask the interrupt or kick the poll.
@@ -3601,26 +3666,48 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->mailboxint,
 			       brcmf_pcie_read_reg32(devinfo,
 						     devinfo->reginfo->mailboxint));
+	if (devinfo->irq_allocated && !devinfo->irq_disabled) {
+		disable_irq(devinfo->pdev->irq);
+		devinfo->irq_disabled = true;
+	}
 
 	return 0;
 }
 
 
+/*
+ * The device lost its state in sleep. The firmware is loaded again by a work
+ * that is frozen until the sleep is over; the next sleep waits for it.
+ */
+static void brcmf_pcie_request_reset(struct brcmf_bus *bus,
+				     struct brcmf_pciedev_info *devinfo)
+{
+	WRITE_ONCE(devinfo->state, BRCMFMAC_PCIE_STATE_DOWN);
+	brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
+
+	reinit_completion(&devinfo->setup_done);
+	if (!brcmf_bus_schedule_reset(bus))
+		complete_all(&devinfo->setup_done);
+}
+
 static int brcmf_pcie_pm_leave_D3(struct device *dev)
 {
 	struct brcmf_pciedev_info *devinfo;
 	struct brcmf_bus *bus;
-	struct pci_dev *pdev;
-	int err;
+	u32 intmask;
 
 	brcmf_dbg(PCIE, "Enter\n");
 
 	bus = dev_get_drvdata(dev);
 	devinfo = bus->bus_priv.pcie->devinfo;
+	if (!READ_ONCE(devinfo->d3_suspended))
+		return 0;
+	WRITE_ONCE(devinfo->d3_suspended, false);
 	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
 
 	/* Check if device is still up and running, if so we are ready */
-	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask) != 0) {
+	intmask = brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask);
+	if (intmask != 0 && intmask != U32_MAX) {
 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
 		/*
 		 * With mailbox data as control messages there is no D0 inform:
@@ -3631,10 +3718,14 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 			goto cleanup;
 		brcmf_dbg(PCIE, "Hot resume, continue....\n");
 		dev_dbg(dev, "hot resume\n");
-		devinfo->state = BRCMFMAC_PCIE_STATE_UP;
+		WRITE_ONCE(devinfo->state, BRCMFMAC_PCIE_STATE_UP);
 		devinfo->d3_ack_pending = false;
 		brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
+		if (devinfo->irq_allocated && devinfo->irq_disabled) {
+			devinfo->irq_disabled = false;
+			enable_irq(devinfo->pdev->irq);
+		}
 		brcmf_pcie_intr_enable(devinfo);
 		brcmf_pcie_hostready(devinfo);
 		brcmf_pcie_fwcon_timer(devinfo, true);
@@ -3649,25 +3740,42 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	}
 
 cleanup:
-	brcmf_chip_detach(devinfo->ci);
-	devinfo->ci = NULL;
-	pdev = devinfo->pdev;
-	brcmf_pcie_remove(pdev);
+	dev_dbg(dev, "device lost its state in sleep, resetting the bus\n");
+	brcmf_pcie_request_reset(bus, devinfo);
 
-	dev_dbg(dev, "device lost its state in sleep, probing again\n");
-	err = brcmf_pcie_probe(pdev, NULL);
-	if (err)
-		__brcmf_err(NULL, __func__, "probe after resume failed, err=%d\n", err);
-
-	return err;
+	return 0;
 }
 
+static int brcmf_pcie_suspend(struct device *dev)
+{
+	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	struct brcmf_pciedev_info *devinfo;
+
+	if (!bus)
+		return 0;
+
+	devinfo = bus->bus_priv.pcie->devinfo;
+	if (!completion_done(&devinfo->setup_done))
+		return -EBUSY;
+	if (bus->state != BRCMF_BUS_UP ||
+	    devinfo->state != BRCMFMAC_PCIE_STATE_UP)
+		return 0;
+
+	device_set_wakeup_enable(dev, devinfo->wowl_enabled);
+
+	return brcmf_pcie_pm_enter_D3(dev);
+}
+
+static int brcmf_pcie_resume(struct device *dev)
+{
+	if (!dev_get_drvdata(dev))
+		return 0;
+
+	return brcmf_pcie_pm_leave_D3(dev);
+}
 
 static const struct dev_pm_ops brcmf_pciedrvr_pm = {
-	.suspend = brcmf_pcie_pm_enter_D3,
-	.resume = brcmf_pcie_pm_leave_D3,
-	.freeze = brcmf_pcie_pm_enter_D3,
-	.restore = brcmf_pcie_pm_leave_D3,
+	SYSTEM_SLEEP_PM_OPS(brcmf_pcie_suspend, brcmf_pcie_resume)
 };
 
 
