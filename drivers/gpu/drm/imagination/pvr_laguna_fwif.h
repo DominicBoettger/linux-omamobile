@@ -558,6 +558,44 @@ static_assert(offsetof(struct pvr_laguna_fwif_hwrinfobuf, dm_overrun_cnt) ==
 static_assert(offsetof(struct pvr_laguna_fwif_hwrinfobuf, dm_rejected_cnt) ==
 	      PVR_LAGUNA_HWRINFOBUF_REJECTED_OFF);
 
+/* HWRT data of the production firmware, ABI 33 and 41. */
+struct pvr_laguna_fwif_hwrtdata {
+	u64 catalogues[10];
+	u64 pm_render_state;
+	u32 freelists[2];
+	u32 freelist_hwr_snapshot[2];
+	u8 needs_reset;
+	u32 flags;
+	u32 state;
+	struct {
+		u32 render_target_index;
+		u32 current_render_target;
+		u32 valid_render_targets;
+		u32 partial_renders;
+		u32 active_render_targets;
+		u32 max_rts;
+		u32 flags;
+	} __aligned(8) rta;
+	u64 tail_ptrs;
+	u32 owner_geom;
+
+	/* Firmware cleanup counters occupy a dedicated cache line. */
+	u64 cleanup_state __aligned(64);
+} __aligned(64);
+
+#define PVR_LAGUNA_HWRT_DISCARD_DUE_TO_HWR BIT(11)
+#define PVR_LAGUNA_HWRT_UNUSED BIT(12)
+
+static_assert(sizeof(struct pvr_laguna_fwif_hwrtdata) == 256);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, pm_render_state) == 0x50);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, freelists) == 0x58);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, freelist_hwr_snapshot) == 0x60);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, flags) == 0x6c);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, state) == 0x70);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, rta) == 0x78);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, tail_ptrs) == 0x98);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, cleanup_state) == 0xc0);
+
 /* Volcanic freelist (72 bytes). */
 struct pvr_laguna_fwif_freelist {
 	u64 freelist_dev_addr;
