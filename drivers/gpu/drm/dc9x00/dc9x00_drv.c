@@ -964,7 +964,7 @@ static bool dc9x00_try_refresh_switch(struct drm_atomic_commit *state)
 	/* Reserve two milliseconds for the whole LP command sequence. Each
 	 * packet still checks the deadline if transmission takes longer.
 	 */
-	if (deadline - ktime_get_ns() < 2 * NSEC_PER_MSEC ||
+	if (ktime_get() > deadline - 2 * NSEC_PER_MSEC ||
 	    atomic64_read(&pipe->last_te_ns) != edge) {
 		reason = "missed TE window";
 		goto fallback;
