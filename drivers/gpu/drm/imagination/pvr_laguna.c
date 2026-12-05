@@ -7,6 +7,7 @@
 #include "pvr_ccb.h"
 #include "pvr_context.h"
 #include "pvr_device.h"
+#include "pvr_free_list.h"
 #include "pvr_fw.h"
 #include "pvr_gem.h"
 #include "pvr_job.h"
@@ -21,6 +22,7 @@
 #include "pvr_vm.h"
 #include "pvr_volcanic_defs.h"
 
+#include <drm/drm_drv.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_mm.h>
 #include <drm/drm_print.h>
@@ -1675,6 +1677,17 @@ static int pvr_laguna_translate_kccb_cmd(const struct rogue_fwif_kccb_cmd *in,
 			return -EINVAL;
 		}
 
+	case ROGUE_FWIF_KCCB_CMD_FREELIST_GROW_UPDATE: {
+		const struct rogue_fwif_freelist_gs_data *grow = &in->cmd_data.free_list_gs_data;
+
+		out->cmd_type = PVR_LAGUNA_KCCB_CMD_FREELIST_GROW_UPDATE;
+		out->data.fl_grow.freelist_fw_addr = grow->freelist_fw_addr;
+		out->data.fl_grow.delta_pages = grow->delta_pages;
+		out->data.fl_grow.new_pages = grow->new_pages;
+		out->data.fl_grow.ready_pages = grow->ready_pages;
+		return 0;
+	}
+
 	case ROGUE_FWIF_KCCB_CMD_HEALTH_CHECK:
 		out->cmd_type = PVR_LAGUNA_KCCB_CMD_HEALTH_CHECK;
 		return 0;
@@ -1840,7 +1853,11 @@ pvr_laguna_handle_context_reset(struct pvr_device *pvr_dev,
 	pvr_laguna_dump_fw_state(pvr_dev, "ctx-reset");
 }
 
-void pvr_laguna_fwccb_process(struct pvr_device *pvr_dev)
+/* Only the worker allocates pages. Leave the request at the ring head until
+ * it has a reserved reply slot. Other drainers cannot consume it twice.
+ */
+static void pvr_laguna_drain_fwccb(struct pvr_device *pvr_dev,
+				  struct pvr_free_list **worker_ref)
 {
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
 	struct pvr_laguna_fwif_ccb_ctl *ctrl;
@@ -1867,8 +1884,43 @@ void pvr_laguna_fwccb_process(struct pvr_device *pvr_dev)
 			break;
 		}
 
+		/* Observe the firmware payload published before write_offset. */
+		dma_rmb();
 		cmd = laguna->fwccb[rd_offset];
+		if (cmd.cmd_type == PVR_LAGUNA_FWCCB_CMD_FREELIST_GROW) {
+			struct rogue_fwif_kccb_cmd reply = {
+				.cmd_type = ROGUE_FWIF_KCCB_CMD_FREELIST_GROW_UPDATE,
+			};
+			u64 id = cmd.data.fl_grow.freelist_id;
 
+			if (!worker_ref || *worker_ref) {
+				mod_delayed_work(pvr_dev->sched_wq, &laguna->freelist_work, 0);
+				break;
+			}
+
+			*worker_ref = id <= U32_MAX ? pvr_free_list_lookup_id(pvr_dev, id) : NULL;
+			if (!*worker_ref) {
+				/* Stock grow replies need a live descriptor address. */
+				drm_err_ratelimited(from_pvr_device(pvr_dev),
+						     "Grow for unknown Laguna freelist %llu\n", id);
+				pvr_laguna_schedule_restart(pvr_dev);
+			} else if (!pvr_kccb_try_reserve_slot(pvr_dev)) {
+				queue_delayed_work(pvr_dev->sched_wq, &laguna->freelist_work,
+						   msecs_to_jiffies(1));
+				break;
+			} else {
+				/* Only this work item can advance a GROW entry. IRQ
+				 * drainers can return promptly during GEM allocation.
+				 */
+				mutex_unlock(&pvr_dev->fwccb.lock);
+				pvr_free_list_grow_for_fw(*worker_ref, &reply.cmd_data.free_list_gs_data);
+				pvr_kccb_send_cmd_reserved_powered(pvr_dev, &reply, NULL);
+				mutex_lock(&pvr_dev->fwccb.lock);
+			}
+		}
+
+		/* Finish copying the entry before allowing firmware to reuse it. */
+		mb();
 		WRITE_ONCE(ctrl->read_offset,
 			   (rd_offset + 1U) & (PVR_LAGUNA_FWCCB_NUMCMDS - 1U));
 		wmb(); /* Publish updated FWCCB read offset to FW. */
@@ -1887,9 +1939,6 @@ void pvr_laguna_fwccb_process(struct pvr_device *pvr_dev)
 				cmd.data.zsbuf.zs_buffer_id);
 			break;
 		case PVR_LAGUNA_FWCCB_CMD_FREELIST_GROW:
-			drm_dbg(from_pvr_device(pvr_dev),
-				"Laguna FWCCB FREELIST_GROW (id=%llu)\n",
-				cmd.data.fl_grow.freelist_id);
 			break;
 		case PVR_LAGUNA_FWCCB_CMD_FREELISTS_RECONSTRUCT:
 			drm_warn(from_pvr_device(pvr_dev),
@@ -1936,6 +1985,44 @@ void pvr_laguna_fwccb_process(struct pvr_device *pvr_dev)
 	}
 
 	mutex_unlock(&pvr_dev->fwccb.lock);
+}
+
+void pvr_laguna_fwccb_process(struct pvr_device *pvr_dev)
+{
+	pvr_laguna_drain_fwccb(pvr_dev, NULL);
+}
+
+static void pvr_laguna_freelist_worker(struct work_struct *work)
+{
+	struct pvr_laguna_data *laguna = container_of(to_delayed_work(work),
+						      struct pvr_laguna_data, freelist_work);
+	struct pvr_device *pvr_dev = laguna->pvr_dev;
+	struct drm_device *drm = from_pvr_device(pvr_dev);
+	struct pvr_free_list *ref = NULL;
+	int idx, active;
+
+	if (!drm_dev_enter(drm, &idx))
+		return;
+
+	active = pm_runtime_get_if_active(drm->dev);
+	if (active > 0) {
+		down_read(&pvr_dev->reset_sem);
+		if (!pvr_dev->lost && READ_ONCE(pvr_dev->fw_dev.initialised) &&
+		    pvr_laguna_kccb_ready(pvr_dev))
+			pvr_laguna_drain_fwccb(pvr_dev, &ref);
+		up_read(&pvr_dev->reset_sem);
+		/* A last put can run firmware cleanup and wait for its IRQ. */
+		pvr_free_list_put(ref);
+		pvr_power_put(pvr_dev);
+	} else if (!pm_runtime_status_suspended(drm->dev) &&
+		   READ_ONCE(pvr_dev->fw_dev.initialised)) {
+		/* A PM transition may temporarily disable runtime PM. Retry
+		 * without accessing the firmware until we hold a reference.
+		 */
+		queue_delayed_work(pvr_dev->sched_wq, &laguna->freelist_work,
+				   msecs_to_jiffies(active < 0 ? 20 : 1));
+	}
+	drm_dev_exit(idx);
 }
 
 static u32 pvr_laguna_dm_from_job_type(enum drm_pvr_job_type type)
@@ -3181,6 +3268,7 @@ void pvr_laguna_fw_fini(struct pvr_device *pvr_dev)
 	if (!laguna)
 		return;
 
+	disable_delayed_work_sync(&laguna->freelist_work);
 	cancel_work_sync(&laguna->restart_work);
 	pvr_laguna_fw_stop(pvr_dev);
 	pvr_laguna_fwif_destroy_structures(pvr_dev);
@@ -3388,6 +3476,7 @@ static int pvr_laguna_power_init(struct pvr_device *pvr_dev)
 
 	laguna->pvr_dev = pvr_dev;
 	spin_lock_init(&laguna->restart_lock);
+	INIT_DELAYED_WORK(&laguna->freelist_work, pvr_laguna_freelist_worker);
 	INIT_WORK(&laguna->restart_work, pvr_laguna_restart_worker);
 	laguna->core_freq_hz = PVR_LAGUNA_GPU_SOFT_MIN_FREQ_HZ;
 	laguna->pf_state_clk = pvr_dev->core_clk;
