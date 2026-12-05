@@ -327,7 +327,7 @@ out_unlock:
  *  * true if a KCCB slot was reserved, or
  *  * false otherwise.
  */
-static bool pvr_kccb_try_reserve_slot(struct pvr_device *pvr_dev)
+bool pvr_kccb_try_reserve_slot(struct pvr_device *pvr_dev)
 {
 	bool reserved = false;
 	u32 used_count;
