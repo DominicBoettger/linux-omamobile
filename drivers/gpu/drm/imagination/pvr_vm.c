@@ -1179,11 +1179,10 @@ pvr_find_heap_containing(struct pvr_device *pvr_dev, u64 start, u64 size)
  * @vm_ctx: [IN] Target VM context.
  * @device_addr: [IN] Virtual device address at the start of the required
  *               object.
- * @mapped_offset_out: [OUT] Pointer to location to write offset of the start
- *                     of the mapped region within the buffer object. May be
+ * @mapped_offset_out: [OUT] Offset of @device_addr within the buffer object. May be
  *                     %NULL if this information is not required.
- * @mapped_size_out: [OUT] Pointer to location to write size of the mapped
- *                   region. May be %NULL if this information is not required.
+ * @mapped_size_out: [OUT] Bytes remaining in the mapping from @device_addr.
+ *                   May be %NULL if this information is not required.
  *
  * If successful, a reference will be taken on the buffer object. The caller
  * must drop the reference with pvr_gem_object_put().
@@ -1198,20 +1197,22 @@ pvr_vm_find_gem_object(struct pvr_vm_context *vm_ctx, u64 device_addr,
 {
 	struct pvr_gem_object *pvr_obj;
 	struct drm_gpuva *va;
+	u64 delta;
 
 	mutex_lock(&vm_ctx->lock);
 
 	va = drm_gpuva_find_first(&vm_ctx->gpuvm_mgr, device_addr, 1);
-	if (!va)
+	if (!va || !va->gem.obj)
 		goto err_unlock;
 
 	pvr_obj = gem_to_pvr_gem(va->gem.obj);
 	pvr_gem_object_get(pvr_obj);
 
+	delta = device_addr - va->va.addr;
 	if (mapped_offset_out)
-		*mapped_offset_out = va->gem.offset;
+		*mapped_offset_out = va->gem.offset + delta;
 	if (mapped_size_out)
-		*mapped_size_out = va->va.range;
+		*mapped_size_out = va->va.range - delta;
 
 	mutex_unlock(&vm_ctx->lock);
 
