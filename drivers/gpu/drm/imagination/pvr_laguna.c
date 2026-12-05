@@ -2023,6 +2023,50 @@ void pvr_laguna_init_fw_common_context(struct pvr_queue *queue, void *fw_ctx_map
 				  &cctx_fw->context_state_fw_addr);
 }
 
+/* The DXT-48-1536 LLS TA state buffer has 468 bytes, aligned to 32 bytes. */
+#define LAGUNA_LLS_TA_STATE_SIZE	468U
+#define LAGUNA_LLS_TA_STATE_ALIGN	32U
+
+/*
+ * Mesa allocates DCE, TA and IPP state in the client address space. Zero
+ * leaves an unused register disabled. The IPP backing spans 8 KiB.
+ */
+static bool laguna_render_state_addr_valid(struct pvr_device *pvr_dev, u64 addr,
+					   u32 size, u32 alignment)
+{
+	return !addr || (IS_ALIGNED(addr, alignment) &&
+			 pvr_find_heap_containing(pvr_dev, addr, size));
+}
+
+int pvr_laguna_set_render_cswitch_regs(struct pvr_device *pvr_dev, void *fw_ctx_map,
+				       const struct rogue_fwif_geom_registers_caswitch *src)
+{
+	struct pvr_laguna_fwif_fwrendercontext *ctx = fw_ctx_map;
+
+	/* Volcanic Mesa supplies no store/resume programs. The DRM stream's
+	 * Rogue task words have no established DCE encoding on this core.
+	 */
+	if (memchr_inv(src->geom_state, 0, sizeof(src->geom_state)))
+		return -EINVAL;
+
+	if (!laguna_render_state_addr_valid(pvr_dev, src->geom_reg_vdm_context_state_base_addr,
+					    LAGUNA_LLS_TA_STATE_SIZE, LAGUNA_LLS_TA_STATE_ALIGN) ||
+	    !laguna_render_state_addr_valid(pvr_dev, src->geom_reg_ta_context_state_base_addr,
+					    LAGUNA_LLS_TA_STATE_SIZE, LAGUNA_LLS_TA_STATE_ALIGN) ||
+	    !laguna_render_state_addr_valid(pvr_dev, src->geom_reg_vdm_context_state_resume_addr,
+					    SZ_8K, 128))
+		return -EINVAL;
+
+	ctx->geom_context.dm_specific.geom.dce_state_base =
+		src->geom_reg_vdm_context_state_base_addr;
+	ctx->geom_context.dm_specific.geom.ta_state_base =
+		src->geom_reg_ta_context_state_base_addr;
+	ctx->frag_context.dm_specific.frag.ipp_context_addr =
+		src->geom_reg_vdm_context_state_resume_addr;
+
+	return 0;
+}
+
 void pvr_laguna_copy_cdm_cswitch_regs(void *fw_ctx_map,
 				      const struct rogue_fwif_cdm_registers_cswitch *src)
 {
