@@ -236,7 +236,9 @@ static void fill_cmd_kick_data(struct pvr_cccb *cccb, u32 ctx_fw_addr,
 	k->client_wrap_mask_update = cccb->wrap_mask;
 
 	if (hwrt) {
-		u32 cleanup_state_offset = offsetof(struct rogue_fwif_hwrtdata, cleanup_state);
+		u32 cleanup_state_offset = cccb->laguna ?
+			offsetof(struct pvr_laguna_fwif_hwrtdata, cleanup_state) :
+			offsetof(struct rogue_fwif_hwrtdata, cleanup_state);
 
 		pvr_fw_object_get_fw_addr_offset(hwrt->fw_obj, cleanup_state_offset,
 						 &k->cleanup_ctl_fw_addr[k->num_cleanup_ctl++]);
