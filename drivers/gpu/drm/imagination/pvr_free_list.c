@@ -637,8 +637,8 @@ pvr_free_list_reconstruct(struct pvr_device *pvr_dev, u32 freelist_id)
 		if (pvr_dev->laguna) {
 			struct pvr_laguna_fwif_hwrtdata *fw = ptr;
 
-			fw->state = ROGUE_FWIF_RTDATA_STATE_HWR;
-			fw->flags &= ~HWRTDATA_HAS_LAST_GEOM;
+			fw->flags = (fw->flags | PVR_LAGUNA_HWRT_DISCARD_DUE_TO_HWR) &
+				    ~HWRTDATA_HAS_LAST_GEOM;
 		} else {
 			struct rogue_fwif_hwrtdata *fw = ptr;
 
