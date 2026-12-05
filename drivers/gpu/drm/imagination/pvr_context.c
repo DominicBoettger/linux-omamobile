@@ -312,6 +312,8 @@ static void pvr_context_kill_queues(struct pvr_context *ctx)
 	}
 }
 
+static void pvr_context_release_worker(struct work_struct *work);
+
 /**
  * pvr_context_create() - Create a context.
  * @pvr_file: File to attach the created context to.
@@ -345,6 +347,7 @@ int pvr_context_create(struct pvr_file *pvr_file, struct drm_pvr_ioctl_create_co
 	ctx->flags = args->flags;
 	ctx->pvr_dev = pvr_dev;
 	kref_init(&ctx->ref_count);
+	INIT_WORK(&ctx->release_work, pvr_context_release_worker);
 
 	err = remap_priority(pvr_file, args->priority, &ctx->priority);
 	if (err)
@@ -434,6 +437,25 @@ pvr_context_release(struct kref *ref_count)
 	kfree(ctx->data);
 	pvr_vm_context_put(ctx->vm_ctx);
 	kfree(ctx);
+}
+
+static void pvr_context_release_worker(struct work_struct *work)
+{
+	struct pvr_context *ctx = container_of(work, struct pvr_context, release_work);
+
+	pvr_context_release(&ctx->ref_count);
+}
+
+static void pvr_context_queue_release(struct kref *ref)
+{
+	struct pvr_context *ctx = container_of(ref, struct pvr_context, ref_count);
+
+	queue_work(ctx->pvr_dev->sched_wq, &ctx->release_work);
+}
+
+void pvr_context_put_deferred(struct pvr_context *ctx)
+{
+	kref_put(&ctx->ref_count, pvr_context_queue_release);
 }
 
 /**

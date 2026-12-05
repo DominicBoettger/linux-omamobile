@@ -1781,45 +1781,6 @@ out_unlock:
 	mutex_unlock(&pvr_dev->kccb.ccb.lock);
 }
 
-struct pvr_laguna_ctx_put_work {
-	struct work_struct work;
-	struct pvr_context *ctx;
-};
-
-static void pvr_laguna_ctx_put_worker(struct work_struct *work)
-{
-	struct pvr_laguna_ctx_put_work *item =
-		container_of(work, struct pvr_laguna_ctx_put_work, work);
-
-	pvr_context_put(item->ctx);
-	kfree(item);
-}
-
-static void pvr_laguna_put_ctx_from_irq(struct pvr_device *pvr_dev,
-					struct pvr_context *ctx)
-{
-	struct pvr_laguna_ctx_put_work *item;
-
-	/*
-	 * Fast path: if userspace still holds a reference, drop ours inline
-	 * without risking pvr_context_release() KCCB waits inside IRQ thread.
-	 */
-	if (refcount_dec_not_one(&ctx->ref_count.refcount))
-		return;
-
-	if (pvr_dev->sched_wq) {
-		item = kzalloc_obj(*item, GFP_ATOMIC);
-		if (item) {
-			INIT_WORK(&item->work, pvr_laguna_ctx_put_worker);
-			item->ctx = ctx;
-			queue_work(pvr_dev->sched_wq, &item->work);
-			return;
-		}
-	}
-
-	pvr_context_put(ctx);
-}
-
 static bool pvr_laguna_reset_reason_is_guilty(u32 reason)
 {
 	switch (reason) {
@@ -1873,7 +1834,7 @@ pvr_laguna_handle_context_reset(struct pvr_device *pvr_dev,
 			pvr_vm_dump_va(ctx->vm_ctx, fault_va, "ctx-reset");
 		}
 
-		pvr_laguna_put_ctx_from_irq(pvr_dev, ctx);
+		pvr_context_put_deferred(ctx);
 	}
 
 	pvr_laguna_dump_fw_state(pvr_dev, "ctx-reset");
