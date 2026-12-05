@@ -20,6 +20,7 @@
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_mipi_dsi.h>
+#include <drm/drm_modeset_helper.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_of.h>
 #include <drm/drm_plane.h>
@@ -1009,6 +1010,7 @@ static void dc9x00_atomic_commit_tail(struct drm_atomic_commit *state)
 
 	/* Disjoint CRTCs can have concurrent commit workers. A last-disable
 	 * on the other pipe must not gate clocks during bridge pre_enable.
+	 * A live rate switch also holds the lock during its bounded TE waits.
 	 */
 	if (masks.changed)
 		mutex_lock(&priv->hw_lock);
@@ -1481,6 +1483,22 @@ static void dc9x00_shutdown(struct platform_device *pdev)
 		drm_atomic_helper_shutdown(&priv->drm);
 }
 
+static int dc9x00_suspend(struct device *dev)
+{
+	struct dc9x00_drm *priv = dev_get_drvdata(dev);
+
+	return drm_mode_config_helper_suspend(&priv->drm);
+}
+
+static int dc9x00_resume(struct device *dev)
+{
+	struct dc9x00_drm *priv = dev_get_drvdata(dev);
+
+	return drm_mode_config_helper_resume(&priv->drm);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(dc9x00_pm_ops, dc9x00_suspend, dc9x00_resume);
+
 static const struct of_device_id dc9x00_of_match[] = {
 	{ .compatible = "verisilicon,dc9x00" },
 	{}
@@ -1516,6 +1534,7 @@ static struct platform_driver dc9x00_platform_driver = {
 	.driver = {
 		.name = "dc9x00",
 		.of_match_table = dc9x00_of_match,
+		.pm = pm_sleep_ptr(&dc9x00_pm_ops),
 		.dev_groups = dc9x00_groups,
 	},
 };
