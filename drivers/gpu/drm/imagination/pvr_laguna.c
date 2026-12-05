@@ -3053,10 +3053,11 @@ static int pvr_laguna_read_opp_info(struct pvr_device *pvr_dev)
 		if (IS_ERR(opp))
 			return PTR_ERR(opp);
 		level = dev_pm_opp_get_level(opp);
-		dst->voltage_uv = dev_pm_opp_get_voltage(opp);
 		dev_pm_opp_put(opp);
-		if (level == U32_MAX || !freq || freq > U32_MAX)
+		if (level >= ARRAY_SIZE(pvr_dev->laguna->fw_voltages.uv_by_level) ||
+		    !freq || freq > U32_MAX)
 			return -ERANGE;
+		dst->voltage_uv = pvr_dev->laguna->fw_voltages.uv_by_level[level];
 		dst->level = level;
 		dst->frequency_hz = freq;
 		memcpy(dst->fabric_votes, &votes[(count - 1 - i) * 3], sizeof(dst->fabric_votes));
@@ -3319,7 +3320,10 @@ static int pvr_laguna_devfreq_init(struct pvr_device *pvr_dev,
 	if (!IS_ENABLED(CONFIG_PM_DEVFREQ) || !laguna->pf_state_clk)
 		return IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) ? -ENODEV : 0;
 
-	err = lga_gpu_pf_state_populate_opps(dev);
+	if (IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
+		err = lga_gpu_pf_state_populate_fw_opps(dev, &laguna->fw_voltages);
+	else
+		err = lga_gpu_pf_state_populate_opps(dev);
 	if (err) {
 		if (IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
 			return dev_err_probe(dev, err, "Laguna GPU OPP discovery failed\n");

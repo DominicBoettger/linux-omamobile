@@ -89,7 +89,7 @@ MODULE_PARM_DESC(fabric_vote_min_levels,
 
 struct lga_gpu_opp {
 	unsigned long freq_hz;
-	unsigned long u_volt;
+	u32 voltage_mv;
 	u8 level;
 	bool enabled;
 };
@@ -208,8 +208,7 @@ static int lga_gpu_pf_state_query_opps(struct lga_gpu_pf_state *pf,
 
 				opp = &pf->opps[pf->nr_opps++];
 				opp->freq_hz = (unsigned long)freq_mhz * 1000000UL;
-				opp->u_volt = (volt_mv == LGA_OPP_VOLT_SENTINEL) ?
-					      0UL : (unsigned long)volt_mv * 1000UL;
+				opp->voltage_mv = volt_mv;
 				opp->level = pair + slot;
 				opp->enabled = !!(raw & LGA_OPP_ENABLE_BIT);
 				if (opp->enabled) {
@@ -431,7 +430,8 @@ static const struct clk_ops lga_gpu_pf_state_clk_ops = {
 	.set_rate = lga_gpu_pf_state_set_rate,
 };
 
-int lga_gpu_pf_state_populate_opps(struct device *consumer_dev)
+int lga_gpu_pf_state_populate_fw_opps(struct device *consumer_dev,
+				      struct lga_gpu_fw_voltages *voltages)
 {
 	struct device_node *clk_np;
 	struct platform_device *clk_pdev;
@@ -462,9 +462,13 @@ int lga_gpu_pf_state_populate_opps(struct device *consumer_dev)
 		struct dev_pm_opp_data opp_data = {
 			.level = o->level,
 			.freq = o->freq_hz,
-			.u_volt = o->u_volt,
+			.u_volt = o->voltage_mv == LGA_OPP_VOLT_SENTINEL ? 0 : o->voltage_mv * 1000,
 		};
 
+		/* Stock FWIF receives the unmodified 14-bit CPM field scaled to uV. */
+		static_assert(ARRAY_SIZE(voltages->uv_by_level) == LGA_CPM_MAX_OPPS);
+		if (voltages)
+			voltages->uv_by_level[o->level] = o->voltage_mv * 1000;
 		ret = dev_pm_opp_add_dynamic(consumer_dev, &opp_data);
 		if (ret)
 			break;
@@ -485,6 +489,12 @@ int lga_gpu_pf_state_populate_opps(struct device *consumer_dev)
 	}
 	put_device(&clk_pdev->dev);
 	return ret;
+}
+EXPORT_SYMBOL_GPL(lga_gpu_pf_state_populate_fw_opps);
+
+int lga_gpu_pf_state_populate_opps(struct device *consumer_dev)
+{
+	return lga_gpu_pf_state_populate_fw_opps(consumer_dev, NULL);
 }
 EXPORT_SYMBOL_GPL(lga_gpu_pf_state_populate_opps);
 
