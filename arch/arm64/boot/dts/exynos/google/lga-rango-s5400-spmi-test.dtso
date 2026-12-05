@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+/* Rango already enables the LSIO_S GPIO and interrupt controllers. */
+&s5910_bb {
+	status = "okay";
+};

@@ -28,7 +28,9 @@ dtb-$(CONFIG_ARCH_EXYNOS) += \
 	lga-rango-aoc.dtbo \
 	lga-rango-bt.dtbo \
 	lga-rango-s5400-modem.dtbo \
-	lga-rango-s5400-modem.dtb
+	lga-rango-s5400-modem.dtb \
+	lga-rango-s5400-spmi-test.dtbo \
+	lga-rango-s5400-spmi-test.dtb
 
 lga-mustang-gpu-dtbs := lga-mustang.dtb lga-mustang-gpu.dtbo
 lga-mustang-aoc-dtbs := lga-mustang.dtb lga-mustang-aoc.dtbo
@@ -38,6 +40,7 @@ lga-rango-gpu-dtbs := lga-rango.dtb lga-rango-gpu.dtbo
 lga-rango-aoc-dtbs := lga-rango.dtb lga-rango-aoc.dtbo
 lga-rango-bt-dtbs := lga-rango.dtb lga-rango-bt.dtbo
 lga-rango-s5400-modem-dtbs := lga-rango.dtb lga-rango-s5400-modem.dtbo
+lga-rango-s5400-spmi-test-dtbs := lga-rango.dtb lga-rango-s5400-spmi-test.dtbo
 
 # ABL applies board overlays, so keep symbols for labels
 DTC_FLAGS_gs101-bluejay += -@
