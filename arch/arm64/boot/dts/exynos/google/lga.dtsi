@@ -304,6 +304,8 @@
 			compatible = "arm,armv8";
 			reg = <0x0>;
 			enable-method = "psci";
+			power-domains = <&cpu_pd0>;
+			power-domain-names = "psci";
 			capacity-dmips-mhz = <0x102>;
 			dynamic-power-coefficient = <135>;
 			operating-points-v2 = <&cpu_opp_little>;
@@ -315,6 +317,8 @@
 			compatible = "arm,armv8";
 			reg = <0x100>;
 			enable-method = "psci";
+			power-domains = <&cpu_pd1>;
+			power-domain-names = "psci";
 			capacity-dmips-mhz = <0x102>;
 			dynamic-power-coefficient = <135>;
 			operating-points-v2 = <&cpu_opp_little>;
@@ -326,6 +330,8 @@
 			compatible = "arm,armv8";
 			reg = <0x200>;
 			enable-method = "psci";
+			power-domains = <&cpu_pd2>;
+			power-domain-names = "psci";
 			capacity-dmips-mhz = <0x37b>;
 			dynamic-power-coefficient = <370>;
 			operating-points-v2 = <&cpu_opp_mid0>;
@@ -337,6 +343,8 @@
 			compatible = "arm,armv8";
 			reg = <0x300>;
 			enable-method = "psci";
+			power-domains = <&cpu_pd3>;
+			power-domain-names = "psci";
 			capacity-dmips-mhz = <0x37b>;
 			dynamic-power-coefficient = <370>;
 			operating-points-v2 = <&cpu_opp_mid0>;
@@ -348,6 +356,8 @@
 			compatible = "arm,armv8";
 			reg = <0x400>;
 			enable-method = "psci";
+			power-domains = <&cpu_pd4>;
+			power-domain-names = "psci";
 			capacity-dmips-mhz = <0x37b>;
 			dynamic-power-coefficient = <370>;
 			operating-points-v2 = <&cpu_opp_mid0>;
@@ -359,6 +369,8 @@
 			compatible = "arm,armv8";
 			reg = <0x500>;
 			enable-method = "psci";
+			power-domains = <&cpu_pd5>;
+			power-domain-names = "psci";
 			capacity-dmips-mhz = <0x37c>;
 			dynamic-power-coefficient = <370>;
 			operating-points-v2 = <&cpu_opp_mid1>;
@@ -370,6 +382,8 @@
 			compatible = "arm,armv8";
 			reg = <0x600>;
 			enable-method = "psci";
+			power-domains = <&cpu_pd6>;
+			power-domain-names = "psci";
 			capacity-dmips-mhz = <0x37c>;
 			dynamic-power-coefficient = <370>;
 			operating-points-v2 = <&cpu_opp_mid1>;
@@ -381,10 +395,85 @@
 			compatible = "arm,armv8";
 			reg = <0x700>;
 			enable-method = "psci";
+			power-domains = <&cpu_pd7>;
+			power-domain-names = "psci";
 			capacity-dmips-mhz = <0x400>;
 			dynamic-power-coefficient = <840>;
 			operating-points-v2 = <&cpu_opp_big>;
 			#cooling-cells = <2>;
+		};
+
+		idle-states {
+			entry-method = "psci";
+
+			cpu_lit_c2: cpu-lit-c2 {
+				compatible = "arm,idle-state";
+				idle-state-name = "cpu-lit-c2";
+				arm,psci-suspend-param = <0x40000003>;
+				entry-latency-us = <132>;
+				exit-latency-us = <296>;
+				min-residency-us = <3610>;
+				local-timer-stop;
+			};
+
+			cpu_mid1_c2: cpu-mid1-c2 {
+				compatible = "arm,idle-state";
+				idle-state-name = "cpu-mid1-c2";
+				arm,psci-suspend-param = <0x40000003>;
+				entry-latency-us = <130>;
+				exit-latency-us = <274>;
+				min-residency-us = <2720>;
+				local-timer-stop;
+			};
+
+			cpu_mid2_c2: cpu-mid2-c2 {
+				compatible = "arm,idle-state";
+				idle-state-name = "cpu-mid2-c2";
+				arm,psci-suspend-param = <0x40000003>;
+				entry-latency-us = <130>;
+				exit-latency-us = <274>;
+				min-residency-us = <2720>;
+				local-timer-stop;
+			};
+
+			cpu_big_c2: cpu-big-c2 {
+				compatible = "arm,idle-state";
+				idle-state-name = "cpu-big-c2";
+				arm,psci-suspend-param = <0x40000003>;
+				entry-latency-us = <110>;
+				exit-latency-us = <413>;
+				min-residency-us = <3950>;
+				local-timer-stop;
+			};
+		};
+
+		domain-idle-states {
+			cluster1_c3: cluster-1-c3 {
+				compatible = "domain-idle-state";
+				idle-state-name = "cluster1-c3";
+				arm,psci-suspend-param = <0x40010033>;
+				entry-latency-us = <325>;
+				exit-latency-us = <553>;
+				min-residency-us = <10000>;
+			};
+
+			cluster2_c3: cluster-2-c3 {
+				compatible = "domain-idle-state";
+				idle-state-name = "cluster2-c3";
+				arm,psci-suspend-param = <0x40010033>;
+				entry-latency-us = <345>;
+				exit-latency-us = <673>;
+				min-residency-us = <10000>;
+			};
+
+			cluster_c4_deep: cluster-c4-deep {
+				compatible = "domain-idle-state";
+				idle-state-name = "cluster-c4-deep";
+				arm,psci-suspend-param = <0x40020333>;
+				entry-latency-us = <510>;
+				exit-latency-us = <1027>;
+				min-residency-us = <10000>;
+			};
 		};
 	};
 
@@ -411,6 +500,71 @@
 	psci {
 		compatible = "arm,psci-1.0";
 		method = "smc";
+
+		cpu_pd0: power-domain-cpu0 {
+			#power-domain-cells = <0>;
+			domain-idle-states = <&cpu_lit_c2>;
+			power-domains = <&top_cluster_pd>;
+		};
+
+		cpu_pd1: power-domain-cpu1 {
+			#power-domain-cells = <0>;
+			domain-idle-states = <&cpu_lit_c2>;
+			power-domains = <&top_cluster_pd>;
+		};
+
+		cpu_pd2: power-domain-cpu2 {
+			#power-domain-cells = <0>;
+			domain-idle-states = <&cpu_mid1_c2>;
+			power-domains = <&cluster1_pd>;
+		};
+
+		cpu_pd3: power-domain-cpu3 {
+			#power-domain-cells = <0>;
+			domain-idle-states = <&cpu_mid1_c2>;
+			power-domains = <&cluster1_pd>;
+		};
+
+		cpu_pd4: power-domain-cpu4 {
+			#power-domain-cells = <0>;
+			domain-idle-states = <&cpu_mid1_c2>;
+			power-domains = <&cluster1_pd>;
+		};
+
+		cpu_pd5: power-domain-cpu5 {
+			#power-domain-cells = <0>;
+			domain-idle-states = <&cpu_mid2_c2>;
+			power-domains = <&cluster2_pd>;
+		};
+
+		cpu_pd6: power-domain-cpu6 {
+			#power-domain-cells = <0>;
+			domain-idle-states = <&cpu_mid2_c2>;
+			power-domains = <&cluster2_pd>;
+		};
+
+		cpu_pd7: power-domain-cpu7 {
+			#power-domain-cells = <0>;
+			domain-idle-states = <&cpu_big_c2>;
+			power-domains = <&cluster2_pd>;
+		};
+
+		cluster1_pd: power-domain-cluster-1 {
+			#power-domain-cells = <0>;
+			domain-idle-states = <&cluster1_c3>;
+			power-domains = <&top_cluster_pd>;
+		};
+
+		cluster2_pd: power-domain-cluster-2 {
+			#power-domain-cells = <0>;
+			domain-idle-states = <&cluster2_c3>;
+			power-domains = <&top_cluster_pd>;
+		};
+
+		top_cluster_pd: power-domain-top-cluster {
+			#power-domain-cells = <0>;
+			domain-idle-states = <&cluster_c4_deep>;
+		};
 	};
 
 	/* Note: stock FDT uses 0x108 ((1 << 8) | IRQ_TYPE_LEVEL_LOW); 4th cell = 0 */
