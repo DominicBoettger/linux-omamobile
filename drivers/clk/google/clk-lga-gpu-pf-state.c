@@ -470,11 +470,19 @@ int lga_gpu_pf_state_populate_opps(struct device *consumer_dev)
 			break;
 		if (!o->enabled) {
 			ret = dev_pm_opp_disable(consumer_dev, o->freq_hz);
-			if (ret)
+			if (ret) {
+				dev_pm_opp_remove(consumer_dev, o->freq_hz);
 				break;
+			}
 		}
 	}
 
+	if (ret) {
+		while (i > 0) {
+			i--;
+			dev_pm_opp_remove(consumer_dev, pf->opps[i].freq_hz);
+		}
+	}
 	put_device(&clk_pdev->dev);
 	return ret;
 }
