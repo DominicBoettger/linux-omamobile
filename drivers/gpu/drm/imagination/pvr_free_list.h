@@ -31,8 +31,8 @@ struct pvr_free_list_node {
 	/** @node: List node for &pvr_free_list.mem_block_list. */
 	struct list_head node;
 
-	/** @free_list: Pointer to owning free list. */
-	struct pvr_free_list *free_list;
+	/** @start_page: First PFN table entry owned by this allocation. */
+	u32 start_page;
 
 	/** @num_pages: Number of pages in this node. */
 	u32 num_pages;
@@ -56,6 +56,12 @@ struct pvr_free_list {
 
 	/** @obj_offset: Offset in @obj corresponding to free_list_gpu_addr. */
 	u64 obj_offset;
+
+	/** @pfn_offset: Offset of the PFN array relative to @obj_offset. */
+	u32 pfn_offset;
+
+	/** @laguna_state: CPU mapping of the protected Laguna PM state header. */
+	struct pvr_laguna_pm_freelist_state *laguna_state;
 
 	/** @fw_obj: FW object representing the FW-side structure. */
 	struct pvr_fw_object *fw_obj;
