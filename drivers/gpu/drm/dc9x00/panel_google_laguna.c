@@ -66,6 +66,7 @@ struct laguna_panel {
 	bool prepared;
 	bool rails_enabled;
 	bool initialized;
+	unsigned int target_hz;
 };
 
 static inline struct laguna_panel *to_laguna_panel(struct drm_panel *panel)
@@ -156,6 +157,35 @@ static int laguna_panel_send_dsc_and_mode(struct laguna_panel *ctx,
 	return laguna_panel_dcs_send(dsi, normal_cmd, sizeof(normal_cmd));
 }
 
+/*
+ * Normal manual refresh modes from Google's panel-gs-rgea.c and
+ * panel-gs-rgeb.c. Keep the Rango initialization PWM profile.
+ */
+static int laguna_panel_write_rate(struct laguna_panel *ctx)
+{
+	struct mipi_dsi_multi_context cmd = { .dsi = ctx->dsi };
+	bool fast = ctx->target_hz == 120;
+
+	mipi_dsi_dcs_write_seq_multi(&cmd, 0xf0, 0x5a, 0x5a);
+	if (ctx->desc->type == LAGUNA_PANEL_RGEA) {
+		/* Fixed TE and early exit at 120 Hz, changeable TE at 60 Hz. */
+		mipi_dsi_dcs_write_var_seq_multi(&cmd, 0xb9, fast ? 0x51 : 0x44, 0x51);
+		mipi_dsi_dcs_write_seq_multi(&cmd, 0xb0, 0x00, 0x04, 0xb9);
+		mipi_dsi_dcs_write_seq_multi(&cmd, 0xb9, 0x81, 0xe0, 0x02, 0x81, 0xe0, 0x02);
+		mipi_dsi_dcs_write_seq_multi(&cmd, 0xb0, 0x00, 0x0d, 0xb9);
+		mipi_dsi_dcs_write_seq_multi(&cmd, 0xb9, 0x02, 0x02, 0x07, 0x02, 0x02, 0x07);
+		mipi_dsi_dcs_write_seq_multi(&cmd, 0xb0, 0x00, 0x06, 0xbd);
+		mipi_dsi_dcs_write_var_seq_multi(&cmd, 0xbd, fast ? 0x00 : 0x80);
+		mipi_dsi_dcs_write_seq_multi(&cmd, 0xbd, 0x01);
+		mipi_dsi_dcs_write_var_seq_multi(&cmd, 0x83, fast ? 0x00 : 0x02);
+	} else {
+		mipi_dsi_dcs_write_var_seq_multi(&cmd, 0x83, fast ? 0x00 : 0x08);
+	}
+	mipi_dsi_dcs_write_seq_multi(&cmd, 0xf7, 0x2f);
+	mipi_dsi_dcs_write_seq_multi(&cmd, 0xf0, 0xa5, 0xa5);
+	return cmd.accum_err;
+}
+
 static int laguna_panel_rgeb_prepare(struct laguna_panel *ctx)
 {
 	static const struct laguna_dcs_cmd crosstalk_cmds[] = {
@@ -186,12 +216,6 @@ static int laguna_panel_rgeb_prepare(struct laguna_panel *ctx)
 	};
 	static const struct laguna_dcs_cmd lock_cmds[] = {
 		LAGUNA_DCS_CMD(0xfc, 0xa5, 0xa5),
-		LAGUNA_DCS_CMD(0xf0, 0xa5, 0xa5),
-	};
-	static const struct laguna_dcs_cmd mode_60hz_cmds[] = {
-		LAGUNA_DCS_CMD(0xf0, 0x5a, 0x5a),
-		LAGUNA_DCS_CMD(0x83, 0x08),
-		LAGUNA_DCS_CMD(0xf7, 0x2f),
 		LAGUNA_DCS_CMD(0xf0, 0xa5, 0xa5),
 	};
 	static const u8 dbv_cmd[] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0x04, 0xb9 };
@@ -240,7 +264,7 @@ static int laguna_panel_rgeb_prepare(struct laguna_panel *ctx)
 	if (ret < 0)
 		return ret;
 
-	ret = laguna_panel_dcs_seq(dsi, mode_60hz_cmds, ARRAY_SIZE(mode_60hz_cmds));
+	ret = laguna_panel_write_rate(ctx);
 	if (ret < 0)
 		return ret;
 
@@ -351,12 +375,6 @@ static int laguna_panel_rgea_prepare(struct laguna_panel *ctx)
 		LAGUNA_DCS_CMD(0xb0, 0x00, 0x88, 0xad),
 		LAGUNA_DCS_CMD(0xad, 0x23, 0x00, 0x04),
 	};
-	static const struct laguna_dcs_cmd mode_60hz_lock_cmds[] = {
-		LAGUNA_DCS_CMD(0xbd, 0x01),
-		LAGUNA_DCS_CMD(0x83, 0x02),
-		LAGUNA_DCS_CMD(0xf7, 0x2f),
-		LAGUNA_DCS_CMD(0xf0, 0xa5, 0xa5),
-	};
 	static const u8 dbv_cmd[] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0x04, 0x4f };
 	struct mipi_dsi_device *dsi = ctx->dsi;
 	u16 w = ctx->desc->mode.hdisplay;
@@ -389,8 +407,7 @@ static int laguna_panel_rgea_prepare(struct laguna_panel *ctx)
 			return ret;
 	}
 
-	ret = laguna_panel_dcs_seq(dsi, mode_60hz_lock_cmds,
-				   ARRAY_SIZE(mode_60hz_lock_cmds));
+	ret = laguna_panel_write_rate(ctx);
 	if (ret < 0)
 		return ret;
 
@@ -431,6 +448,10 @@ static int laguna_panel_warm_prepare(struct laguna_panel *ctx)
 		dev_warn(&dsi->dev, "warm window update returned %d\n", ret);
 		return ret;
 	}
+
+	ret = laguna_panel_write_rate(ctx);
+	if (ret < 0)
+		return ret;
 
 	return laguna_panel_send_dsc_and_mode(ctx,
 					      is_rgea ? rgea_dbv_cmd : rgeb_dbv_cmd,
@@ -678,7 +699,51 @@ static int laguna_panel_get_modes(struct drm_panel *panel,
 	connector->display_info.height_mm = ctx->desc->mode.height_mm;
 	connector->display_info.bpc = 8;
 
-	return 1;
+	if (ctx->desc->type == LAGUNA_PANEL_MTEA)
+		return 1;
+
+	mode = drm_mode_duplicate(connector->dev, &ctx->desc->mode);
+	if (!mode)
+		return 1;
+	mode->clock *= 2;
+	mode->type = DRM_MODE_TYPE_DRIVER;
+	drm_mode_set_name(mode);
+	drm_mode_probed_add(connector, mode);
+	return 2;
+}
+
+static struct laguna_panel *laguna_rango_panel(struct mipi_dsi_device *dsi)
+{
+	struct laguna_panel *ctx;
+
+	if (!dsi || dsi->dev.driver != &laguna_panel_driver.driver)
+		return NULL;
+	ctx = mipi_dsi_get_drvdata(dsi);
+	return ctx && ctx->desc->type != LAGUNA_PANEL_MTEA ? ctx : NULL;
+}
+
+bool laguna_panel_mode_supported(struct mipi_dsi_device *dsi,
+				 const struct drm_display_mode *mode)
+{
+	struct laguna_panel *ctx = laguna_rango_panel(dsi);
+	struct drm_display_mode supported;
+
+	if (!ctx)
+		return true;
+	drm_mode_copy(&supported, &ctx->desc->mode);
+	if (drm_mode_equal(mode, &supported))
+		return true;
+	supported.clock *= 2;
+	return drm_mode_equal(mode, &supported);
+}
+
+void laguna_panel_set_target_mode(struct mipi_dsi_device *dsi,
+				  const struct drm_display_mode *mode)
+{
+	struct laguna_panel *ctx = laguna_rango_panel(dsi);
+
+	if (ctx)
+		ctx->target_hz = drm_mode_vrefresh(mode);
 }
 
 static const struct drm_panel_funcs laguna_panel_funcs = {
@@ -970,9 +1035,18 @@ const struct drm_dsc_config *laguna_panel_get_dsc_by_mode(u16 hdisplay, u16 vdis
 	return desc ? &desc->dsc : NULL;
 }
 
-void laguna_panel_get_te_info(u16 hdisplay, u16 vdisplay, u32 *te_fps, u32 *te_usec)
+void laguna_panel_get_te_info(const struct drm_display_mode *mode, u32 *te_fps, u32 *te_usec)
 {
-	const struct laguna_panel_desc *desc = laguna_panel_find_desc(hdisplay, vdisplay);
+	const struct laguna_panel_desc *desc;
+
+	desc = laguna_panel_find_desc(mode->hdisplay, mode->vdisplay);
+
+	if (desc && desc->type != LAGUNA_PANEL_MTEA && drm_mode_vrefresh(mode) == 120) {
+		/* Normal 120 Hz te_usec in Google's rgea_modes and rgeb_modes. */
+		*te_fps = 120;
+		*te_usec = desc->type == LAGUNA_PANEL_RGEA ? 321 : 278;
+		return;
+	}
 
 	*te_fps = desc ? desc->te_fps : 60;
 	*te_usec = desc ? desc->te_usec : 373;
@@ -996,6 +1070,7 @@ static int laguna_panel_probe(struct mipi_dsi_device *dsi)
 
 	ctx->dsi = dsi;
 	ctx->desc = desc;
+	ctx->target_hz = 60;
 	ctx->dsc = desc->dsc;
 	ctx->panel.prepare_prev_first = true;
 

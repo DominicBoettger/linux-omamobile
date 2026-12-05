@@ -419,7 +419,10 @@ dw_dsi2h_bridge_mode_valid(struct drm_bridge *bridge,
 			   const struct drm_display_info *info,
 			   const struct drm_display_mode *mode)
 {
-	if (!mode->hdisplay || !mode->vdisplay)
+	struct dw_dsi2h *ctx = bridge_to_dsi2h(bridge);
+
+	if (!mode->hdisplay || !mode->vdisplay ||
+	    !laguna_panel_mode_supported(ctx->dsi_dev, mode))
 		return MODE_BAD;
 	return MODE_OK;
 }
@@ -431,6 +434,7 @@ static void dw_dsi2h_bridge_mode_set(struct drm_bridge *bridge,
 	struct dw_dsi2h *ctx = bridge_to_dsi2h(bridge);
 
 	drm_mode_copy(&ctx->mode, adjusted_mode);
+	laguna_panel_set_target_mode(ctx->dsi_dev, adjusted_mode);
 }
 
 static void dw_dsi2h_bridge_atomic_pre_enable(struct drm_bridge *bridge,

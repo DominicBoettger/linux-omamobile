@@ -496,6 +496,7 @@ static const struct drm_plane_funcs dc9x00_plane_funcs = {
 static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 				      struct drm_atomic_commit *state)
 {
+	const struct drm_vblank_crtc_config vblank_config = { .offdelay_ms = 0 };
 	struct dc9x00_pipe *pipe = pipe_from_crtc(crtc);
 	struct dc9x00_drm *priv = pipe->priv;
 	struct drm_crtc_state *cstate = drm_atomic_get_new_crtc_state(state, crtc);
@@ -616,7 +617,7 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 	       priv->base + DC9X00_SH_OUTPUT_IPI_FORMAT(id));
 	writel(DC9X00_IPI_DEPTH_BITS8, priv->base + DC9X00_SH_OUTPUT_IPI_DEPTH(id));
 
-	laguna_panel_get_te_info(w, h, &te_fps, &te_usec);
+	laguna_panel_get_te_info(mode, &te_fps, &te_usec);
 	sys_us = USEC_PER_SEC / max_t(u32, 1, te_fps);
 	active_us = sys_us > te_usec ? sys_us - te_usec : sys_us;
 	line_cycles = mult_frac(active_us, 100 * 99, 100 * max_t(u32, 1, h));
@@ -641,7 +642,8 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	dc9x00_update_fabric_qos(priv);
 
-	drm_crtc_vblank_on(crtc);
+	/* The command engine keeps TE interrupts on while this pipe is active. */
+	drm_crtc_vblank_on_config(crtc, &vblank_config);
 }
 
 static void dc9x00_send_crtc_vblank_event(struct drm_crtc *crtc,
@@ -768,7 +770,14 @@ static const struct drm_crtc_helper_funcs dc9x00_crtc_helper_funcs = {
 	.atomic_flush = dc9x00_crtc_atomic_flush,
 };
 
+static int dc9x00_enable_vblank(struct drm_crtc *crtc)
+{
+	/* atomic_enable already armed the TE IRQ for frame pacing. */
+	return READ_ONCE(pipe_from_crtc(crtc)->active) ? 0 : -EINVAL;
+}
+
 static const struct drm_crtc_funcs dc9x00_crtc_funcs = {
+	.enable_vblank = dc9x00_enable_vblank,
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
 	.destroy = drm_crtc_cleanup,
