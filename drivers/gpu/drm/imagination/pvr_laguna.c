@@ -1898,7 +1898,7 @@ static void pvr_laguna_drain_fwccb(struct pvr_device *pvr_dev,
 				break;
 			}
 
-			*worker_ref = id <= U32_MAX ? pvr_free_list_lookup_id(pvr_dev, id) : NULL;
+			*worker_ref = pvr_free_list_lookup_id(pvr_dev, id);
 			if (!*worker_ref) {
 				/* Stock grow replies need a live descriptor address. */
 				drm_err_ratelimited(from_pvr_device(pvr_dev),
