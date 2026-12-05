@@ -52,7 +52,7 @@ struct pvr_cccb {
 	/** @wrap_mask: CCCB wrap mask. */
 	u32 wrap_mask;
 
-	/** @laguna: True when targeting Laguna DDK 25.3 cCCB command encoding. */
+	/** @laguna: True when targeting the Laguna client CCB command encoding. */
 	bool laguna;
 };
 

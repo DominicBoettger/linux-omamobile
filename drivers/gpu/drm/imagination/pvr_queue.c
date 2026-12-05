@@ -396,14 +396,27 @@ static u32 ufo_cmds_size(const struct pvr_cccb *cccb, u32 elem_count)
 	return size;
 }
 
+static bool uses_laguna_abi41(const struct pvr_cccb *cccb)
+{
+	return IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) && cccb->laguna;
+}
+
 static u32 job_cmds_size(const struct pvr_cccb *cccb, struct pvr_job *job, u32 ufo_wait_count)
 {
+	u32 pr_fence_size = 0;
+
+	if (job->paired_job && job->type == DRM_PVR_JOB_TYPE_FRAGMENT) {
+		if (uses_laguna_abi41(cccb))
+			pr_fence_size = ufo_cmds_size(cccb, 1);
+		else
+			ufo_wait_count++;
+	}
+
 	/*
-	 * One UFO command per native fence this job will be waiting on (unless any are
-	 * signaled by the time the job is submitted), plus a command for the job itself,
-	 * plus one UFO command for the fence signaling.
+	 * Batch ordinary waits, then reserve the job payload and its completion update.
+	 * ABI 41 puts the paired geometry wait in a separate PR command.
 	 */
-	return ufo_cmds_size(cccb, ufo_wait_count) +
+	return ufo_cmds_size(cccb, ufo_wait_count) + pr_fence_size +
 	       pvr_cccb_get_size_of_cmd_with_hdr_for(cccb, job->cmd_len) +
 	       ufo_cmds_size(cccb, 1);
 }
@@ -436,10 +449,9 @@ static unsigned long job_count_remaining_native_deps(struct pvr_job *job)
 			/*
 			 * A fence between paired jobs won't resolve to a pvr_queue_fence (i.e.
 			 * be backed by a UFO) until the jobs have been submitted, together.
-			 * The submitting code will insert a partial render fence command for this.
+			 * job_cmds_size accounts for the fence inserted by the submitting code.
 			 */
 			WARN_ON(dma_fence_is_signaled(fence));
-			remaining_count++;
 			continue;
 		}
 
@@ -687,6 +699,9 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 	struct pvr_queue *queue = container_of(job->base.sched, struct pvr_queue, scheduler);
 	struct rogue_fwif_ufo ufos[ROGUE_FWIF_CCB_CMD_MAX_UFOS];
 	struct pvr_cccb *cccb = &queue->cccb;
+	bool laguna_abi41 = uses_laguna_abi41(cccb);
+	u32 wait_cmd = laguna_abi41 ? ROGUE_FWIF_CCB_CMD_TYPE_FENCE :
+				      ROGUE_FWIF_CCB_CMD_TYPE_FENCE_PR;
 	struct pvr_queue_fence *jfence;
 	struct dma_fence *fence;
 	unsigned long index;
@@ -700,6 +715,9 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 	pvr_queue_update_active_state(queue);
 
 	xa_for_each(&job->base.dependencies, index, fence) {
+		if (is_paired_job_fence(fence, job))
+			continue;
+
 		jfence = to_pvr_queue_job_fence(fence);
 		if (!jfence)
 			continue;
@@ -713,13 +731,21 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 		ufos[ufo_count++].value = jfence->base.seqno;
 
 		if (ufo_count == ARRAY_SIZE(ufos)) {
-			pvr_cccb_write_command_with_header(cccb, ROGUE_FWIF_CCB_CMD_TYPE_FENCE_PR,
+			pvr_cccb_write_command_with_header(cccb, wait_cmd,
 							   sizeof(ufos), ufos, 0, 0);
 			ufo_count = 0;
 		}
 	}
 
 	if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT && job->paired_job) {
+		/* The ABI-41 PR fence has exactly one UFO in the 3D CCB. */
+		if (laguna_abi41 && ufo_count) {
+			pvr_cccb_write_command_with_header(cccb, wait_cmd,
+							   sizeof(ufos[0]) * ufo_count,
+							   ufos, 0, 0);
+			ufo_count = 0;
+		}
+		wait_cmd = ROGUE_FWIF_CCB_CMD_TYPE_FENCE_PR;
 		/*
 		 * The loop above will only process dependencies backed by a UFO i.e. with
 		 * a valid parent fence assigned, but the paired job dependency won't have
@@ -735,11 +761,11 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 	}
 
 	if (ufo_count) {
-		pvr_cccb_write_command_with_header(cccb, ROGUE_FWIF_CCB_CMD_TYPE_FENCE_PR,
+		pvr_cccb_write_command_with_header(cccb, wait_cmd,
 						   sizeof(ufos[0]) * ufo_count, ufos, 0, 0);
 	}
 
-	if (job->type == DRM_PVR_JOB_TYPE_GEOMETRY && job->paired_job) {
+	if (job->type == DRM_PVR_JOB_TYPE_GEOMETRY && job->paired_job && !laguna_abi41) {
 		struct rogue_fwif_cmd_geom *cmd = job->cmd;
 
 		/* Reference value for the partial render test is the current queue fence
