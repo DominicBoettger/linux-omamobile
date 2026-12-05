@@ -99,9 +99,20 @@ brcmf_fil_cmd_data(struct brcmf_if *ifp, u32 cmd, void *data, u32 len, bool set)
 	struct brcmf_pub *drvr = ifp->drvr;
 	s32 err, fwerr;
 
-	if (drvr->bus_if->state != BRCMF_BUS_UP) {
+	if (drvr->bus_if->state != BRCMF_BUS_UP &&
+	    brcmf_pm_runtime_suspended(drvr->bus_if->dev)) {
 		bphy_err(drvr, "bus is down. we have nothing to do.\n");
 		return -EIO;
+	}
+
+	err = brcmf_pm_runtime_get(drvr->bus_if->dev);
+	if (err < 0)
+		return err;
+
+	if (drvr->bus_if->state != BRCMF_BUS_UP) {
+		bphy_err(drvr, "bus is down. we have nothing to do.\n");
+		err = -EIO;
+		goto out_put;
 	}
 
 	if (data != NULL)
@@ -121,8 +132,10 @@ brcmf_fil_cmd_data(struct brcmf_if *ifp, u32 cmd, void *data, u32 len, bool set)
 		err = -EBADE;
 	}
 	if (ifp->fwil_fwerr)
-		return fwerr;
+		err = fwerr;
 
+out_put:
+	brcmf_pm_runtime_put(drvr->bus_if->dev);
 	return err;
 }
 

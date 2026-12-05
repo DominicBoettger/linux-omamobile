@@ -587,6 +587,30 @@ static const struct ethtool_ops brcmf_ethtool_ops = {
 	.get_drvinfo = brcmf_ethtool_get_drvinfo,
 };
 
+static int brcmf_if_pm_get(struct brcmf_if *ifp)
+{
+	int err;
+
+	if (ifp->rpm_open_held)
+		return 0;
+
+	err = brcmf_pm_runtime_get(ifp->drvr->bus_if->dev);
+	if (err < 0)
+		return err;
+
+	ifp->rpm_open_held = true;
+	return 0;
+}
+
+static void brcmf_if_pm_put(struct brcmf_if *ifp)
+{
+	if (!ifp->rpm_open_held)
+		return;
+
+	ifp->rpm_open_held = false;
+	brcmf_pm_runtime_put(ifp->drvr->bus_if->dev);
+}
+
 static int brcmf_netdev_stop(struct net_device *ndev)
 {
 	struct brcmf_if *ifp = netdev_priv(ndev);
@@ -597,6 +621,8 @@ static int brcmf_netdev_stop(struct net_device *ndev)
 
 	brcmf_net_setcarrier(ifp, false);
 
+	brcmf_if_pm_put(ifp);
+
 	return 0;
 }
 
@@ -606,12 +632,18 @@ static int brcmf_netdev_open(struct net_device *ndev)
 	struct brcmf_pub *drvr = ifp->drvr;
 	struct brcmf_bus *bus_if = drvr->bus_if;
 	u32 toe_ol;
+	int err;
 
 	brcmf_dbg(TRACE, "Enter, bsscfgidx=%d\n", ifp->bsscfgidx);
+
+	err = brcmf_if_pm_get(ifp);
+	if (err < 0)
+		return err;
 
 	/* If bus is not ready, can't continue */
 	if (bus_if->state != BRCMF_BUS_UP) {
 		bphy_err(drvr, "failed bus is not ready\n");
+		brcmf_if_pm_put(ifp);
 		return -EAGAIN;
 	}
 
@@ -626,6 +658,7 @@ static int brcmf_netdev_open(struct net_device *ndev)
 
 	if (brcmf_cfg80211_up(ndev)) {
 		bphy_err(drvr, "failed to bring up cfg80211\n");
+		brcmf_if_pm_put(ifp);
 		return -EIO;
 	}
 
@@ -708,20 +741,37 @@ static int brcmf_net_mon_open(struct net_device *ndev)
 
 	brcmf_dbg(TRACE, "Enter\n");
 
+	err = brcmf_if_pm_get(ifp);
+	if (err < 0)
+		return err;
+
+	if (drvr->bus_if->state != BRCMF_BUS_UP) {
+		bphy_err(drvr, "failed bus is not ready\n");
+		err = -EAGAIN;
+		goto err_put;
+	}
+
 	err = brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_MONITOR, &monitor);
 	if (err) {
 		bphy_err(drvr, "BRCMF_C_GET_MONITOR error (%d)\n", err);
-		return err;
+		goto err_put;
 	} else if (monitor) {
 		bphy_err(drvr, "Monitor mode is already enabled\n");
-		return -EEXIST;
+		err = -EEXIST;
+		goto err_put;
 	}
 
 	monitor = 3;
 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR, monitor);
-	if (err)
+	if (err) {
 		bphy_err(drvr, "BRCMF_C_SET_MONITOR error (%d)\n", err);
+		goto err_put;
+	}
 
+	return 0;
+
+err_put:
+	brcmf_if_pm_put(ifp);
 	return err;
 }
 
@@ -738,6 +788,8 @@ static int brcmf_net_mon_stop(struct net_device *ndev)
 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR, monitor);
 	if (err)
 		bphy_err(drvr, "BRCMF_C_SET_MONITOR error (%d)\n", err);
+
+	brcmf_if_pm_put(ifp);
 
 	return err;
 }
@@ -795,16 +847,38 @@ void brcmf_net_setcarrier(struct brcmf_if *ifp, bool on)
 
 static int brcmf_net_p2p_open(struct net_device *ndev)
 {
+	struct brcmf_if *ifp = netdev_priv(ndev);
+	int err;
+
 	brcmf_dbg(TRACE, "Enter\n");
 
-	return brcmf_cfg80211_up(ndev);
+	err = brcmf_if_pm_get(ifp);
+	if (err < 0)
+		return err;
+
+	if (ifp->drvr->bus_if->state != BRCMF_BUS_UP) {
+		brcmf_if_pm_put(ifp);
+		return -EAGAIN;
+	}
+
+	err = brcmf_cfg80211_up(ndev);
+	if (err)
+		brcmf_if_pm_put(ifp);
+
+	return err;
 }
 
 static int brcmf_net_p2p_stop(struct net_device *ndev)
 {
+	struct brcmf_if *ifp = netdev_priv(ndev);
+	int err;
+
 	brcmf_dbg(TRACE, "Enter\n");
 
-	return brcmf_cfg80211_down(ndev);
+	err = brcmf_cfg80211_down(ndev);
+	brcmf_if_pm_put(ifp);
+
+	return err;
 }
 
 static netdev_tx_t brcmf_net_p2p_start_xmit(struct sk_buff *skb,
@@ -1178,8 +1252,22 @@ static void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
 {
 	mutex_lock(&bus_if->bus_reset_lock);
 	if (bus_if->drvr && bus_if->drvr->bus_reset.func && !bus_if->removing)
-		schedule_work(&bus_if->drvr->bus_reset);
+		queue_work(system_freezable_wq, &bus_if->drvr->bus_reset);
 	mutex_unlock(&bus_if->bus_reset_lock);
+}
+
+bool brcmf_bus_request_reset(struct brcmf_bus *bus_if)
+{
+	bool scheduled = false;
+
+	mutex_lock(&bus_if->bus_reset_lock);
+	if (bus_if->drvr && bus_if->drvr->bus_reset.func && !bus_if->removing) {
+		queue_work(system_freezable_wq, &bus_if->drvr->bus_reset);
+		scheduled = true;
+	}
+	mutex_unlock(&bus_if->bus_reset_lock);
+
+	return scheduled;
 }
 
 void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if)
