@@ -959,6 +959,17 @@ done_here:
 	return IRQ_SET_MASK_OK_DONE;
 }
 
+static int gia_irq_set_wake(struct irq_data *d, unsigned int on)
+{
+	struct gia_device_data *gdd = d->domain->host_data;
+	int out_irq = gdd->type_data->non_aggr_gia ? d->hwirq : 0;
+
+	if (out_irq >= gdd->nr_out_irq)
+		return -EINVAL;
+
+	return irq_set_irq_wake(gdd->virqs[out_irq], on);
+}
+
 static struct irq_chip gia_irq_chip = {
 	.name = "GIA",
 	.irq_mask = gia_irq_mask,
@@ -970,6 +981,7 @@ static struct irq_chip gia_irq_chip = {
 	.irq_bus_lock = gia_irq_bus_lock,
 	.irq_bus_sync_unlock = gia_irq_bus_sync_unlock,
 	.irq_set_affinity = gia_irq_set_affinity,
+	.irq_set_wake = gia_irq_set_wake,
 };
 
 static int gia_domain_map(struct irq_domain *irq_domain, unsigned int virq, irq_hw_number_t hwirq)
@@ -1064,7 +1076,11 @@ static int gia_runtime_suspend(struct device *dev)
 	if (!gdd->dev->pm_domain)
 		return 0;
 
-	for (int i = 0; i < gdd->nr_out_irq; i++)
+	for (int i = 0; i < gdd->nr_out_irq; i++) {
+		struct irq_data *d = irq_get_irq_data(gdd->virqs[i]);
+
+		if (d && irqd_is_wakeup_set(d))
+			continue;
 		/*
 		 * We can just wait for ACTIVE interrupts today. No upstream method to wait
 		 * on, PENDING but not yet ACTIVE interrupts. This helps clients who have no
@@ -1072,6 +1088,9 @@ static int gia_runtime_suspend(struct device *dev)
 		 * it to be handled before going RPM SUSPENDED. We'd drop them today.
 		 */
 		disable_irq(gdd->virqs[i]);
+		if (gdd->virq_disabled)
+			gdd->virq_disabled[i] = true;
+	}
 
 	/*
 	 * Pending IRQs at this time may be dropped. Idea is to be explicit about it. If clients
@@ -1097,14 +1116,20 @@ static int gia_runtime_resume(struct device *dev)
 	 * SUSPENDED. Something, clients need to fix, ideally.
 	 */
 	gia_log_pending_irqs(gdd, false);
-	for (int i = 0; i < gdd->nr_out_irq; i++)
+	for (int i = 0; i < gdd->nr_out_irq; i++) {
+		if (gdd->virq_disabled) {
+			if (!gdd->virq_disabled[i])
+				continue;
+			gdd->virq_disabled[i] = false;
+		}
 		enable_irq(gdd->virqs[i]);
+	}
 
 	return 0;
 }
 
 const struct dev_pm_ops gia_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(gia_runtime_suspend, gia_runtime_resume, NULL)
 };
 
@@ -1216,6 +1241,13 @@ int gia_init(struct gia_device_data *gdd)
 	gdd->mask_cache = devm_kzalloc(gdd->dev, sizeof(u32) * (gdd->nr_irq_chips), GFP_KERNEL);
 	if (!gdd->mask_cache)
 		return -ENOMEM;
+
+	if (gdd->nr_out_irq > 0) {
+		gdd->virq_disabled = devm_kcalloc(gdd->dev, gdd->nr_out_irq,
+						  sizeof(*gdd->virq_disabled), GFP_KERNEL);
+		if (!gdd->virq_disabled)
+			return -ENOMEM;
+	}
 
 	/* Allocate memory for telemetry */
 	if (gia_telemetry_memory_alloc(gdd))
