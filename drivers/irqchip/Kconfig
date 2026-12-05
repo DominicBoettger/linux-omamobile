@@ -856,4 +856,12 @@ config GOOGLE_GIA_IRQ
 	  Interrupt controller driver for Google Tensor G5 (Laguna) GIA
 	  aggregator instances.
 
+config IRQ_GOOGLE_CPM
+	tristate "Google CPM mailbox interrupt controller"
+	depends on GOOGLE_MBA_CPM_INTERFACE && OF
+	default GOOGLE_MBA_CPM_INTERFACE
+	help
+	  Interrupt controller driver for Google Tensor G5 (Laguna) CPM
+	  mailbox interrupts (google,cpm-irq).
+
 endmenu

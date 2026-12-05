@@ -266,7 +266,22 @@ static struct watchdog_ops google_wdt_watchdog_ops = {
 
 static int google_wdt_platform_suspend(struct google_wdt *wdt)
 {
-	wdt->control = wdt->read(wdt, GOOGLE_WDT_WDT_CONTROL);
+	unsigned long flags;
+	u32 control;
+
+	spin_lock_irqsave(&wdt->lock, flags);
+	control = wdt->read(wdt, GOOGLE_WDT_WDT_CONTROL);
+	wdt->control = control;
+	if (control & GOOGLE_WDT_WDT_CONTROL_FIELD_ENABLE) {
+		wdt->write(wdt, wdt->key_unlock, GOOGLE_WDT_WDT_KEY);
+		wdt->write(wdt, wdt->ping_value, GOOGLE_WDT_WDT_VALUE);
+		wdt->write(wdt, control & ~GOOGLE_WDT_WDT_CONTROL_FIELD_ENABLE,
+			   GOOGLE_WDT_WDT_CONTROL);
+		wdt->write(wdt, wdt->key_lock, GOOGLE_WDT_WDT_KEY);
+		clear_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+	}
+	spin_unlock_irqrestore(&wdt->lock, flags);
+
 	return 0;
 }
 
@@ -475,7 +490,8 @@ static int google_wdt_platform_dpm_suspend(struct device *dev)
 {
 	struct google_wdt *wdt = dev_get_drvdata(dev);
 
-	if (wdt->use_syscore_pm)
+	/* syscore_suspend() does not run during s2idle */
+	if (wdt->use_syscore_pm && pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
 		return 0;
 
 	return google_wdt_platform_suspend(wdt);
@@ -485,14 +501,14 @@ static int google_wdt_platform_dpm_resume(struct device *dev)
 {
 	struct google_wdt *wdt = dev_get_drvdata(dev);
 
-	if (wdt->use_syscore_pm)
+	if (wdt->use_syscore_pm && pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
 		return 0;
 
 	return google_wdt_platform_resume(wdt);
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(google_wdt_platform_pm_ops, google_wdt_platform_dpm_suspend,
-				google_wdt_platform_dpm_resume);
+static DEFINE_NOIRQ_DEV_PM_OPS(google_wdt_platform_pm_ops, google_wdt_platform_dpm_suspend,
+			       google_wdt_platform_dpm_resume);
 
 static const struct of_device_id google_wdt_of_match_table[] = {
 	{ .compatible = "google,wdt" },

@@ -140,6 +140,7 @@ struct gia_device_data {
 	/* Values coming from device tree */
 	void __iomem *io_base;
 	int *virqs;
+	bool *virq_disabled;
 	int nr_out_irq;
 	u32 nr_irq_chips;
 	u32 next_bank_base_offset;

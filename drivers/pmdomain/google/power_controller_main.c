@@ -273,6 +273,8 @@ static int send_lpb_mail(struct power_domain *pd, bool power_on)
 	case LPB_SERVICE_CMD_FAIL:
 	default:
 		/* Command got through but the result was failure */
+		dev_err(dev, "%s: %s: CPM LPB cmd failed with err=%d\n",
+			pd->name, ON_OFF_STR(power_on), resp_msg.payload[1]);
 		pd->cpm_err = resp_msg.payload[1];
 		break;
 	}
@@ -331,9 +333,8 @@ static int send_lpcm_mail(struct power_domain *pd, bool power_on)
 		pd->cpm_err = 0;
 		break;
 	default:
-		// TODO(b/293359099): Make this message dev_err after the model is fixed.
-		dev_dbg(dev, "%s: %s: unknown error code %d.\n", pd->name, ON_OFF_STR(power_on),
-			resp_msg.payload[0]);
+		dev_err(dev, "%s: %s: CPM LPCM failed with error code %d\n",
+			pd->name, ON_OFF_STR(power_on), resp_msg.payload[0]);
 		pd->cpm_err = -EPROTO;
 		break;
 	}
