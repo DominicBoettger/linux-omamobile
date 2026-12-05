@@ -33,6 +33,7 @@ struct pvr_job;
 struct pvr_power_sequence_ops;
 struct pvr_queue;
 struct rogue_fwif_cdm_registers_cswitch;
+struct rogue_fwif_geom_registers_caswitch;
 struct rogue_fwif_kccb_cmd;
 struct tipc_chan;
 
@@ -280,6 +281,8 @@ void pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 bool pvr_laguna_kccb_is_idle(struct pvr_device *pvr_dev);
 void pvr_laguna_fwccb_process(struct pvr_device *pvr_dev);
 void pvr_laguna_init_fw_common_context(struct pvr_queue *queue, void *fw_ctx_map);
+int pvr_laguna_set_render_cswitch_regs(struct pvr_device *pvr_dev, void *fw_ctx_map,
+				       const struct rogue_fwif_geom_registers_caswitch *src);
 void pvr_laguna_copy_cdm_cswitch_regs(void *fw_ctx_map,
 				      const struct rogue_fwif_cdm_registers_cswitch *src);
 int pvr_laguna_translate_cmd_compute(struct pvr_job *job);
