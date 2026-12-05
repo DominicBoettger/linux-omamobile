@@ -1443,6 +1443,9 @@ pvr_probe(struct platform_device *plat_dev)
 
 	if (!of_device_is_compatible(plat_dev->dev.of_node, "google,lga-gpu"))
 		return -ENODEV;
+	if (!pvr_laguna_handshake_requested())
+		return dev_err_probe(&plat_dev->dev, -ECANCELED,
+				     "Laguna handshake disabled or consumed\n");
 
 	pvr_dev = devm_drm_dev_alloc(&plat_dev->dev, &pvr_drm_driver,
 				     struct pvr_device, base);

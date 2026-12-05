@@ -248,6 +248,7 @@ struct pvr_laguna_data {
 extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_laguna;
 
 int pvr_laguna_request_signed_firmware(struct pvr_device *pvr_dev);
+bool pvr_laguna_handshake_requested(void);
 int pvr_laguna_fw_init(struct pvr_device *pvr_dev);
 void pvr_laguna_fw_fini(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_start(struct pvr_device *pvr_dev);

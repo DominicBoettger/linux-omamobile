@@ -3078,6 +3078,11 @@ module_param(handshake_once, bool, 0444);
 MODULE_PARM_DESC(handshake_once, "Run a single Laguna shared-memory boot handshake");
 static atomic_t handshake_claimed = ATOMIC_INIT(0);
 
+bool pvr_laguna_handshake_requested(void)
+{
+	return handshake_once && !atomic_read(&handshake_claimed);
+}
+
 static int pvr_laguna_diag_wait(struct pvr_device *pvr_dev)
 {
 	struct drm_device *drm = from_pvr_device(pvr_dev);
@@ -3113,9 +3118,6 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 	if (!laguna)
 		return -ENODEV;
 
-	if (!handshake_once || atomic_cmpxchg(&handshake_claimed, 0, 1))
-		return -ECANCELED;
-
 	fw_dev->defs = &pvr_fw_defs_laguna;
 
 	err = fw_dev->defs->init(pvr_dev);
@@ -3134,6 +3136,10 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 	 * 2 MiB secure carveout, sets up FW_PT_HEAP, and completes TF-A
 	 * OEM_GPU_CONTROL_SETUP before we populate FW_SHARED_HEAP.
 	 */
+	if (atomic_cmpxchg(&handshake_claimed, 0, 1))
+		return -ECANCELED;
+	/* Trusty can lock the carveout at SEND. Allow only one attempt per boot. */
+	__module_get(THIS_MODULE);
 	err = pvr_laguna_fw_auth(pvr_dev);
 	if (err)
 		return err;
@@ -3189,14 +3195,16 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 	/* Publish all writes to the WC firmware heap before releasing the core. */
 	wmb();
 	err = pvr_laguna_fw_start(pvr_dev);
-	if (err)
-		goto err_destroy_fwif;
+	if (err) {
+		WRITE_ONCE(laguna->fw_wedged, true);
+		drm_err(drm_dev, "Laguna START unconfirmed; holding power and memory until reboot\n");
+		return 0;
+	}
 
 	err = pvr_laguna_diag_wait(pvr_dev);
 	drm_info(drm_dev, "Laguna handshake result=%d, issuing STOP\n", err);
 	if (pvr_laguna_fw_stop(pvr_dev)) {
 		/* Keep the bound device, PM reference, VM and carveouts alive. */
-		__module_get(THIS_MODULE);
 		drm_err(drm_dev, "Laguna STOP unconfirmed; holding power and memory until reboot\n");
 		return 0;
 	}
@@ -3204,7 +3212,6 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 	if (!err)
 		err = -ECANCELED;
 
-err_destroy_fwif:
 	pvr_laguna_fwif_destroy_structures(pvr_dev);
 err_remove_secure_rsvd:
 	drm_mm_remove_node(&laguna->fw_secure_rsvd);
@@ -3381,6 +3388,10 @@ static int pvr_laguna_devfreq_init(struct pvr_device *pvr_dev,
 	err = devm_add_action_or_reset(dev, pvr_laguna_devfreq_opps_remove, dev);
 	if (err)
 		return err;
+
+	/* Keep asynchronous frequency and cooling callbacks out of this observation. */
+	if (handshake_once)
+		return 0;
 
 	pvr_laguna_devfreq_profile.initial_freq =
 		pvr_laguna_get_core_clk_rate(pvr_dev);
