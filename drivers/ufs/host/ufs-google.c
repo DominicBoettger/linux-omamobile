@@ -117,6 +117,7 @@ struct ufs_google_host {
 	struct mutex mphy_lock;
 	bool pd_on;
 	bool need_phy_init;
+	bool rext_en;
 
 	bool enable_cal;
 	u32 *phy_cal_data;
@@ -374,7 +375,9 @@ static int ufs_google_power_up(struct ufs_google_host *ufs, bool reset_hw)
 		ufs_google_rmwl_top(ufs, BIT(1), BIT(1), UFS_TOP_PHYCLK_SEL);
 		ufs_google_rmwl_top(ufs, BIT(0), BIT(0), UFS_TOP_MPHY_CFG);
 		ufs_google_rmwl_top(ufs, BIT(1), BIT(1), UFS_TOP_CFG_CLKSEL);
-		ufs_google_rmwl_top(ufs, UFS_TOP_REXT_EN, 0, UFS_TOP_REXT_CTRL);
+		ufs_google_rmwl_top(ufs, UFS_TOP_REXT_EN,
+				    ufs->rext_en ? UFS_TOP_REXT_EN : 0,
+				    UFS_TOP_REXT_CTRL);
 
 		ret = readl_poll_timeout(ufs->ufs_top + UFS_TOP_ENC_STAT, val,
 					 val & UFS_TOP_CRYPTO_KAT_STAT, 10,
@@ -477,13 +480,17 @@ static int ufs_google_pd_notifier(struct notifier_block *nb,
 {
 	struct ufs_google_host *ufs = container_of(nb, struct ufs_google_host,
 						   pd_nb);
+	int ret;
 
-	if (action == GENPD_NOTIFY_PRE_ON)
+	if (action == GENPD_NOTIFY_PRE_ON) {
 		ufs->need_phy_init = true;
-	else if (action == GENPD_NOTIFY_ON)
-		ufs_google_power_up(ufs, true);
-	else if (action == GENPD_NOTIFY_OFF)
+	} else if (action == GENPD_NOTIFY_ON) {
+		ret = ufs_google_power_up(ufs, true);
+		if (ret)
+			return notifier_from_errno(ret);
+	} else if (action == GENPD_NOTIFY_OFF) {
 		ufs_google_pd_off(ufs);
+	}
 
 	return NOTIFY_OK;
 }
@@ -642,6 +649,7 @@ static int ufs_google_init(struct ufs_hba *hba)
 		 */
 		dev_info(dev, "on-at-init PHY (enc=0x%08x pwr=0x%08x rext=0x%08x)\n",
 			 enc_stat, pwr_ctrl, rext_ctrl);
+		ufs->rext_en = !!(rext_ctrl & UFS_TOP_REXT_EN);
 		ufs->need_phy_init = false;
 
 		ret = ufs_google_power_up(ufs, false);
@@ -649,8 +657,21 @@ static int ufs_google_init(struct ufs_hba *hba)
 			goto err_put_pd;
 	}
 
-	hba->quirks |= UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8 |
-		       UFSHCD_QUIRK_SET_IID_TO_ONE;
+	/*
+	 * Enable 1000us hardware Auto-Hibern8, Hibern8 clock gating, and
+	 * SCSI LUN autosuspend using UFS_PM_LVL_3 (UFS_SLEEP_PWR_MODE +
+	 * UIC_LINK_HIBERN8_STATE) so HSIO-S PD / ABL PHY SRAM stay intact.
+	 */
+	hba->quirks |= UFSHCD_QUIRK_SET_IID_TO_ONE;
+	hba->caps |= UFSHCD_CAP_CLK_GATING |
+		     UFSHCD_CAP_HIBERN8_WITH_CLK_GATING |
+		     UFSHCD_CAP_RPM_AUTOSUSPEND;
+	hba->rpm_lvl = UFS_PM_LVL_3;
+	hba->spm_lvl = UFS_PM_LVL_3;
+	hba->ahit = ufshcd_us_to_ahit(1000);
+
+	pm_runtime_set_autosuspend_delay(dev, 200);
+	pm_runtime_use_autosuspend(dev);
 
 	return 0;
 
