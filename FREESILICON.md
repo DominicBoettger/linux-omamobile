@@ -26,12 +26,12 @@ Upstream Linux kernel documentation remains untouched in [`README`](README) so r
 
 | Block | Laguna | Malibu |
 | --- | --- | --- |
-| SMMUv3 window | `0x40000` (256 KiB) | `0x20000` (128 KiB), plus MMU-700 TCU PMCG nodes (`arm,smmu-v3-pmcg`) on `amb`, `disp` and `med` (page 0 at SMMU base `+0x02000`, counter page 1 at `+0x22000`; page 1 is outside the 128 KiB window and unverified on Malibu) |
+| SMMUv3 window | `0x40000` (256 KiB) | `0x20000` (128 KiB), plus `6` MMU-700 TCU PMCG nodes (`+0x02000` / `+0x22000`) and `28` TBU PMCG nodes (`TBU +0x02000` / `+0x12000`, `arm,smmu-v3-pmcg`) across all six controllers (`amb`, `disp`, `gpu`, `tpu`, `aurdsp`, `med`; page 1 exposure and IRQ/PD wiring pending verification) |
 | SMMU bases | `tpu 0x36200000`, `aur 0x385c0000`, `amb 0x5b80000`, `dpu 0xed80000`, `ispfe 0xfd00000`, `inf 0x35100000` | `tpu 0x36100000`, `aurdsp 0x385be000`, `amb 0x4190000`, `disp 0xf190000`, `med 0x3d190000`, `inf` removed (`gpu 0x34c00000` unchanged) |
 | EdgeTPU | `buenos`: 2 regions, 10 host SIDs, 20 MiB `tpu_fw` | `santafe`: 5 regions, host SIDs `0x00/0x10/0x40/0x80/0x90`, 3 guest mailboxes (`0x36514000/8000/c000`), 10 MiB host + 3 x 2 MiB guest firmware |
 | Preserved | `gcip-dma-window 0x84000000 + 0xf7bf00000`, IIF tables `0xa1360000`/`0xa1380000`, GXP carveouts, `gpu_fw@b9f00000` | unchanged |
 | Aurora DSP | `gxp-lga`, 3 cores, top OPP 1065.6 MHz | `gxp-mbu`, 2 cores (`core0`, `core1`), top OPP 1190.4 MHz, `aurdsp_smmu` SID `0x0` |
-| GPU / GSA | 8 GPU regions, GSA SID `0x8201` | 3 regions (`rgx`, `mba_glue`, `mba_client`), GSA SID `0x8701`, `gsa-gme` `0x7b8000` |
+| GPU / GSA | 8 GPU regions, `gpu_pf_state@34813000`, GSA SID `0x8201` | 3 regions (`rgx`, `mba_glue`, `mba_client`), `gpu_pf_state@34809000`, GSA SID `0x8701`, `gsa-gme` `0x7b8000` |
 
 ### Retail `work_mode=mcu` vs `direct`
 
@@ -51,7 +51,7 @@ Path C runs the mainline `arm-smmu-v3` driver and the SMMUv3 PMCG PMU from non-s
 - enabled (`okay`) `arm,smmu-v3` MMU-700 nodes with their interrupt or MSI routing, clocks and power domains; and
 - for the PMCG check, enabled `arm,smmu-v3-pmcg` nodes with their own interrupt routing.
 
-The in-tree PMCG nodes place counter page 1 at SMMU base `+0x22000`, the MMU-700 TCU layout used when `SMMU_PMCG_CFGR.RELOC_CTRS` is set (`+0x12000` is the TBU page 1 offset, relative to a TBU base). That page lies beyond the `0x20000` (128 KiB) TCU window. Confirm on hardware or in the stock DTB that Malibu exposes the counter page there before setting any PMCG node to `okay`.
+The in-tree PMCG nodes place TCU counter page 1 at SMMU base `+0x22000` and TBU counter page 1 at TBU base `+0x12000` (`+0x10000` above page 0), matching the MMU-700 layout used when `SMMU_PMCG_CFGR.RELOC_CTRS` is set. TCU page 1 lies beyond the `0x20000` (128 KiB) TCU window. Confirm on hardware or in the stock DTB that Malibu exposes counter page 1 there, together with interrupt and power-domain routing, before setting any PMCG node to `okay`.
 
 Stock Malibu DTBs describe the SMMUv3 instances. Whether a given build exposes them through mainline-compatible `arm,smmu-v3` bindings, and whether it includes and enables PMCG nodes, depends on the shipped DTB. If the active DTB lacks these nodes, step 4 tells you nothing about this kernel or its configuration.
 
@@ -64,6 +64,15 @@ Stock Malibu DTBs describe the SMMUv3 instances. Whether a given build exposes t
    - If an expected entry is missing, use `dmesg | grep -i smmu` to find out why. This log also contains failed probes (for example an undersized MMIO range), so log output alone does not show that an SMMU works.
    - Only if enabled `arm,smmu-v3-pmcg` nodes are present: `ls /sys/bus/event_source/devices/ | grep smmuv3_pmcg` lists the PMCG PMUs.
    - Regardless of the DTB: `cat /sys/module/gxp_scratchpad/parameters/work_mode` reports `mcu`.
+
+### Hardware MTE & `CONFIG_KASAN_HW_TAGS` bring-up contract (Malibu)
+
+When kernel MTE support and detected CPU MTE capability are both active (`system_supports_mte() == true`, i.e., without `arm64.nomte`), upstream `v7.3` (`7.3.0-rc6` in this fork) arm64 rules and this fork's downstream GXP scratchpad driver establish the following UAPI and DMA invariants across PowerVR DRM, `dma-buf`/heaps, AoC ALSA, and GXP:
+
+1. **No `PROT_MTE` on accelerator or DMA-BUF `mmap`s (`VM_MTE_ALLOWED=0`)**: `arch_calc_vm_flag_bits()` (`arch/arm64/include/asm/mman.h`) grants `VM_MTE_ALLOWED` only to anonymous, hugetlb, and shmem mappings. For an otherwise valid `PROT_MTE` request, `arch_validate_flags()` rejects `mmap(..., PROT_MTE)` with `-EINVAL` before `.mmap()` runs on `dma-buf` (`system_heap`, `cma_heap`, `udmabuf`), PowerVR DRM GEM (`pvr_gem_mmap`), and AoC PCM (`snd_aoc_pcm_mmap`), and `mprotect(..., PROT_MTE)` rejects against the existing VMA without invoking `.mmap()`. Userspace callers must omit `PROT_MTE` and request only the access permissions they need (for example `PROT_READ` on an `O_RDONLY` fd, or `PROT_READ | PROT_WRITE`).
+2. **Keep `PR_TAGGED_ADDR_ENABLE` (`TIF_TAGGED_ADDR`) asserted for `ioctl` callers**: `PR_TAGGED_ADDR_ENABLE` opts the thread into the arm64 tagged-address ABI so `access_ok()` (`arch/arm64/include/asm/uaccess.h`) strips the top byte only from its bounds-check copy while kernel user-copy helpers receive the original tagged pointer (under Linux arm64 MTE semantics, kernel accesses to user memory are unchecked in `PR_MTE_TCF_NONE`/`PR_MTE_TCF_ASYNC` and best-effort checked in `PR_MTE_TCF_SYNC`). In-tree `drivers/gpu/drm/imagination/pvr_drv.c` (`pvr_get_uobj`, `pvr_set_uobj`, `pvr_get_uobj_array`, `pvr_set_uobj_array`), `pvr_context.c`, and `pvr_job.c` pass `u64_to_user_ptr()` directly to user-copy helpers and must **not** call `untagged_addr()` before user copies; userspace threads passing tagged heap/stack pointers to `DRM_IOCTL_PVR_*` must not clear `PR_TAGGED_ADDR_ENABLE` via `prctl(PR_SET_TAGGED_ADDR_CTRL, 0L, 0L, 0L, 0L)`.
+3. **Use `untagged_addr()` strictly for address-keyed VMA or cache lookups**: `pin_user_pages()` / `get_user_pages()` normalize addresses internally (`mm/gup.c`), so any driver performing a pre-GUP `find_vma()` or address-keyed RB-tree/cache lookup on a CPU user VA must apply `untagged_addr()` only to the lookup key while preserving the original value for ABI validation (`access_ok()`) and user accesses.
+4. **GXP direct-mode & `CONFIG_KASAN_HW_TAGS` DMA hygiene**: Independent of `kasan=on`, this fork's `drivers/soc/google/gxp/gxp-scratchpad.c` requires `no-map` `reserved-memory` for WC DT scratchpads (`MEMREMAP_WC`), maps fallback pages via `vmap(..., VM_MAP, PAGE_KERNEL)` (a non-`VM_ALLOC` mapping that hardware KASAN skips tagging), and validates DMA translations against the original pages to reject SWIOTLB bouncing. Any future driver doing linear-map DMA maintenance under `CONFIG_KASAN_HW_TAGS` must preserve `kasan_reset_tag()` / `phys_to_virt()` untagged-kernel semantics.
 
 ---
 
