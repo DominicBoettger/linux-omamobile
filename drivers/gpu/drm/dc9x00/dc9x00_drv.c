@@ -914,7 +914,7 @@ static bool dc9x00_try_refresh_switch(struct drm_atomic_commit *state)
 	struct drm_crtc_state *old, *new, *before = NULL, *after = NULL;
 	struct dc9x00_pipe *pipe = NULL;
 	struct drm_crtc *crtc;
-	s64 edge, deadline, delay, age;
+	s64 edge, period, deadline, delay, age;
 	const char *reason;
 	u32 hz, te_us;
 	int i, ret;
@@ -951,16 +951,21 @@ static bool dc9x00_try_refresh_switch(struct drm_atomic_commit *state)
 	 * one millisecond before the next rising edge. The IRQ timestamp
 	 * bounds the reader's wake latency; the physical IRQ latency is unknown.
 	 */
-	deadline = edge + div_u64(NSEC_PER_SEC, hz) - NSEC_PER_MSEC;
+	period = div_u64(NSEC_PER_SEC, hz);
+	deadline = edge + period - NSEC_PER_MSEC;
 	age = ktime_us_delta(ktime_get(), edge);
-	if (age < 0 || age > te_us) {
+	if (age < 0 || age > div_s64(period, 4 * NSEC_PER_USEC)) {
 		reason = "late TE wake";
 		goto fallback;
 	}
 	delay = DIV_ROUND_UP(te_us * 105, 100) - age;
 	if (delay > 0)
 		usleep_range(delay, delay + 100);
-	if (ktime_get_ns() >= deadline || atomic64_read(&pipe->last_te_ns) != edge) {
+	/* Reserve two milliseconds for the whole LP command sequence. Each
+	 * packet still checks the deadline if transmission takes longer.
+	 */
+	if (deadline - ktime_get_ns() < 2 * NSEC_PER_MSEC ||
+	    atomic64_read(&pipe->last_te_ns) != edge) {
 		reason = "missed TE window";
 		goto fallback;
 	}
