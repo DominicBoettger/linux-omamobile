@@ -105,6 +105,8 @@ MODULE_PARM_DESC(cdm_tasks_stride,
 #define PVR_LAGUNA_FW_BLOCK_SIZE		SZ_4K
 #define PVR_LAGUNA_FW_LAYOUT_MAX_ENTRIES	16U
 #define PVR_LAGUNA_FW_BUILD_ID_LEN		24U
+/* Pixel's FW_ABI_VERSION in the 25.3 Laguna production driver. */
+#define PVR_LAGUNA_HOST_FW_ABI			33U
 
 enum pvr_laguna_fw_sec_type {
 	PVR_LAGUNA_FW_SEC_NONE = 0,
@@ -881,6 +883,7 @@ int pvr_laguna_request_signed_firmware(struct pvr_device *pvr_dev)
 		 parsed.abi_version, le16_to_cpu(parsed.ddk.major),
 		 le16_to_cpu(parsed.ddk.minor), le32_to_cpu(parsed.ddk.build));
 	if (parsed.bvnc != pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id) ||
+	    parsed.abi_version != PVR_LAGUNA_HOST_FW_ABI ||
 	    le16_to_cpu(parsed.ddk.major) != 25 || le16_to_cpu(parsed.ddk.minor) != 3 ||
 	    le32_to_cpu(parsed.ddk.build) != 6908880) {
 		drm_err(drm_dev, "Laguna preflight: image outside host FWIF 25.3@6908880\n");
