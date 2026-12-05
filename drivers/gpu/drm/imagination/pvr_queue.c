@@ -76,8 +76,12 @@ static int get_ctx_state_size(struct pvr_device *pvr_dev, enum drm_pvr_job_type 
 {
 	switch (type) {
 	case DRM_PVR_JOB_TYPE_GEOMETRY:
+		if (pvr_dev->laguna)
+			return sizeof(struct pvr_laguna_fwif_geomctx_state);
 		return sizeof(struct rogue_fwif_geom_ctx_state);
 	case DRM_PVR_JOB_TYPE_FRAGMENT:
+		if (pvr_dev->laguna)
+			return sizeof(struct pvr_laguna_fwif_fragctx_state);
 		return get_frag_ctx_state_size(pvr_dev);
 	case DRM_PVR_JOB_TYPE_COMPUTE:
 		if (pvr_dev->laguna)
@@ -1317,7 +1321,8 @@ static void reg_state_init(void *cpu_ptr, void *priv)
 {
 	struct pvr_queue *queue = priv;
 
-	if (queue->type == DRM_PVR_JOB_TYPE_GEOMETRY) {
+	/* Laguna starts with zeroed DCE suspend registers. */
+	if (queue->type == DRM_PVR_JOB_TYPE_GEOMETRY && !queue->ctx->pvr_dev->laguna) {
 		struct rogue_fwif_geom_ctx_state *geom_ctx_state_fw = cpu_ptr;
 
 		geom_ctx_state_fw->geom_core[0].geom_reg_vdm_call_stack_pointer_init =

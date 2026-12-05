@@ -109,12 +109,15 @@ static int init_render_fw_objs(struct pvr_context *ctx,
 
 	if (ctx->pvr_dev->laguna) {
 		struct rogue_fwif_geom_registers_caswitch regs = { 0 };
+		int err;
 
-		return process_static_context_state(ctx->pvr_dev,
-						    &pvr_static_render_context_state_stream,
-						    args->static_context_state,
-						    args->static_context_state_len,
-						    &regs);
+		err = process_static_context_state(ctx->pvr_dev, &pvr_static_render_context_state_stream,
+						   args->static_context_state,
+						   args->static_context_state_len, &regs);
+		if (err)
+			return err;
+
+		return pvr_laguna_set_render_cswitch_regs(ctx->pvr_dev, fw_ctx_map, &regs);
 	}
 
 	static_rendercontext_state = &fw_render_context->static_render_context_state;
