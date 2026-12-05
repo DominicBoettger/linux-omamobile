@@ -629,11 +629,21 @@ pvr_free_list_reconstruct(struct pvr_device *pvr_dev, u32 freelist_id)
 
 	/* Reset the state of any associated HWRTs. */
 	list_for_each_entry(hwrt_data, &free_list->hwrt_list, freelist_node) {
-		struct rogue_fwif_hwrtdata *hwrt_fw_data = pvr_fw_object_vmap(hwrt_data->fw_obj);
+		void *ptr = pvr_fw_object_vmap(hwrt_data->fw_obj);
 
-		if (!WARN_ON(IS_ERR(hwrt_fw_data))) {
-			hwrt_fw_data->state = ROGUE_FWIF_RTDATA_STATE_HWR;
-			hwrt_fw_data->hwrt_data_flags &= ~HWRTDATA_HAS_LAST_GEOM;
+		if (WARN_ON(IS_ERR(ptr)))
+			continue;
+
+		if (pvr_dev->laguna) {
+			struct pvr_laguna_fwif_hwrtdata *fw = ptr;
+
+			fw->state = ROGUE_FWIF_RTDATA_STATE_HWR;
+			fw->flags &= ~HWRTDATA_HAS_LAST_GEOM;
+		} else {
+			struct rogue_fwif_hwrtdata *fw = ptr;
+
+			fw->state = ROGUE_FWIF_RTDATA_STATE_HWR;
+			fw->hwrt_data_flags &= ~HWRTDATA_HAS_LAST_GEOM;
 		}
 
 		pvr_fw_object_vunmap(hwrt_data->fw_obj);

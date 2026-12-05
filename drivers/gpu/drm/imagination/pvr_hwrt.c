@@ -3,6 +3,7 @@
 
 #include "pvr_free_list.h"
 #include "pvr_hwrt.h"
+#include "pvr_laguna_fwif.h"
 #include "pvr_gem.h"
 #include "pvr_rogue_cr_defs_client.h"
 #include "pvr_rogue_fwif.h"
@@ -86,7 +87,8 @@ hwrt_fini_kernel_structure(struct pvr_hwrt_dataset *hwrt)
 static void
 hwrt_fini_common_fw_structure(struct pvr_hwrt_dataset *hwrt)
 {
-	pvr_fw_object_destroy(hwrt->common_fw_obj);
+	if (hwrt->common_fw_obj)
+		pvr_fw_object_destroy(hwrt->common_fw_obj);
 }
 
 static int
@@ -235,6 +237,10 @@ hwrt_init_common_fw_structure(struct pvr_file *pvr_file,
 	struct pvr_rt_mtile_info info;
 	int err;
 
+	/* Laguna sends render registers in the job and has no shared HWRT object. */
+	if (pvr_dev->laguna)
+		return 0;
+
 	err = PVR_FEATURE_VALUE(pvr_dev, tile_size_x, &info.tile_size_x);
 	if (WARN_ON(err))
 		return err;
@@ -350,6 +356,24 @@ hwrt_fw_data_init(void *cpu_ptr, void *priv)
 	memcpy(cpu_ptr, &hwrt_data->data, sizeof(hwrt_data->data));
 }
 
+/* The DRM arguments carry the PM render-state slice in macrotile_array_dev_addr. */
+static void
+laguna_hwrt_fw_data_init(void *cpu_ptr, void *priv)
+{
+	const struct pvr_hwrt_data *hwrt = priv;
+	const struct rogue_fwif_hwrtdata *data = &hwrt->data;
+	struct pvr_laguna_fwif_hwrtdata *fw = cpu_ptr;
+
+	memset(fw, 0, sizeof(*fw));
+	fw->pm_render_state = data->macrotile_array_dev_addr;
+	fw->tail_ptrs = data->tail_ptrs_dev_addr;
+	fw->flags = PVR_LAGUNA_HWRT_UNUSED;
+	memcpy(fw->freelists, data->freelists_fw_addr, sizeof(fw->freelists));
+	fw->rta.max_rts = data->rta_ctl.max_rts;
+	fw->rta.valid_render_targets = data->rta_ctl.valid_render_targets_fw_addr;
+	fw->rta.partial_renders = data->rta_ctl.rta_num_partial_renders_fw_addr;
+}
+
 static int
 hwrt_data_init_fw_structure(struct pvr_file *pvr_file,
 			    struct pvr_hwrt_dataset *hwrt,
@@ -362,8 +386,9 @@ hwrt_data_init_fw_structure(struct pvr_file *pvr_file,
 	struct rogue_fwif_rta_ctl *rta_ctl;
 	int err;
 
-	pvr_fw_object_get_fw_addr(hwrt->common_fw_obj,
-				  &hwrt_data->data.hwrt_data_common_fw_addr);
+	if (hwrt->common_fw_obj)
+		pvr_fw_object_get_fw_addr(hwrt->common_fw_obj,
+					  &hwrt_data->data.hwrt_data_common_fw_addr);
 
 	for (int free_list_i = 0; free_list_i < ARRAY_SIZE(hwrt->free_lists); free_list_i++) {
 		pvr_fw_object_get_fw_addr(hwrt->free_lists[free_list_i]->fw_obj,
@@ -404,9 +429,14 @@ hwrt_data_init_fw_structure(struct pvr_file *pvr_file,
 					  &rta_ctl->rta_num_partial_renders_fw_addr);
 	}
 
-	err = pvr_fw_object_create(pvr_dev, sizeof(struct rogue_fwif_hwrtdata),
-				   PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
-				   hwrt_fw_data_init, hwrt_data, &hwrt_data->fw_obj);
+	if (pvr_dev->laguna)
+		err = pvr_fw_object_create(pvr_dev, sizeof(struct pvr_laguna_fwif_hwrtdata),
+					   PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
+					   laguna_hwrt_fw_data_init, hwrt_data, &hwrt_data->fw_obj);
+	else
+		err = pvr_fw_object_create(pvr_dev, sizeof(struct rogue_fwif_hwrtdata),
+					   PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
+					   hwrt_fw_data_init, hwrt_data, &hwrt_data->fw_obj);
 	if (err)
 		goto err_put_raa_obj;
 
@@ -486,6 +516,7 @@ pvr_hwrt_dataset_create(struct pvr_file *pvr_file,
 err_fini_data_structures:
 	while (--i >= 0)
 		hwrt_data_fini_fw_structure(hwrt, i);
+	hwrt_fini_common_fw_structure(hwrt);
 
 err_fini_kernel_structure:
 	hwrt_fini_kernel_structure(hwrt);
