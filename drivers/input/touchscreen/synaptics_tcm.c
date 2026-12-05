@@ -28,6 +28,9 @@
  * that this driver interprets for each report.
  */
 
+#if IS_ENABLED(CONFIG_DRM_PANEL) && IS_REACHABLE(CONFIG_DRM)
+#include <drm/drm_panel.h>
+#endif
 #include <linux/bits.h>
 #include <linux/completion.h>
 #include <linux/crc-itu-t.h>
@@ -157,12 +160,26 @@ struct tcm_ts {
 	struct spi_device *spi;
 	struct input_dev *input;
 	struct gpio_desc *reset_gpio;
+	struct regulator *avdd;
+	struct regulator *vdd;
 	struct touchscreen_properties prop;
 
+	/* Serialises power state transitions across open/close, blank, PM. */
+	struct mutex pwr_lock;
 	/* Serialises bus transfers (the IRQ thread and command writers). */
 	struct mutex io_lock;
 	/* One command in flight at a time. */
 	struct mutex cmd_lock;
+
+#if IS_ENABLED(CONFIG_DRM_PANEL) && IS_REACHABLE(CONFIG_DRM)
+	struct drm_panel_follower panel_follower;
+#endif
+	bool probe_done;
+	bool powered;
+	bool irq_enabled;
+	bool input_open;
+	bool panel_off;
+	bool wake_armed;
 
 	struct completion cmd_done;
 	struct completion identify_done;
@@ -945,6 +962,156 @@ static void tcm_activate_touch(struct tcm_ts *ts, bool log_info)
 		dev_warn(dev, "unexpected touch scan mode %#04x\n", scan_after);
 }
 
+static int tcm_enable_rails_locked(struct tcm_ts *ts)
+{
+	int error;
+
+	/* Keep the analog rail ahead of the digital rail, as at cold startup. */
+	error = regulator_enable(ts->avdd);
+	if (error)
+		return error;
+
+	error = regulator_enable(ts->vdd);
+	if (error) {
+		regulator_disable(ts->avdd);
+		return error;
+	}
+
+	msleep(ts->power_delay_ms);
+	return 0;
+}
+
+static void tcm_disable_rails_locked(struct tcm_ts *ts)
+{
+	gpiod_set_value_cansleep(ts->reset_gpio, 1);
+	regulator_disable(ts->vdd);
+	regulator_disable(ts->avdd);
+}
+
+static void tcm_power_off_locked(struct tcm_ts *ts)
+{
+	if (!ts->powered)
+		return;
+
+	if (ts->irq_enabled) {
+		disable_irq(ts->spi->irq);
+		ts->irq_enabled = false;
+	}
+
+	tcm_disable_rails_locked(ts);
+	ts->powered = false;
+}
+
+static int tcm_power_on_locked(struct tcm_ts *ts)
+{
+	int error;
+
+	if (ts->powered)
+		return 0;
+
+	error = tcm_enable_rails_locked(ts);
+	if (error)
+		return error;
+
+	if (!ts->irq_enabled) {
+		enable_irq(ts->spi->irq);
+		ts->irq_enabled = true;
+	}
+	ts->powered = true;
+
+	error = tcm_reset_and_identify(ts);
+	if (error) {
+		dev_err(&ts->spi->dev, "failed to re-identify on power on: %d\n",
+			error);
+		tcm_power_off_locked(ts);
+		return error;
+	}
+
+	tcm_activate_touch(ts, false);
+	return 0;
+}
+
+static int tcm_update_power_locked(struct tcm_ts *ts)
+{
+	bool want_power;
+
+	if (!ts->probe_done)
+		return 0;
+
+	want_power = ts->input_open && !ts->panel_off;
+	if (want_power)
+		return tcm_power_on_locked(ts);
+
+	tcm_power_off_locked(ts);
+	return 0;
+}
+
+static int tcm_input_open(struct input_dev *input)
+{
+	struct tcm_ts *ts = input_get_drvdata(input);
+	int error;
+
+	mutex_lock(&ts->pwr_lock);
+	ts->input_open = true;
+	error = tcm_update_power_locked(ts);
+	mutex_unlock(&ts->pwr_lock);
+	return error;
+}
+
+static void tcm_input_close(struct input_dev *input)
+{
+	struct tcm_ts *ts = input_get_drvdata(input);
+
+	mutex_lock(&ts->pwr_lock);
+	ts->input_open = false;
+	tcm_update_power_locked(ts);
+	mutex_unlock(&ts->pwr_lock);
+}
+
+#if IS_ENABLED(CONFIG_DRM_PANEL) && IS_REACHABLE(CONFIG_DRM)
+static int tcm_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct tcm_ts *ts = container_of(follower, struct tcm_ts,
+					 panel_follower);
+	int error;
+
+	mutex_lock(&ts->pwr_lock);
+	ts->panel_off = false;
+	error = tcm_update_power_locked(ts);
+	mutex_unlock(&ts->pwr_lock);
+	return error;
+}
+
+static int tcm_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct tcm_ts *ts = container_of(follower, struct tcm_ts,
+					 panel_follower);
+
+	mutex_lock(&ts->pwr_lock);
+	ts->panel_off = true;
+	tcm_update_power_locked(ts);
+	mutex_unlock(&ts->pwr_lock);
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs tcm_panel_follower_funcs = {
+	.panel_prepared = tcm_panel_prepared,
+	.panel_unpreparing = tcm_panel_unpreparing,
+};
+#endif
+
+static void tcm_power_cleanup(void *data)
+{
+	struct tcm_ts *ts = data;
+
+	mutex_lock(&ts->pwr_lock);
+	if (ts->powered) {
+		tcm_disable_rails_locked(ts);
+		ts->powered = false;
+	}
+	mutex_unlock(&ts->pwr_lock);
+}
+
 static int tcm_input_init(struct tcm_ts *ts)
 {
 	struct device *dev = &ts->spi->dev;
@@ -961,6 +1128,9 @@ static int tcm_input_init(struct tcm_ts *ts)
 	input->id.bustype = BUS_SPI;
 	input->id.vendor = 0x06cb;
 	input->id.version = le32_to_cpu(ts->id.build_id) & 0xffff;
+	input->open = tcm_input_open;
+	input->close = tcm_input_close;
+	input_set_drvdata(input, ts);
 
 	input_set_abs_params(input, ABS_MT_POSITION_X, 0, ts->max_x, 0, 0);
 	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, ts->max_y, 0, 0);
@@ -1019,6 +1189,7 @@ static int tcm_probe(struct spi_device *spi)
 		device_property_read_u32(dev, "synaptics,reset-delay-ms",
 					 &ts->reset_delay_ms);
 
+	mutex_init(&ts->pwr_lock);
 	mutex_init(&ts->io_lock);
 	mutex_init(&ts->cmd_lock);
 	init_completion(&ts->cmd_done);
@@ -1042,14 +1213,23 @@ static int tcm_probe(struct spi_device *spi)
 		return dev_err_probe(dev, PTR_ERR(ts->reset_gpio),
 				     "failed to get reset GPIO\n");
 
-	/* Keep the analog rail ahead of the digital rail, as at cold startup. */
-	error = devm_regulator_get_enable(dev, "avdd");
+	ts->avdd = devm_regulator_get(dev, "avdd");
+	if (IS_ERR(ts->avdd))
+		return dev_err_probe(dev, PTR_ERR(ts->avdd),
+				     "failed to get analog supply\n");
+	ts->vdd = devm_regulator_get(dev, "vdd");
+	if (IS_ERR(ts->vdd))
+		return dev_err_probe(dev, PTR_ERR(ts->vdd),
+				     "failed to get digital supply\n");
+
+	error = devm_add_action_or_reset(dev, tcm_power_cleanup, ts);
 	if (error)
-		return dev_err_probe(dev, error, "failed to enable analog supply\n");
-	error = devm_regulator_get_enable(dev, "vdd");
+		return error;
+
+	error = tcm_enable_rails_locked(ts);
 	if (error)
-		return dev_err_probe(dev, error, "failed to enable digital supply\n");
-	msleep(ts->power_delay_ms);
+		return dev_err_probe(dev, error, "failed to enable touch supplies\n");
+	ts->powered = true;
 
 	if (spi->irq <= 0)
 		return dev_err_probe(dev, -EINVAL, "missing touch interrupt\n");
@@ -1061,6 +1241,7 @@ static int tcm_probe(struct spi_device *spi)
 		return dev_err_probe(dev, error, "failed to request IRQ\n");
 
 	enable_irq(spi->irq);
+	ts->irq_enabled = true;
 
 	error = tcm_reset_and_identify(ts);
 	if (error)
@@ -1088,6 +1269,16 @@ static int tcm_probe(struct spi_device *spi)
 		 ts->max_x + 1, ts->max_y + 1, ts->max_objects,
 		 ts->report_cfg_len);
 
+#if IS_ENABLED(CONFIG_DRM_PANEL) && IS_REACHABLE(CONFIG_DRM)
+	if (drm_is_panel_follower(dev)) {
+		ts->panel_follower.funcs = &tcm_panel_follower_funcs;
+		error = devm_drm_panel_add_follower(dev, &ts->panel_follower);
+		if (error)
+			return dev_err_probe(dev, error,
+					     "failed to register panel follower\n");
+	}
+#endif
+
 	/*
 	 * Touch reports that arrive before the input device exists are
 	 * dropped by tcm_read_message().
@@ -1097,6 +1288,11 @@ static int tcm_probe(struct spi_device *spi)
 		return dev_err_probe(dev, error, "failed to register input\n");
 
 	tcm_activate_touch(ts, true);
+
+	mutex_lock(&ts->pwr_lock);
+	ts->probe_done = true;
+	tcm_update_power_locked(ts);
+	mutex_unlock(&ts->pwr_lock);
 
 	return 0;
 }
@@ -1116,8 +1312,10 @@ static int tcm_suspend(struct device *dev)
 	struct tcm_ts *ts = dev_get_drvdata(dev);
 	int irq = ts->spi->irq;
 
-	if (!device_may_wakeup(dev)) {
-		disable_irq(irq);
+	mutex_lock(&ts->pwr_lock);
+	if (!device_may_wakeup(dev) || !ts->powered) {
+		tcm_power_off_locked(ts);
+		mutex_unlock(&ts->pwr_lock);
 		return 0;
 	}
 
@@ -1126,6 +1324,9 @@ static int tcm_suspend(struct device *dev)
 	synchronize_irq(irq);
 	if (enable_irq_wake(irq))
 		dev_warn(dev, "could not arm the touch interrupt for wakeup\n");
+	else
+		ts->wake_armed = true;
+	mutex_unlock(&ts->pwr_lock);
 	return 0;
 }
 
@@ -1134,13 +1335,17 @@ static int tcm_resume(struct device *dev)
 	struct tcm_ts *ts = dev_get_drvdata(dev);
 	int irq = ts->spi->irq;
 
+	mutex_lock(&ts->pwr_lock);
 	if (!READ_ONCE(ts->suspended)) {
-		enable_irq(irq);
-		tcm_activate_touch(ts, false);
+		tcm_update_power_locked(ts);
+		mutex_unlock(&ts->pwr_lock);
 		return 0;
 	}
 
-	disable_irq_wake(irq);
+	if (ts->wake_armed) {
+		disable_irq_wake(irq);
+		ts->wake_armed = false;
+	}
 	/* The IRQ thread can't be in its deferral once this returns. */
 	synchronize_irq(irq);
 	WRITE_ONCE(ts->suspended, false);
@@ -1150,6 +1355,8 @@ static int tcm_resume(struct device *dev)
 		enable_irq(irq);
 	}
 	tcm_activate_touch(ts, false);
+	tcm_update_power_locked(ts);
+	mutex_unlock(&ts->pwr_lock);
 	return 0;
 }
 

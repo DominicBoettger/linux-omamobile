@@ -425,9 +425,10 @@ static u8 lga_aoc_parse_ep_index(const char *svc_name)
 	return 0;
 }
 
-static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
-			     u16 cmd_id, void *cmd_buf, size_t cmd_len,
-			     void *rsp_buf, size_t rsp_len)
+static int lga_aoc_audio_cmd_flags(struct lga_aoc_audio *audio, bool is_input,
+				   u16 cmd_id, void *cmd_buf, size_t cmd_len,
+				   void *rsp_buf, size_t rsp_len,
+				   bool allow_intr)
 {
 	struct lga_aoc_audio_hdr *hdr = cmd_buf;
 	struct lga_aoc_service_info *ctrl;
@@ -490,13 +491,29 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 	ret = lga_aoc_ipc_write_timeout(audio->aoc_dev, ctrl->index,
 					cmd_buf, cmd_len,
 					msecs_to_jiffies(LGA_AOC_AUDIO_TX_TIMEOUT_MS));
+	if ((ret == -ERESTARTSYS || ret == -EINTR) && !allow_intr) {
+		unsigned long tx_deadline = jiffies + msecs_to_jiffies(500);
+
+		while (lga_aoc_is_online(audio->aoc_dev) &&
+		       time_before(jiffies, tx_deadline)) {
+			ret = lga_aoc_ipc_write(audio->aoc_dev, ctrl->index,
+						cmd_buf, cmd_len);
+			if (ret != -ENOSPC)
+				break;
+			schedule_timeout_uninterruptible(msecs_to_jiffies(2));
+		}
+		if (ret == -ENOSPC)
+			ret = -ETIMEDOUT;
+	}
 	if (ret < 0) {
-		dev_warn(audio->dev, "cmd tx [%s] id=%u failed: %zd\n",
-			 ctrl->name, cmd_id, ret);
+		dev_warn_ratelimited(audio->dev, "cmd tx [%s] id=%u failed: %zd\n",
+				     ctrl->name, cmd_id, ret);
 		goto out_unlock;
 	}
 
-	deadline = jiffies + msecs_to_jiffies(LGA_AOC_AUDIO_CMD_TIMEOUT_MS);
+	deadline = jiffies + msecs_to_jiffies(allow_intr ?
+					      LGA_AOC_AUDIO_CMD_TIMEOUT_MS :
+					      500U);
 	for (;;) {
 		struct lga_aoc_audio_hdr *rhdr;
 		long rem = deadline - jiffies;
@@ -504,8 +521,9 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		s16 reply;
 
 		if (rem <= 0) {
-			dev_warn(audio->dev, "cmd rx [%s] id=%u timed out\n",
-				 ctrl->name, cmd_id);
+			dev_warn_ratelimited(audio->dev,
+					     "cmd rx [%s] id=%u timed out\n",
+					     ctrl->name, cmd_id);
 			ret = -ETIMEDOUT;
 			goto out_unlock;
 		}
@@ -513,20 +531,40 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		ret = lga_aoc_ipc_read_timeout(audio->aoc_dev, ctrl->index,
 					       rx_buf, LGA_AOC_AUDIO_RSP_MAX,
 					       rem);
+		if ((ret == -ERESTARTSYS || ret == -EINTR) && !allow_intr) {
+			/*
+			 * Teardown/stop commands must still reach AoC and
+			 * consume their ACK even when the owning process has a
+			 * pending SIGKILL (e.g. OOM), otherwise AoC DSP state
+			 * leaks active and subsequent prepares fail with -121.
+			 */
+			while (lga_aoc_is_online(audio->aoc_dev) &&
+			       time_before(jiffies, deadline)) {
+				ret = lga_aoc_ipc_read(audio->aoc_dev,
+						       ctrl->index, rx_buf,
+						       LGA_AOC_AUDIO_RSP_MAX);
+				if (ret != -EAGAIN)
+					break;
+				schedule_timeout_uninterruptible(msecs_to_jiffies(2));
+			}
+			if (ret == -EAGAIN)
+				ret = lga_aoc_is_online(audio->aoc_dev) ?
+				      -ETIMEDOUT : -ENODEV;
+		}
 		if (ret < 0) {
 			if (ret != -EINTR)
-				dev_warn(audio->dev,
-					 "cmd rx [%s] id=%u failed: %zd\n",
-					 ctrl->name, cmd_id, ret);
+				dev_warn_ratelimited(audio->dev,
+						     "cmd rx [%s] id=%u failed: %zd\n",
+						     ctrl->name, cmd_id, ret);
 			goto out_unlock;
 		}
 
 		if (ret == 4) {
 			u32 err_word = get_unaligned_le32(rx_buf);
 
-			dev_warn(audio->dev,
-				 "cmd rx [%s] id=%u short err=%#x\n",
-				 ctrl->name, cmd_id, err_word);
+			dev_warn_ratelimited(audio->dev,
+					     "cmd rx [%s] id=%u short err=%#x\n",
+					     ctrl->name, cmd_id, err_word);
 			ret = -EREMOTEIO;
 			goto out_unlock;
 		}
@@ -578,6 +616,22 @@ out_unlock:
 	return ret;
 }
 
+static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
+			     u16 cmd_id, void *cmd_buf, size_t cmd_len,
+			     void *rsp_buf, size_t rsp_len)
+{
+	return lga_aoc_audio_cmd_flags(audio, is_input, cmd_id, cmd_buf,
+				       cmd_len, rsp_buf, rsp_len, true);
+}
+
+static int lga_aoc_audio_cmd_nosig(struct lga_aoc_audio *audio, bool is_input,
+				   u16 cmd_id, void *cmd_buf, size_t cmd_len,
+				   void *rsp_buf, size_t rsp_len)
+{
+	return lga_aoc_audio_cmd_flags(audio, is_input, cmd_id, cmd_buf,
+				       cmd_len, rsp_buf, rsp_len, false);
+}
+
 static int lga_aoc_set_volume_hw(struct lga_aoc_audio *audio, u8 ep_idx,
 				 u8 sink, u32 volume)
 {
@@ -610,8 +664,8 @@ static int lga_aoc_set_mic_power(struct lga_aoc_audio *audio, u8 mic_mask,
 			continue;
 
 		cmd.mic_index = i;
-		rc = lga_aoc_audio_cmd(audio, true, cmd_id, &cmd, sizeof(cmd),
-				       NULL, 0);
+		rc = lga_aoc_audio_cmd_flags(audio, true, cmd_id,
+					     &cmd, sizeof(cmd), NULL, 0, on);
 		if (rc < 0 && !ret)
 			ret = rc;
 	}
@@ -631,8 +685,8 @@ static void lga_aoc_playback_teardown(struct lga_aoc_stream *st)
 			.on = 0,
 		};
 
-		lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SOURCE,
-				  &src_cmd, sizeof(src_cmd), NULL, 0);
+		lga_aoc_audio_cmd_nosig(audio, false, LGA_AOC_CMD_OUT_SOURCE,
+					&src_cmd, sizeof(src_cmd), NULL, 0);
 		st->active_in_aoc = false;
 	}
 
@@ -658,10 +712,10 @@ static void lga_aoc_playback_teardown(struct lga_aoc_stream *st)
 			.timestamping = 0,
 		};
 
-		lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_BIND2,
-				  &bind_cmd, sizeof(bind_cmd), NULL, 0);
-		lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SINK2,
-				  &sink_cmd, sizeof(sink_cmd), NULL, 0);
+		lga_aoc_audio_cmd_nosig(audio, false, LGA_AOC_CMD_OUT_BIND2,
+					&bind_cmd, sizeof(bind_cmd), NULL, 0);
+		lga_aoc_audio_cmd_nosig(audio, false, LGA_AOC_CMD_OUT_SINK2,
+					&sink_cmd, sizeof(sink_cmd), NULL, 0);
 	}
 }
 
@@ -672,8 +726,8 @@ static void lga_aoc_capture_teardown(struct lga_aoc_stream *st)
 	if (st->active_in_aoc) {
 		struct lga_aoc_audio_hdr stop_cmd = { };
 
-		lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_AP_STOP,
-				  &stop_cmd, sizeof(stop_cmd), NULL, 0);
+		lga_aoc_audio_cmd_nosig(audio, true, LGA_AOC_CMD_IN_AP_STOP,
+					&stop_cmd, sizeof(stop_cmd), NULL, 0);
 		st->active_in_aoc = false;
 	}
 
@@ -826,6 +880,20 @@ static int lga_aoc_capture_setup(struct lga_aoc_stream *st,
 
 	ret = lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_MIC_SET_PARAMS,
 				&params_cmd, sizeof(params_cmd), NULL, 0);
+	if (ret == -EREMOTEIO) {
+		struct lga_aoc_audio_hdr stop_cmd = { };
+
+		/*
+		 * Recover if AoC still had an active capture pipeline left
+		 * behind by an interrupted teardown.
+		 */
+		lga_aoc_audio_cmd_nosig(audio, true, LGA_AOC_CMD_IN_AP_STOP,
+					&stop_cmd, sizeof(stop_cmd), NULL, 0);
+		ret = lga_aoc_audio_cmd(audio, true,
+					LGA_AOC_CMD_IN_MIC_SET_PARAMS,
+					&params_cmd, sizeof(params_cmd),
+					NULL, 0);
+	}
 	if (ret < 0) {
 		if (st->powered_mics) {
 			lga_aoc_set_mic_power(audio, st->powered_mics, false);
@@ -1149,6 +1217,7 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		st->active_in_aoc = true;
 		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 			struct lga_aoc_cmd_out_source src_cmd = {
 				.source = st->ep_idx,
@@ -1182,10 +1251,12 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 							NULL, 0);
 			}
 		}
-		if (ret < 0)
+		if (ret < 0) {
+			if (ret == -EREMOTEIO)
+				st->active_in_aoc = false;
 			return ret;
+		}
 
-		st->active_in_aoc = true;
 		atomic_set(&st->running, 1);
 		wake_up(&st->pump_wq);
 		return 0;
@@ -1206,17 +1277,18 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 					.on = 0,
 				};
 
-				lga_aoc_audio_cmd(audio, false,
-						  LGA_AOC_CMD_OUT_SOURCE,
-						  &src_cmd, sizeof(src_cmd),
-						  NULL, 0);
+				lga_aoc_audio_cmd_nosig(audio, false,
+							LGA_AOC_CMD_OUT_SOURCE,
+							&src_cmd, sizeof(src_cmd),
+							NULL, 0);
 			} else {
 				struct lga_aoc_audio_hdr stop_cmd = { };
 
-				lga_aoc_audio_cmd(audio, true,
-						  LGA_AOC_CMD_IN_AP_STOP,
-						  &stop_cmd, sizeof(stop_cmd),
-						  NULL, 0);
+				lga_aoc_audio_cmd_nosig(audio, true,
+							LGA_AOC_CMD_IN_AP_STOP,
+							&stop_cmd,
+							sizeof(stop_cmd),
+							NULL, 0);
 			}
 			st->active_in_aoc = false;
 		}
@@ -1626,6 +1698,7 @@ static struct platform_driver lga_aoc_audio_pdrv = {
 	.probe = lga_aoc_audio_probe,
 	.driver = {
 		.name = LGA_AOC_AUDIO_DRV_NAME,
+		.pm = &snd_soc_pm_ops,
 	},
 };
 

@@ -14,6 +14,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
+#include <linux/irq.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -147,9 +148,12 @@ struct google_lga_pcie {
 	bool cfg_powered;
 	bool is_link_up;
 	bool msi_irqs_enabled;
+	bool host_inited;
 	bool cpl_irq_enabled;
 	bool link_down_irq_enabled;
 	bool pwrctrl_created;
+	bool suspending;
+	bool child_ops_overridden;
 	unsigned long recovery_flags;
 	int cpl_timeout_irq;
 	int link_down_irq;
@@ -292,17 +296,20 @@ static void google_lga_pcie_set_msi_irqs(struct google_lga_pcie *lga, bool enabl
 	unsigned int num_ctrls;
 	unsigned int i;
 
-	if (!lga->on_demand || lga->msi_irqs_enabled == enable)
+	if (lga->msi_irqs_enabled == enable)
 		return;
 
 	num_ctrls = pp->num_vectors / MAX_MSI_IRQS_PER_CTRL;
 	for (i = 0; i < num_ctrls && i < MAX_MSI_CTRLS; i++) {
 		if (pp->msi_irq[i] <= 0)
 			continue;
-		if (enable)
+		if (enable) {
+			irq_set_irqchip_state(pp->msi_irq[i],
+					      IRQCHIP_STATE_PENDING, false);
 			enable_irq(pp->msi_irq[i]);
-		else
+		} else {
 			disable_irq(pp->msi_irq[i]);
+		}
 	}
 	lga->msi_irqs_enabled = enable;
 }
@@ -651,14 +658,24 @@ static irqreturn_t google_lga_pcie_link_down_isr(int irq, void *data)
 	unsigned long flags;
 	u32 val;
 
-	atomic_inc(&lga->link_down_cnt);
-
 	if (!lga->on_demand) {
+		spin_lock_irqsave(&lga->state_lock, flags);
+		if (!lga->powered_on ||
+		    (readl(lga->sii + LGA_PCIE_SII_RST_STS) &
+		     LGA_PCIE_SII_SMLH_REQ_RST_NOT)) {
+			spin_unlock_irqrestore(&lga->state_lock, flags);
+			return IRQ_NONE;
+		}
+		spin_unlock_irqrestore(&lga->state_lock, flags);
+
+		atomic_inc(&lga->link_down_cnt);
 		dev_warn_ratelimited(lga->pci.dev,
 				     "PCIe link down event (%d)\n",
 				     atomic_read(&lga->link_down_cnt));
 		return IRQ_HANDLED;
 	}
+
+	atomic_inc(&lga->link_down_cnt);
 
 	spin_lock_irqsave(&lga->state_lock, flags);
 	if (!lga->is_link_up || !lga->powered_on) {
@@ -708,27 +725,32 @@ static int google_lga_pcie_host_init(struct dw_pcie_rp *pp)
 	if (lga->perstn_gpio)
 		gpiod_set_value_cansleep(lga->perstn_gpio, 1);
 
-	if (!lga->on_demand) {
+	if (!lga->on_demand && !lga->pwrctrl_created) {
 		ret = pci_pwrctrl_create_devices(dev);
 		if (ret)
 			return ret;
 		lga->pwrctrl_created = true;
+	}
 
-		if (!pp->skip_pwrctrl_off) {
-			ret = pci_pwrctrl_power_on_devices(dev);
-			if (ret)
-				goto err_pwrctrl_destroy;
-		}
+	if (lga->pwrctrl_created && !pp->skip_pwrctrl_off) {
+		ret = pci_pwrctrl_power_on_devices(dev);
+		if (ret)
+			goto err_pwrctrl_destroy;
 	}
 
 	ret = google_lga_pcie_power_up_hw(lga);
 	if (ret)
 		goto err_pwrctrl_off;
 
-	if (lga->on_demand && !pp->ecam_enabled) {
-		lga->orig_root_ops = pp->bridge->ops;
-		lga->orig_child_ops = pp->bridge->child_ops;
-		pp->bridge->ops = &google_lga_pcie_pci_ops;
+	if (!pp->ecam_enabled) {
+		if (!lga->orig_root_ops) {
+			lga->orig_root_ops = pp->bridge->ops;
+			lga->orig_child_ops = pp->bridge->child_ops;
+			pp->bridge->ops = &google_lga_pcie_pci_ops;
+		} else if (lga->orig_child_ops) {
+			/* Keep dw_child_pcie_ops exposed so dw_pcie_setup_rc() programs iATU. */
+			pp->bridge->child_ops = lga->orig_child_ops;
+		}
 	}
 
 	return 0;
@@ -737,11 +759,27 @@ err_pwrctrl_off:
 	if (lga->pwrctrl_created && !pp->skip_pwrctrl_off)
 		pci_pwrctrl_power_off_devices(dev);
 err_pwrctrl_destroy:
-	if (lga->pwrctrl_created && ret != -EPROBE_DEFER) {
+	if (lga->pwrctrl_created && !lga->suspending &&
+	    !lga->pci.suspended && ret != -EPROBE_DEFER) {
 		pci_pwrctrl_destroy_devices(dev);
 		lga->pwrctrl_created = false;
 	}
 	return ret;
+}
+
+static void google_lga_pcie_clear_rc_pme_poll(struct google_lga_pcie *lga)
+{
+	struct pci_dev *rc_dev;
+
+	if (lga->on_demand || !lga->pci.pp.bridge || !lga->pci.pp.bridge->bus)
+		return;
+
+	rc_dev = pci_get_slot(lga->pci.pp.bridge->bus, 0);
+	if (rc_dev) {
+		/* Root port has no OF PME IRQ; avoid 1s config-poll wakeups while cfg_powered=false. */
+		rc_dev->pme_poll = false;
+		pci_dev_put(rc_dev);
+	}
 }
 
 static void google_lga_pcie_host_post_init(struct dw_pcie_rp *pp)
@@ -749,20 +787,42 @@ static void google_lga_pcie_host_post_init(struct dw_pcie_rp *pp)
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
 	struct google_lga_pcie *lga = to_google_lga_pcie(pci);
 
-	if (lga->on_demand) {
-		if (!pp->ecam_enabled && lga->orig_child_ops) {
+	if (!pp->ecam_enabled && lga->orig_child_ops) {
+		if (!lga->child_ops_overridden) {
 			pci_lock_rescan_remove();
 			pp->bridge->child_ops = &google_lga_pcie_pci_ops;
 			if (pp->bridge->bus)
 				google_lga_pcie_override_child_bus_ops(pp->bridge->bus);
 			pci_unlock_rescan_remove();
+			lga->child_ops_overridden = true;
+		} else {
+			pp->bridge->child_ops = &google_lga_pcie_pci_ops;
 		}
+	}
+
+	if (lga->on_demand) {
 		lga->msi_irqs_enabled = true;
 		return;
 	}
 
+	if (!lga->host_inited) {
+		unsigned int num_ctrls = pp->num_vectors / MAX_MSI_IRQS_PER_CTRL;
+		unsigned int i;
+
+		for (i = 0; i < num_ctrls && i < MAX_MSI_CTRLS; i++) {
+			if (pp->msi_irq[i] > 0)
+				irq_set_status_flags(pp->msi_irq[i],
+						     IRQ_DISABLE_UNLAZY);
+		}
+		lga->msi_irqs_enabled = true;
+		lga->host_inited = true;
+	} else {
+		google_lga_pcie_set_msi_irqs(lga, true);
+	}
+
 	google_lga_pcie_set_auto_gate(lga, true);
 	google_lga_pcie_set_err_irqs(lga, true);
+	google_lga_pcie_clear_rc_pme_poll(lga);
 }
 
 static void google_lga_pcie_host_deinit(struct dw_pcie_rp *pp)
@@ -779,8 +839,10 @@ static void google_lga_pcie_host_deinit(struct dw_pcie_rp *pp)
 	if (lga->pwrctrl_created) {
 		if (!pp->skip_pwrctrl_off)
 			pci_pwrctrl_power_off_devices(dev);
-		pci_pwrctrl_destroy_devices(dev);
-		lga->pwrctrl_created = false;
+		if (!lga->suspending && !lga->pci.suspended) {
+			pci_pwrctrl_destroy_devices(dev);
+			lga->pwrctrl_created = false;
+		}
 	}
 }
 
@@ -1365,10 +1427,20 @@ static const struct dw_pcie_ops google_lga_pcie_ops = {
 	.stop_link = google_lga_pcie_stop_link,
 };
 
+static void google_lga_pcie_pme_turn_off(struct dw_pcie_rp *pp)
+{
+	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+	struct google_lga_pcie *lga = to_google_lga_pcie(pci);
+
+	google_lga_pcie_set_err_irqs(lga, false);
+	google_lga_pcie_send_pme_turn_off(lga);
+}
+
 static const struct dw_pcie_host_ops google_lga_pcie_host_ops = {
 	.init = google_lga_pcie_host_init,
 	.post_init = google_lga_pcie_host_post_init,
 	.deinit = google_lga_pcie_host_deinit,
+	.pme_turn_off = google_lga_pcie_pme_turn_off,
 };
 
 static int google_lga_pcie_request_irqs(struct platform_device *pdev,
@@ -1387,6 +1459,7 @@ static int google_lga_pcie_request_irqs(struct platform_device *pdev,
 		if (ret)
 			return dev_err_probe(dev, ret,
 					     "failed to request cpl_timeout irq\n");
+		irq_set_status_flags(lga->cpl_timeout_irq, IRQ_DISABLE_UNLAZY);
 	}
 
 	lga->link_down_irq = platform_get_irq_byname_optional(pdev, "link_down");
@@ -1399,6 +1472,7 @@ static int google_lga_pcie_request_irqs(struct platform_device *pdev,
 		if (ret)
 			return dev_err_probe(dev, ret,
 					     "failed to request link_down irq\n");
+		irq_set_status_flags(lga->link_down_irq, IRQ_DISABLE_UNLAZY);
 	}
 
 	return 0;
@@ -1475,6 +1549,8 @@ static void google_lga_pcie_parse_dt(struct device *dev,
 		device_property_read_bool(dev, "google,allow-suspend-in-linkup");
 	lga->on_demand = lga->allow_suspend_in_linkup ||
 			 !of_get_available_child_count(dev->of_node);
+	lga->pci.l1ss_support =
+		!device_property_read_bool(dev, "google,disable-l1ss");
 
 	lga->domain = of_get_pci_domain_nr(dev->of_node);
 	if (lga->domain < 0)
@@ -1550,6 +1626,12 @@ static int google_lga_pcie_probe(struct platform_device *pdev)
 		google_lga_pcie_set_msi_irqs(lga, false);
 		google_lga_pcie_power_down_hw(lga);
 		pm_runtime_put_sync(dev);
+	} else {
+		google_lga_pcie_clear_rc_pme_poll(lga);
+		pm_runtime_set_autosuspend_delay(dev, 200);
+		pm_runtime_use_autosuspend(dev);
+		pm_runtime_mark_last_busy(dev);
+		pm_runtime_put_autosuspend(dev);
 	}
 
 	return 0;
@@ -1568,24 +1650,98 @@ static void google_lga_pcie_remove(struct platform_device *pdev)
 	if (lga->on_demand && lga->is_link_up)
 		google_pcie_rc_poweroff(lga->domain);
 
-	if (lga->on_demand) {
-		/*
-		 * dw_pcie_host_deinit() runs stop_link() and deinit(); keep the
-		 * runtime PM reference active while tearing down the bridge.
-		 */
-		if (pm_runtime_resume_and_get(dev))
-			dev_warn(dev, "failed to runtime-resume during remove\n");
-		dw_pcie_host_deinit(&lga->pci.pp);
-		kfree(lga->saved_state);
-		pm_runtime_put_sync(dev);
-		pm_runtime_disable(dev);
-		return;
-	}
+	/*
+	 * dw_pcie_host_deinit() accesses controller registers and tears down
+	 * the link; ensure the runtime PM reference and HSIO PD are active.
+	 */
+	if (pm_runtime_resume_and_get(dev))
+		dev_warn(dev, "failed to runtime-resume during remove\n");
+
+	if (!lga->on_demand)
+		pm_runtime_dont_use_autosuspend(dev);
 
 	dw_pcie_host_deinit(&lga->pci.pp);
+	kfree(lga->saved_state);
 	pm_runtime_put_sync(dev);
 	pm_runtime_disable(dev);
 }
+
+static int google_lga_pcie_dw_suspend(struct google_lga_pcie *lga)
+{
+	int ret;
+
+	lga->suspending = true;
+	ret = dw_pcie_suspend_noirq(&lga->pci);
+	lga->suspending = false;
+	return ret;
+}
+
+static int google_lga_pcie_runtime_suspend(struct device *dev)
+{
+	struct google_lga_pcie *lga = dev_get_drvdata(dev);
+	int ret;
+
+	if (lga->on_demand)
+		return 0;
+
+	google_lga_pcie_clear_rc_pme_poll(lga);
+
+	ret = google_lga_pcie_dw_suspend(lga);
+	if (ret)
+		return ret;
+
+	/* Never let genpd gate HSIO-S off while an endpoint still holds D0. */
+	if (!lga->pci.suspended)
+		return -EBUSY;
+
+	return 0;
+}
+
+static int google_lga_pcie_runtime_resume(struct device *dev)
+{
+	struct google_lga_pcie *lga = dev_get_drvdata(dev);
+
+	if (lga->on_demand)
+		return 0;
+
+	return dw_pcie_resume_noirq(&lga->pci);
+}
+
+static int google_lga_pcie_suspend_noirq(struct device *dev)
+{
+	struct google_lga_pcie *lga = dev_get_drvdata(dev);
+	int ret;
+
+	if (lga->on_demand || pm_runtime_suspended(dev))
+		return 0;
+
+	ret = google_lga_pcie_dw_suspend(lga);
+	if (ret)
+		return ret;
+
+	/* Never let genpd gate HSIO-S off while an endpoint still holds D0. */
+	if (!lga->pci.suspended)
+		return -EBUSY;
+
+	return 0;
+}
+
+static int google_lga_pcie_resume_noirq(struct device *dev)
+{
+	struct google_lga_pcie *lga = dev_get_drvdata(dev);
+
+	if (lga->on_demand || pm_runtime_suspended(dev))
+		return 0;
+
+	return dw_pcie_resume_noirq(&lga->pci);
+}
+
+static const struct dev_pm_ops google_lga_pcie_pm_ops = {
+	RUNTIME_PM_OPS(google_lga_pcie_runtime_suspend,
+		       google_lga_pcie_runtime_resume, NULL)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(google_lga_pcie_suspend_noirq,
+				  google_lga_pcie_resume_noirq)
+};
 
 static const struct of_device_id google_lga_pcie_of_match[] = {
 	{ .compatible = "google,lga-pcie" },
@@ -1599,6 +1755,7 @@ static struct platform_driver google_lga_pcie_driver = {
 	.driver = {
 		.name = "google-lga-pcie",
 		.of_match_table = google_lga_pcie_of_match,
+		.pm = pm_ptr(&google_lga_pcie_pm_ops),
 	},
 };
 module_platform_driver(google_lga_pcie_driver);

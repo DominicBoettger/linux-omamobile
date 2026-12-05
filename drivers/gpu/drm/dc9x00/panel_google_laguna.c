@@ -14,9 +14,12 @@
 #include <drm/drm_panel.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/list.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
 #include <video/mipi_display.h>
 
 #include "dc9x00_internal.h"
@@ -63,10 +66,24 @@ struct laguna_panel {
 	struct regulator *vci;
 	struct regulator *vddi;
 	struct regulator *vddd;
+	struct list_head list;
 	bool prepared;
 	bool rails_enabled;
 	bool initialized;
 };
+
+/*
+ * Retain cold_init panel rails briefly across fast fold handoffs (where one
+ * panel unprepares right before the other prepares), then power down all
+ * inactive cold_init panels once full screen-off persists past this window.
+ */
+#define LAGUNA_IDLE_POWER_DOWN_MS	500U
+
+static DEFINE_MUTEX(laguna_panel_lock);
+static LIST_HEAD(laguna_panel_list);
+static void laguna_idle_power_down_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(laguna_idle_power_down_work,
+			    laguna_idle_power_down_fn);
 
 static inline struct laguna_panel *to_laguna_panel(struct drm_panel *panel)
 {
@@ -512,6 +529,37 @@ static void laguna_panel_power_down(struct laguna_panel *ctx)
 	laguna_panel_disable_rails(ctx);
 }
 
+static bool laguna_any_panel_prepared_locked(void)
+{
+	struct laguna_panel *entry;
+
+	list_for_each_entry(entry, &laguna_panel_list, list) {
+		if (entry->prepared)
+			return true;
+	}
+
+	return false;
+}
+
+static void laguna_idle_power_down_fn(struct work_struct *work)
+{
+	struct laguna_panel *entry;
+
+	mutex_lock(&laguna_panel_lock);
+	if (laguna_any_panel_prepared_locked())
+		goto out_unlock;
+
+	list_for_each_entry(entry, &laguna_panel_list, list) {
+		if (!entry->desc->cold_init || entry->prepared ||
+		    !entry->rails_enabled)
+			continue;
+		laguna_panel_power_down(entry);
+	}
+
+out_unlock:
+	mutex_unlock(&laguna_panel_lock);
+}
+
 static int laguna_panel_cold_prepare(struct laguna_panel *ctx)
 {
 	int ret;
@@ -541,10 +589,13 @@ static int laguna_panel_prepare(struct drm_panel *panel)
 	struct laguna_panel *ctx = to_laguna_panel(panel);
 	struct mipi_dsi_device *dsi = ctx->dsi;
 	bool do_reset;
-	int ret;
+	int ret = 0;
+
+	mutex_lock(&laguna_panel_lock);
+	cancel_delayed_work(&laguna_idle_power_down_work);
 
 	if (ctx->prepared)
-		return 0;
+		goto out_unlock;
 
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
@@ -552,7 +603,7 @@ static int laguna_panel_prepare(struct drm_panel *panel)
 		do_reset = panel_full_reset;
 		ret = laguna_panel_enable_rails(ctx, do_reset);
 		if (ret)
-			return ret;
+			goto out_unlock;
 
 		if (do_reset)
 			laguna_panel_pulse_reset(ctx);
@@ -562,7 +613,7 @@ static int laguna_panel_prepare(struct drm_panel *panel)
 
 		laguna_panel_handoff_prepare(ctx);
 		ctx->prepared = true;
-		return 0;
+		goto out_unlock;
 	}
 
 	do_reset = panel_full_reset || !ctx->initialized || !ctx->rails_enabled;
@@ -573,7 +624,7 @@ static int laguna_panel_prepare(struct drm_panel *panel)
 		ret = laguna_panel_warm_prepare(ctx);
 		if (!ret) {
 			ctx->prepared = true;
-			return 0;
+			goto out_unlock;
 		}
 
 		dev_warn(&dsi->dev,
@@ -584,11 +635,12 @@ static int laguna_panel_prepare(struct drm_panel *panel)
 	}
 
 	ret = laguna_panel_cold_prepare(ctx);
-	if (ret < 0)
-		return ret;
+	if (!ret)
+		ctx->prepared = true;
 
-	ctx->prepared = true;
-	return 0;
+out_unlock:
+	mutex_unlock(&laguna_panel_lock);
+	return ret;
 }
 
 static int laguna_panel_enable(struct drm_panel *panel)
@@ -632,13 +684,20 @@ static int laguna_panel_disable(struct drm_panel *panel)
 static int laguna_panel_unprepare(struct drm_panel *panel)
 {
 	struct laguna_panel *ctx = to_laguna_panel(panel);
+	static const u8 tear_off_cmd[] = { MIPI_DCS_SET_TEAR_OFF };
 	bool do_reset;
 	int ret;
 
+	mutex_lock(&laguna_panel_lock);
 	if (!ctx->prepared)
-		return 0;
+		goto out_unlock;
 
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	ret = laguna_panel_dcs_send(ctx->dsi, tear_off_cmd,
+				    sizeof(tear_off_cmd));
+	if (ret < 0)
+		dev_dbg(&ctx->dsi->dev, "SET_TEAR_OFF returned %d\n", ret);
+
 	ret = mipi_dsi_dcs_enter_sleep_mode(ctx->dsi);
 	if (ret < 0) {
 		dev_warn(&ctx->dsi->dev, "SLPIN returned %d\n", ret);
@@ -646,17 +705,23 @@ static int laguna_panel_unprepare(struct drm_panel *panel)
 	}
 	msleep(120);
 
+	ctx->prepared = false;
+
 	/*
-	 * Keep panel rails powered in MIPI SLPIN sleep across DPMS/idle and
-	 * fold switches once initialized (or for handoff-only panels such as
-	 * google-mtea), only cutting rails on panel_full_reset, error, or
-	 * driver removal.
+	 * Keep handoff-only panels (e.g. google-mtea) powered in SLPIN unless
+	 * full reset was requested. For cold_init panels (rgeb/rgea), cut rails
+	 * immediately on error/full_reset, or schedule delayed power-down once
+	 * all panels are off so fast fold handoffs still keep warm rails.
 	 */
 	do_reset = panel_full_reset || (ctx->desc->cold_init && !ctx->initialized);
 	if (do_reset)
 		laguna_panel_power_down(ctx);
+	else if (ctx->desc->cold_init && !laguna_any_panel_prepared_locked())
+		mod_delayed_work(system_wq, &laguna_idle_power_down_work,
+				 msecs_to_jiffies(LAGUNA_IDLE_POWER_DOWN_MS));
 
-	ctx->prepared = false;
+out_unlock:
+	mutex_unlock(&laguna_panel_lock);
 	return 0;
 }
 
@@ -998,6 +1063,7 @@ static int laguna_panel_probe(struct mipi_dsi_device *dsi)
 	ctx->desc = desc;
 	ctx->dsc = desc->dsc;
 	ctx->panel.prepare_prev_first = true;
+	INIT_LIST_HEAD(&ctx->list);
 
 	ctx->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_ASIS);
 	if (IS_ERR(ctx->reset_gpio))
@@ -1022,11 +1088,18 @@ static int laguna_panel_probe(struct mipi_dsi_device *dsi)
 	dsi->dsc = &ctx->dsc;
 
 	mipi_dsi_set_drvdata(dsi, ctx);
+	mutex_lock(&laguna_panel_lock);
+	list_add_tail(&ctx->list, &laguna_panel_list);
+	mutex_unlock(&laguna_panel_lock);
+
 	drm_panel_add(&ctx->panel);
 
 	ret = mipi_dsi_attach(dsi);
 	if (ret < 0) {
 		drm_panel_remove(&ctx->panel);
+		mutex_lock(&laguna_panel_lock);
+		list_del_init(&ctx->list);
+		mutex_unlock(&laguna_panel_lock);
 		return ret;
 	}
 
@@ -1036,10 +1109,19 @@ static int laguna_panel_probe(struct mipi_dsi_device *dsi)
 static void laguna_panel_remove(struct mipi_dsi_device *dsi)
 {
 	struct laguna_panel *ctx = mipi_dsi_get_drvdata(dsi);
+	bool empty;
 
 	mipi_dsi_detach(dsi);
 	drm_panel_remove(&ctx->panel);
+
+	mutex_lock(&laguna_panel_lock);
+	list_del_init(&ctx->list);
+	empty = list_empty(&laguna_panel_list);
 	laguna_panel_disable_rails(ctx);
+	mutex_unlock(&laguna_panel_lock);
+
+	if (empty)
+		cancel_delayed_work_sync(&laguna_idle_power_down_work);
 }
 
 static const struct of_device_id laguna_panel_of_match[] = {

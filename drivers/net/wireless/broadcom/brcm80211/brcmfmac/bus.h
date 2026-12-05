@@ -309,6 +309,8 @@ static inline void brcmf_bus_remove(struct brcmf_bus *bus)
  */
 
 /* Receive frame for delivery to OS.  Callee disposes of rxp. */
+#include <linux/pm_runtime.h>
+
 void brcmf_rx_frame(struct device *dev, struct sk_buff *rxp, bool handle_event,
 		    bool inirq);
 /* Receive async event packet from firmware. Callee disposes of rxp. */
@@ -326,6 +328,27 @@ void brcmf_dev_reset(struct device *dev);
 void brcmf_dev_coredump(struct device *dev);
 /* Indication that firmware has halted or crashed */
 void brcmf_fw_crashed(struct device *dev);
+bool brcmf_bus_request_reset(struct brcmf_bus *bus);
+
+static inline bool brcmf_pm_runtime_suspended(struct device *dev)
+{
+	return dev && pm_runtime_enabled(dev) && pm_runtime_suspended(dev);
+}
+
+static inline int brcmf_pm_runtime_get(struct device *dev)
+{
+	if (!dev || !pm_runtime_enabled(dev))
+		return 0;
+	return pm_runtime_resume_and_get(dev);
+}
+
+static inline void brcmf_pm_runtime_put(struct device *dev)
+{
+	if (!dev || !pm_runtime_enabled(dev))
+		return;
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+}
 
 /* Configure the "global" bus state used by upper layers */
 void brcmf_bus_change_state(struct brcmf_bus *bus, enum brcmf_bus_state state);

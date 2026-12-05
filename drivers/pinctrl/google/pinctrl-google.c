@@ -43,6 +43,7 @@ struct google_pinctrl_irq_map {
 	bool shared_gia;
 	bool client_enabled;
 	bool wakeup;
+	bool suspended_masked;
 };
 
 struct google_pinctrl {
@@ -1280,6 +1281,23 @@ int google_pinctrl_probe(struct platform_device *pdev,
 }
 EXPORT_SYMBOL_GPL(google_pinctrl_probe);
 
+static bool google_gpio_irq_is_unmasked(struct google_pinctrl *gctl, unsigned int pad)
+{
+	unsigned long flags;
+	u32 imr;
+
+	if (google_csr_get(gctl) < 0)
+		return false;
+
+	raw_spin_lock_irqsave(&gctl->lock, flags);
+	imr = google_pad_read(gctl, pad, GOOGLE_REG_IMR);
+	raw_spin_unlock_irqrestore(&gctl->lock, flags);
+
+	google_csr_put(gctl);
+
+	return !!(imr & GOOGLE_IXR_IRQ_BIT);
+}
+
 static void google_wake_irq_mask_update(struct google_pinctrl *gctl, bool unmask)
 {
 	int i;
@@ -1288,9 +1306,19 @@ static void google_wake_irq_mask_update(struct google_pinctrl *gctl, bool unmask
 		return;
 
 	for (i = 0; i < gctl->num_irqs; i++) {
-		if (!gctl->irq_map[i].wakeup &&
-		    google_pad_valid(gctl, gctl->irq_map[i].pad))
-			google_gpio_irq_mask_pad(gctl, gctl->irq_map[i].pad, unmask);
+		struct google_pinctrl_irq_map *map = &gctl->irq_map[i];
+
+		if (map->wakeup || !google_pad_valid(gctl, map->pad))
+			continue;
+
+		if (!unmask) {
+			map->suspended_masked = google_gpio_irq_is_unmasked(gctl, map->pad);
+			if (map->suspended_masked)
+				google_gpio_irq_mask_pad(gctl, map->pad, false);
+		} else if (map->suspended_masked) {
+			map->suspended_masked = false;
+			google_gpio_irq_mask_pad(gctl, map->pad, true);
+		}
 	}
 }
 

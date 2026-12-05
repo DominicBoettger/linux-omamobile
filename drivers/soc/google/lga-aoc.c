@@ -229,6 +229,7 @@ struct lga_aoc_mbox_slot {
 	struct lga_aoc *aoc;
 	struct mbox_client client;
 	struct mbox_chan *chan;
+	wait_queue_head_t rx_wq;
 	unsigned int index;
 	atomic_t rx_count;
 	atomic_t tx_count;
@@ -493,7 +494,32 @@ static void lga_aoc_mbox_rx_cb(struct mbox_client *cl, void *mssg)
 		dev_warn(aoc->dev, "AoC coredump mailbox %u signalled\n",
 			 slot->index);
 
+	wake_up_all(&slot->rx_wq);
+}
+
+static wait_queue_head_t *lga_aoc_service_rx_wq(struct lga_aoc *aoc,
+						  u32 service_idx)
+{
+	u32 mbox_idx = U32_MAX;
+
+	mutex_lock(&aoc->lock);
+	if (aoc->online && aoc->services && service_idx < aoc->num_services)
+		mbox_idx = aoc->services[service_idx].mbox_index;
+	mutex_unlock(&aoc->lock);
+
+	if (mbox_idx < aoc->num_mboxes)
+		return &aoc->mboxes[mbox_idx].rx_wq;
+
+	return &aoc->ipc_wq;
+}
+
+static void lga_aoc_wake_all_waiters(struct lga_aoc *aoc)
+{
+	unsigned int i;
+
 	wake_up_all(&aoc->ipc_wq);
+	for (i = 0; i < aoc->num_mboxes; i++)
+		wake_up_all(&aoc->mboxes[i].rx_wq);
 }
 
 static int lga_aoc_core_pd_set(struct lga_aoc *aoc, bool enable)
@@ -1267,7 +1293,7 @@ static int lga_aoc_stop_locked(struct lga_aoc *aoc, bool *was_online,
 
 	*was_online = aoc->online;
 	aoc->online = false;
-	wake_up_all(&aoc->ipc_wq);
+	lga_aoc_wake_all_waiters(aoc);
 
 	if (aoc->dram && aoc->ipc_offset &&
 	    aoc->ipc_offset + sizeof(struct lga_aoc_control_block) <= aoc->dram_size) {
@@ -1523,7 +1549,7 @@ int lga_aoc_ipc_flush_tx(struct device *dev, u32 service_idx,
 			       -ETIMEDOUT : 0;
 
 		slice = min_t(long, rem, msecs_to_jiffies(20));
-		wait_event_timeout(aoc->ipc_wq,
+		wait_event_timeout(*lga_aoc_service_rx_wq(aoc, service_idx),
 				   !lga_aoc_is_online(dev) ||
 				   !lga_aoc_ipc_tx_pending(dev, service_idx),
 				   slice);
@@ -1655,7 +1681,8 @@ ssize_t lga_aoc_ipc_write_timeout(struct device *dev, u32 service_idx,
 		if (rem <= 0)
 			return -ETIMEDOUT;
 
-		wret = wait_event_interruptible_timeout(aoc->ipc_wq,
+		wret = wait_event_interruptible_timeout(*lga_aoc_service_rx_wq(aoc,
+									       service_idx),
 							!lga_aoc_is_online(dev) ||
 							lga_aoc_ipc_can_write_len(dev,
 										  service_idx,
@@ -1792,17 +1819,23 @@ ssize_t lga_aoc_ipc_read_timeout(struct device *dev, u32 service_idx,
 	for (;;) {
 		long rem = deadline - jiffies;
 		long wret;
+		bool is_kthread = !!(current->flags & PF_KTHREAD);
 
 		if (rem <= 0)
 			return -ETIMEDOUT;
 
-		wret = wait_event_interruptible_timeout(aoc->ipc_wq,
+		wret = wait_event_interruptible_timeout(*lga_aoc_service_rx_wq(aoc,
+									       service_idx),
+							(is_kthread &&
+							 kthread_should_stop()) ||
 							!lga_aoc_is_online(dev) ||
 							lga_aoc_ipc_can_read(dev,
 									     service_idx),
 							rem);
 		if (wret < 0)
 			return wret;
+		if (is_kthread && kthread_should_stop())
+			return -EINTR;
 		if (!lga_aoc_is_online(dev))
 			return -ENODEV;
 
@@ -1951,13 +1984,14 @@ static int lga_aoc_chan_demux_fn(void *data)
 
 		n = lga_aoc_ipc_read(aoc->dev, entry->svc_idx, buf, buf_size);
 		if (n == -EAGAIN) {
-			wait_event_interruptible_timeout(aoc->ipc_wq,
+			wait_event_interruptible_timeout(*lga_aoc_service_rx_wq(aoc,
+									       entry->svc_idx),
 							 kthread_should_stop() ||
 							 READ_ONCE(entry->dead) ||
 							 !lga_aoc_is_online(aoc->dev) ||
 							 lga_aoc_ipc_can_read(aoc->dev,
 									      entry->svc_idx),
-							 msecs_to_jiffies(250));
+							 msecs_to_jiffies(5000));
 			continue;
 		}
 		if (n < 0) {
@@ -2131,7 +2165,8 @@ static ssize_t lga_aoc_chardev_read_raw(struct file *file,
 		if (file->f_flags & O_NONBLOCK)
 			break;
 
-		ret = wait_event_interruptible(aoc->ipc_wq,
+		ret = wait_event_interruptible(*lga_aoc_service_rx_wq(aoc,
+								    entry->svc_idx),
 					       READ_ONCE(entry->dead) ||
 					       !lga_aoc_is_online(aoc->dev) ||
 					       lga_aoc_ipc_can_read(aoc->dev,
@@ -2311,6 +2346,8 @@ static __poll_t lga_aoc_chardev_poll(struct file *file, poll_table *wait)
 
 	if (entry->channelized)
 		poll_wait(file, &priv->read_wq, wait);
+	else
+		poll_wait(file, lga_aoc_service_rx_wq(aoc, entry->svc_idx), wait);
 	poll_wait(file, &aoc->ipc_wq, wait);
 
 	if (READ_ONCE(entry->dead) || !lga_aoc_is_online(aoc->dev))
@@ -2402,7 +2439,7 @@ static int lga_aoc_chardev_add_one(struct lga_aoc *aoc,
 	if (ret) {
 		if (entry->demux_task) {
 			WRITE_ONCE(entry->dead, true);
-			wake_up_all(&aoc->ipc_wq);
+			lga_aoc_wake_all_waiters(aoc);
 			kthread_stop(entry->demux_task);
 			entry->demux_task = NULL;
 		}
@@ -2512,7 +2549,7 @@ static void lga_aoc_unregister_chardevs(struct lga_aoc *aoc)
 		wake_up_interruptible(&client->read_wq);
 	mutex_unlock(&aoc->chan_clients_lock);
 
-	wake_up_all(&aoc->ipc_wq);
+	lga_aoc_wake_all_waiters(aoc);
 
 	list_for_each_entry_safe(entry, tmp, &dead_list, list) {
 		list_del(&entry->list);
@@ -2682,7 +2719,7 @@ static ssize_t lga_aoc_stop_write(struct file *file, const char __user *ubuf,
 	mutex_lock(&aoc->lock);
 	was_online = aoc->online;
 	aoc->online = false;
-	wake_up_all(&aoc->ipc_wq);
+	lga_aoc_wake_all_waiters(aoc);
 	mutex_unlock(&aoc->lock);
 
 	lga_aoc_unregister_chardevs(aoc);
@@ -3211,6 +3248,8 @@ static int lga_aoc_probe(struct platform_device *pdev)
 	mutex_init(&aoc->lifecycle_lock);
 	mutex_init(&aoc->lock);
 	init_waitqueue_head(&aoc->ipc_wq);
+	for (i = 0; i < LGA_AOC_MAX_MBOXES; i++)
+		init_waitqueue_head(&aoc->mboxes[i].rx_wq);
 	mutex_init(&aoc->chardev_lock);
 	INIT_LIST_HEAD(&aoc->chardevs);
 	mutex_init(&aoc->chan_clients_lock);
@@ -3365,7 +3404,7 @@ static void lga_aoc_remove(struct platform_device *pdev)
 	mutex_lock(&aoc->lock);
 	was_online = aoc->online;
 	aoc->online = false;
-	wake_up_all(&aoc->ipc_wq);
+	lga_aoc_wake_all_waiters(aoc);
 	mutex_unlock(&aoc->lock);
 
 	lga_aoc_unregister_chardevs(aoc);
