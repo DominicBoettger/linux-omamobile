@@ -9,6 +9,7 @@
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/platform_device.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
@@ -32,6 +33,8 @@ struct dw_spi_mmio {
 	struct clk     *pclk;
 	void           *priv;
 	struct reset_control *rstc;
+	struct pinctrl *pinctrl;
+	struct pinctrl_state *cli_state;
 	void (*platform_suspend)(struct dw_spi_mmio *dwsmmio);
 	int (*platform_resume)(struct dw_spi_mmio *dwsmmio);
 	u32 cs_delay;
@@ -389,10 +392,20 @@ static void dw_spi_google_set_cs(struct spi_device *spi, bool enable)
 	}
 }
 
+static int dw_spi_google_resume(struct dw_spi_mmio *dwsmmio)
+{
+	if (!clk_set_rate(dwsmmio->clk, GOOGLE_SPI_MAX_CLK_HZ))
+		dwsmmio->dws.max_freq = clk_get_rate(dwsmmio->clk);
+
+	return 0;
+}
+
 static int dw_spi_google_init(struct platform_device *pdev,
 			      struct dw_spi_mmio *dwsmmio)
 {
 	struct dw_spi *dws = &dwsmmio->dws;
+	struct pinctrl *pinctrl;
+	struct pinctrl_state *cli_state;
 
 	if (device_property_read_bool(&pdev->dev, "polling-busy-wait-mode"))
 		dws->irq = IRQ_NOTCONNECTED;
@@ -400,9 +413,19 @@ static int dw_spi_google_init(struct platform_device *pdev,
 	device_property_read_u32(&pdev->dev, "google,cs-clock-delay-us",
 				 &dwsmmio->cs_delay);
 
+	pinctrl = devm_pinctrl_get(&pdev->dev);
+	if (!IS_ERR(pinctrl)) {
+		cli_state = pinctrl_lookup_state(pinctrl, "cli");
+		if (!IS_ERR(cli_state)) {
+			dwsmmio->pinctrl = pinctrl;
+			dwsmmio->cli_state = cli_state;
+		}
+	}
+
 	if (!clk_set_rate(dwsmmio->clk, GOOGLE_SPI_MAX_CLK_HZ))
 		dws->max_freq = clk_get_rate(dwsmmio->clk);
 
+	dwsmmio->platform_resume = dw_spi_google_resume;
 	dws->set_cs = dw_spi_google_set_cs;
 	return 0;
 }
@@ -499,6 +522,9 @@ static int dw_spi_mmio_suspend(struct device *dev)
 	if (dwsmmio->platform_suspend)
 		dwsmmio->platform_suspend(dwsmmio);
 
+	if (dwsmmio->cli_state)
+		pinctrl_pm_select_sleep_state(dev);
+
 	reset_control_assert(dwsmmio->rstc);
 
 	clk_disable_unprepare(dwsmmio->pclk);
@@ -512,10 +538,28 @@ static int dw_spi_mmio_resume(struct device *dev)
 	struct dw_spi_mmio *dwsmmio = dev_get_drvdata(dev);
 	int ret;
 
-	clk_prepare_enable(dwsmmio->clk);
-	clk_prepare_enable(dwsmmio->pclk);
+	if (dwsmmio->cli_state) {
+		ret = pinctrl_select_state(dwsmmio->pinctrl, dwsmmio->cli_state);
+		if (ret)
+			return ret;
+	}
 
-	reset_control_deassert(dwsmmio->rstc);
+	ret = clk_prepare_enable(dwsmmio->clk);
+	if (ret)
+		return ret;
+
+	ret = clk_prepare_enable(dwsmmio->pclk);
+	if (ret) {
+		clk_disable_unprepare(dwsmmio->clk);
+		return ret;
+	}
+
+	ret = reset_control_deassert(dwsmmio->rstc);
+	if (ret) {
+		clk_disable_unprepare(dwsmmio->pclk);
+		clk_disable_unprepare(dwsmmio->clk);
+		return ret;
+	}
 
 	if (dwsmmio->platform_resume) {
 		ret = dwsmmio->platform_resume(dwsmmio);
@@ -528,7 +572,14 @@ static int dw_spi_mmio_resume(struct device *dev)
 		}
 	}
 
-	return dw_spi_resume_controller(&dwsmmio->dws);
+	ret = dw_spi_resume_controller(&dwsmmio->dws);
+	if (ret)
+		return ret;
+
+	if (dwsmmio->cli_state)
+		return pinctrl_pm_select_default_state(dev);
+
+	return 0;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(dw_spi_mmio_pm_ops,
