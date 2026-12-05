@@ -108,6 +108,10 @@ static int google_usb2_phy_init(struct phy *_phy)
 
 	guard(mutex)(&gphy->phy_mutex);
 
+	ret = clk_bulk_prepare_enable(inst->num_clks, inst->clks);
+	if (ret)
+		return ret;
+
 	regmap_read(gphy->usb_cfg_regmap, gphy->usb2_cfg_offset + USBCS_USB2PHY_CFG21_OFFSET, &reg);
 	reg &= ~USBCS_USB2PHY_CFG21_PHY_TX_DIG_BYPASS_SEL;
 	reg &= ~USBCS_USB2PHY_CFG21_REF_FREQ_SEL;
@@ -119,17 +123,13 @@ static int google_usb2_phy_init(struct phy *_phy)
 	reg |= FIELD_PREP(USBCS_USB2PHY_CFG19_PHY_CFG_PLL_FB_DIV, 368);
 	regmap_write(gphy->usb_cfg_regmap, gphy->usb2_cfg_offset + USBCS_USB2PHY_CFG19_OFFSET, reg);
 
-	set_vbus_valid(gphy);
-
-	ret = clk_bulk_prepare_enable(inst->num_clks, inst->clks);
-	if (ret)
-		return ret;
-
 	ret = reset_control_bulk_deassert(inst->num_rsts, inst->rsts);
 	if (ret) {
 		clk_bulk_disable_unprepare(inst->num_clks, inst->clks);
 		return ret;
 	}
+
+	set_vbus_valid(gphy);
 
 	regmap_read(gphy->usb_cfg_regmap, gphy->usb2_cfg_offset + USBCS_USB2PHY_CFG21_OFFSET, &reg);
 	reg |= USBCS_USB2PHY_CFG21_PHY_ENABLE;
