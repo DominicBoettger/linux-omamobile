@@ -23,6 +23,7 @@
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_of.h>
 #include <drm/drm_plane.h>
+#include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 #include <linux/atomic.h>
@@ -77,6 +78,8 @@ struct dc9x00_pipe {
 	atomic64_t irq_frm_done;
 	atomic64_t irq_underrun;
 	atomic64_t irq_te;
+	atomic64_t last_te_ns;
+	s64 previous_te_ns; /* Protected by intr_lock. */
 	atomic64_t watchdog_fires;
 	bool active;
 	bool frame_pending;
@@ -320,10 +323,17 @@ static irqreturn_t dc9x00_be_irq(int irq, void *data)
 {
 	struct dc9x00_drm *priv = data;
 	unsigned int i;
+	unsigned long flags;
 	u32 st0, ov0, st1, ov1;
 
-	if (!READ_ONCE(priv->active_mask))
+	/* All eight interrupt lines share these W1C registers. Claim a
+	 * snapshot once, even when two lines reach different CPUs together.
+	 */
+	spin_lock_irqsave(&priv->intr_lock, flags);
+	if (!priv->active_mask) {
+		spin_unlock_irqrestore(&priv->intr_lock, flags);
 		return IRQ_NONE;
+	}
 
 	st0 = readl(priv->base + DC9X00_BE_INTR_STATUS);
 	if (st0)
@@ -340,6 +350,21 @@ static irqreturn_t dc9x00_be_irq(int irq, void *data)
 	ov1 = readl(priv->base + DC9X00_BE_INTR_OVERFLOW1);
 	if (ov1)
 		writel(ov1, priv->base + DC9X00_BE_INTR_OVERFLOW1);
+
+	if (st0 || ov0 || st1 || ov1) {
+		s64 now = ktime_get_ns();
+
+		readl(priv->base + DC9X00_BE_INTR_STATUS);
+		for (i = 0; i < priv->num_pipes; i++) {
+			struct dc9x00_pipe *pipe = &priv->pipes[i];
+
+			if (!(st0 & DC9X00_BE_OUTPATH_TE_RISING(i)))
+				continue;
+			pipe->previous_te_ns = atomic64_read(&pipe->last_te_ns);
+			atomic64_set(&pipe->last_te_ns, now);
+		}
+	}
+	spin_unlock_irqrestore(&priv->intr_lock, flags);
 
 	if (!st0 && !ov0 && !st1 && !ov1)
 		return IRQ_NONE;
@@ -493,6 +518,28 @@ static const struct drm_plane_funcs dc9x00_plane_funcs = {
 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
 };
 
+static void dc9x00_program_te_counters(struct dc9x00_pipe *pipe,
+				       const struct drm_display_mode *mode)
+{
+	struct dc9x00_drm *priv = pipe->priv;
+	u32 te_fps, te_usec, sys_us, active_us, line_cycles, sys_cycles;
+	u32 h = mode->vdisplay;
+	u8 id = pipe->id;
+
+	laguna_panel_get_te_info(mode, &te_fps, &te_usec);
+	sys_us = USEC_PER_SEC / max_t(u32, 1, te_fps);
+	active_us = sys_us > te_usec ? sys_us - te_usec : sys_us;
+	line_cycles = mult_frac(active_us, 100 * 99, 100 * max_t(u32, 1, h));
+	writel((line_cycles & 0xffff) | ((h & 0xffff) << 16),
+	       priv->base + DC9X00_SH_OUTPUT_SCANOUT_COUNTER(id));
+	writel(0, priv->base + DC9X00_OUTPUT_SCANOUT_DELAY_COUNTER(id));
+
+	sys_cycles = mult_frac(sys_us, 100 * 90, 100 * max_t(u32, 1, h));
+	writel((sys_cycles & 0xffff) | ((h & 0xffff) << 16),
+	       priv->base + DC9X00_SH_OUTPUT_SYSTEM_COUNTER(id));
+	writel(200 * 100, priv->base + DC9X00_OUTPUT_SYS_DELAY_COUNTER(id));
+}
+
 static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 				      struct drm_atomic_commit *state)
 {
@@ -520,7 +567,7 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 	u32 vfp = mode->vsync_start - mode->vdisplay;
 	u32 vsa = mode->vsync_end - mode->vsync_start;
 	u32 vbp = mode->vtotal - mode->vsync_end;
-	u32 te_fps, te_usec, sys_us, active_us, line_cycles, sys_cycles, urgent;
+	u32 urgent;
 	u32 intr_bits, intr_en, iso;
 	unsigned long flags;
 	int ret;
@@ -617,18 +664,7 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 	       priv->base + DC9X00_SH_OUTPUT_IPI_FORMAT(id));
 	writel(DC9X00_IPI_DEPTH_BITS8, priv->base + DC9X00_SH_OUTPUT_IPI_DEPTH(id));
 
-	laguna_panel_get_te_info(mode, &te_fps, &te_usec);
-	sys_us = USEC_PER_SEC / max_t(u32, 1, te_fps);
-	active_us = sys_us > te_usec ? sys_us - te_usec : sys_us;
-	line_cycles = mult_frac(active_us, 100 * 99, 100 * max_t(u32, 1, h));
-	writel((line_cycles & 0xffff) | ((h & 0xffff) << 16),
-	       priv->base + DC9X00_SH_OUTPUT_SCANOUT_COUNTER(id));
-	writel(0, priv->base + DC9X00_OUTPUT_SCANOUT_DELAY_COUNTER(id));
-
-	sys_cycles = mult_frac(sys_us, 100 * 90, 100 * max_t(u32, 1, h));
-	writel((sys_cycles & 0xffff) | ((h & 0xffff) << 16),
-	       priv->base + DC9X00_SH_OUTPUT_SYSTEM_COUNTER(id));
-	writel(200 * 100, priv->base + DC9X00_OUTPUT_SYS_DELAY_COUNTER(id));
+	dc9x00_program_te_counters(pipe, mode);
 
 	urgent = readl(priv->base + DC9X00_SH_OUTPUT_URGENT_VALUE(id));
 	urgent = (urgent & ~DC9X00_URGENT_VALUE_MASK) |
@@ -835,25 +871,148 @@ static void dc9x00_prepare_active_pipe_clocks(struct drm_device *dev,
 	mutex_unlock(&priv->hw_lock);
 }
 
+/* Observe fresh TE edges. In particular, a second switch must not use a
+ * timestamp or pulse width left over from the previous refresh rate.
+ * Allow four periods per cadence check (about 100 ms combined for 60/120,
+ * plus jiffy rounding). A fallback then incurs the usual full modeset.
+ */
+static s64 dc9x00_wait_te_period(struct dc9x00_pipe *pipe, u32 hz)
+{
+	s64 seen = atomic64_read(&pipe->last_te_ns);
+	s64 period = div_u64(NSEC_PER_SEC, hz);
+	unsigned long timeout = usecs_to_jiffies(4 * USEC_PER_SEC / hz) + 1;
+	unsigned long flags;
+	int matched = 0;
+	int i;
+
+	for (i = 0; i < 6; i++) {
+		s64 edge, prev;
+
+		timeout = wait_event_timeout(*drm_crtc_vblank_waitqueue(&pipe->crtc),
+					     atomic64_read(&pipe->last_te_ns) != seen, timeout);
+		if (!timeout)
+			break;
+		spin_lock_irqsave(&pipe->priv->intr_lock, flags);
+		edge = atomic64_read(&pipe->last_te_ns);
+		prev = pipe->previous_te_ns;
+		spin_unlock_irqrestore(&pipe->priv->intr_lock, flags);
+
+		/* A descheduled reader can miss edges. Measure consecutive IRQs,
+		 * otherwise two 120 Hz periods could look like one at 60 Hz.
+		 */
+		if (prev != seen || abs(edge - prev - period) >= period / 10)
+			matched = 0;
+		else if (++matched == 2)
+			return edge;
+		seen = edge;
+	}
+	return 0;
+}
+
+static bool dc9x00_try_refresh_switch(struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *old, *new, *before = NULL, *after = NULL;
+	struct dc9x00_pipe *pipe = NULL;
+	struct drm_crtc *crtc;
+	s64 edge, deadline, delay, age;
+	const char *reason;
+	u32 hz, te_us;
+	int i, ret;
+
+	for_each_oldnew_crtc_in_state(state, crtc, old, new, i) {
+		if (!drm_atomic_crtc_needs_modeset(new))
+			continue;
+		if (pipe || !old->active || !new->active || !new->enable || !new->mode_changed ||
+		    new->active_changed || new->connectors_changed || new->color_mgmt_changed ||
+		    new->self_refresh_active || old->self_refresh_active ||
+		    new->connector_mask != old->connector_mask ||
+		    new->encoder_mask != old->encoder_mask)
+			return false;
+		pipe = pipe_from_crtc(crtc);
+		if (new->connector_mask != drm_connector_mask(pipe->connector) ||
+		    new->encoder_mask != drm_encoder_mask(&pipe->encoder))
+			return false;
+		before = old;
+		after = new;
+	}
+
+	if (!pipe || !READ_ONCE(pipe->active) ||
+	    !dw_dsi2h_can_switch_rate(pipe->bridge, &before->adjusted_mode, &after->adjusted_mode))
+		return false;
+
+	laguna_panel_get_te_info(&before->adjusted_mode, &hz, &te_us);
+	edge = dc9x00_wait_te_period(pipe, hz);
+	if (!edge || READ_ONCE(pipe->frame_pending)) {
+		reason = "old cadence or pending frame";
+		goto fallback;
+	}
+
+	/* Google's gs_panel_wait_for_cmd_tx_window uses TE-low, leaving
+	 * one millisecond before the next rising edge. The IRQ timestamp
+	 * bounds the reader's wake latency; the physical IRQ latency is unknown.
+	 */
+	deadline = edge + div_u64(NSEC_PER_SEC, hz) - NSEC_PER_MSEC;
+	age = ktime_us_delta(ktime_get(), edge);
+	if (age < 0 || age > te_us) {
+		reason = "late TE wake";
+		goto fallback;
+	}
+	delay = DIV_ROUND_UP(te_us * 105, 100) - age;
+	if (delay > 0)
+		usleep_range(delay, delay + 100);
+	if (ktime_get_ns() >= deadline || atomic64_read(&pipe->last_te_ns) != edge) {
+		reason = "missed TE window";
+		goto fallback;
+	}
+
+	ret = dw_dsi2h_switch_rate(pipe->bridge, &after->adjusted_mode, deadline);
+	if (ret || ktime_get_ns() >= deadline) {
+		reason = "DCS sequence failed or late";
+		goto fallback;
+	}
+	if (!dc9x00_wait_te_period(pipe, drm_mode_vrefresh(&after->adjusted_mode))) {
+		reason = "target TE cadence";
+		goto fallback;
+	}
+
+	mutex_lock(&pipe->priv->hw_lock);
+	dc9x00_program_te_counters(pipe, &after->adjusted_mode);
+	mutex_unlock(&pipe->priv->hw_lock);
+	drm_dbg_kms(state->dev, "pipe%u live refresh %u -> %u Hz\n", pipe->id, hz,
+		    drm_mode_vrefresh(&after->adjusted_mode));
+	return true;
+
+fallback:
+	dev_warn_ratelimited(pipe->priv->dev, "pipe%u live refresh fallback (%s)\n",
+			     pipe->id, reason);
+	return false;
+}
+
 static void dc9x00_atomic_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_device *dev = state->dev;
 
-	drm_atomic_helper_commit_modeset_disables(dev, state);
+	if (dc9x00_try_refresh_switch(state)) {
+		drm_atomic_helper_update_legacy_modeset_state(dev, state);
+		drm_atomic_helper_calc_timestamping_constants(state);
+		drm_atomic_helper_commit_crtc_set_mode(dev, state);
+	} else {
+		drm_atomic_helper_commit_modeset_disables(dev, state);
 
-	/*
-	 * Ensure enabling pipes have their DPU-to-DSI clock domain un-isolated
-	 * and output CSR clock active before DSI2H/panel pre_enable runs.
-	 */
-	dc9x00_prepare_active_pipe_clocks(dev, state);
+		/*
+		 * Ensure enabling pipes have their DPU-to-DSI clock domain un-isolated
+		 * and output CSR clock active before DSI2H/panel pre_enable runs.
+		 */
+		dc9x00_prepare_active_pipe_clocks(dev, state);
 
-	/*
-	 * Enable the DSI2H/CDPHY/panel chain before resetting BE and bringing
-	 * up DC9x00 Output, then commit planes after pipe->active is true.
-	 */
-	drm_atomic_helper_commit_encoder_bridge_pre_enable(dev, state);
-	drm_atomic_helper_commit_encoder_bridge_enable(dev, state);
-	drm_atomic_helper_commit_crtc_enable(dev, state);
+		/*
+		 * Enable the DSI2H/CDPHY/panel chain before resetting BE and bringing
+		 * up DC9x00 Output, then commit planes after pipe->active is true.
+		 */
+		drm_atomic_helper_commit_encoder_bridge_pre_enable(dev, state);
+		drm_atomic_helper_commit_encoder_bridge_enable(dev, state);
+		drm_atomic_helper_commit_crtc_enable(dev, state);
+	}
 
 	drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
 

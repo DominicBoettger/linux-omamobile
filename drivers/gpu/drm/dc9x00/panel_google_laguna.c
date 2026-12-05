@@ -746,6 +746,32 @@ void laguna_panel_set_target_mode(struct mipi_dsi_device *dsi,
 		ctx->target_hz = drm_mode_vrefresh(mode);
 }
 
+bool laguna_panel_can_switch_rate(struct mipi_dsi_device *dsi,
+				  const struct drm_display_mode *from,
+				  const struct drm_display_mode *to)
+{
+	struct laguna_panel *ctx = laguna_rango_panel(dsi);
+
+	return ctx && ctx->prepared && ctx->initialized && !panel_full_reset &&
+	       from->clock != to->clock && ctx->target_hz == drm_mode_vrefresh(from) &&
+	       laguna_panel_mode_supported(dsi, from) && laguna_panel_mode_supported(dsi, to);
+}
+
+int laguna_panel_switch_rate(struct mipi_dsi_device *dsi, const struct drm_display_mode *mode)
+{
+	struct laguna_panel *ctx = laguna_rango_panel(dsi);
+	int ret;
+
+	if (!ctx)
+		return -ENODEV;
+
+	ctx->target_hz = drm_mode_vrefresh(mode);
+	ret = laguna_panel_write_rate(ctx);
+	if (ret)
+		ctx->initialized = false; /* Cold prepare restores any partial DCS sequence. */
+	return ret;
+}
+
 static const struct drm_panel_funcs laguna_panel_funcs = {
 	.prepare = laguna_panel_prepare,
 	.enable = laguna_panel_enable,
