@@ -27,6 +27,10 @@ static const struct mfd_cell da9188_mfd_cells[] = {
 		.name = "da9188-vgpio",
 		.of_compatible = "google,da9188-vgpio",
 	},
+	{
+		.name = "da9188-rtc",
+		.of_compatible = "google,da9188-rtc",
+	},
 };
 
 static void da9188_mbox_release(void *data)
