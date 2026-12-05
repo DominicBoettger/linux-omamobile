@@ -13,6 +13,8 @@
 #ifndef PVR_LAGUNA_H
 #define PVR_LAGUNA_H
 
+#include <soc/google/lga_gpu_pf_state.h>
+
 #include "pvr_laguna_fwif.h"
 
 #include <drm/drm_mm.h>
@@ -173,6 +175,7 @@ struct pvr_laguna_data {
 	u32 fw_body_size;
 	u32 fw_abi_version;
 	struct pvr_laguna_fwif_opp_info opp_info;
+	struct lga_gpu_fw_voltages fw_voltages;
 	u32 fw_code_alloc_size;
 	u32 fw_data_alloc_size;
 	u32 fw_rodata_alloc_size;
