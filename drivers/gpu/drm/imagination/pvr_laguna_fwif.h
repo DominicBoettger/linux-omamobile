@@ -556,7 +556,6 @@ static_assert(offsetof(struct pvr_laguna_fwif_hwrinfobuf, dm_overrun_cnt) ==
 static_assert(offsetof(struct pvr_laguna_fwif_hwrinfobuf, dm_rejected_cnt) ==
 	      PVR_LAGUNA_HWRINFOBUF_REJECTED_OFF);
 
-/* DDK 25.3 Volcanic RGXFWIF_FREELIST (72 bytes, verified against RGXCreateFreeList). */
 /* RGXFWIF_HWRTDATA, lga/production in DDK 25.3 and 26.1. */
 struct pvr_laguna_fwif_hwrtdata {
 	u64 catalogues[10];
@@ -582,6 +581,7 @@ struct pvr_laguna_fwif_hwrtdata {
 	u64 cleanup_state __aligned(64);
 } __aligned(64);
 
+#define PVR_LAGUNA_HWRT_DISCARD_DUE_TO_HWR BIT(11)
 #define PVR_LAGUNA_HWRT_UNUSED BIT(12)
 
 static_assert(sizeof(struct pvr_laguna_fwif_hwrtdata) == 256);
@@ -594,6 +594,7 @@ static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, rta) == 0x78);
 static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, tail_ptrs) == 0x98);
 static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, cleanup_state) == 0xc0);
 
+/* DDK 25.3 Volcanic RGXFWIF_FREELIST (72 bytes, verified against RGXCreateFreeList). */
 struct pvr_laguna_fwif_freelist {
 	u64 freelist_dev_addr;
 	u64 current_dev_addr;
