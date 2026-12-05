@@ -241,6 +241,7 @@ struct pvr_laguna_data {
 	u64 last_cdm_stack_base;
 	u32 last_cdm_flags;
 
+	struct delayed_work freelist_work;
 	struct work_struct restart_work;
 	spinlock_t restart_lock; /* protects restart burst tracking */
 	unsigned long restart_window_jiffies;
