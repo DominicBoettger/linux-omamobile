@@ -594,30 +594,41 @@ static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, rta) == 0x78);
 static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, tail_ptrs) == 0x98);
 static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, cleanup_state) == 0xc0);
 
-/* DDK 25.3 Volcanic RGXFWIF_FREELIST (72 bytes, verified against RGXCreateFreeList). */
+/* RGXFWIF_FREELIST in the non-interactive Laguna production firmware. */
 struct pvr_laguna_fwif_freelist {
 	u64 freelist_dev_addr;
-	u64 current_dev_addr;
-	u64 current_stack_top;
+	u64 state_dev_addr;
+	u64 last_grow_dev_addr;
 	u32 max_pages;
 	u32 grow_pages;
 	u32 current_pages;
-	u32 allocated_page_count;
-	u32 freelist_id;
-	u32 allocated_mmu_page_count;
+	u32 pad_24;
+	u64 freelist_id;
 	u8 grow_pending;
 	u8 pad_31[3];
 	u32 ready_pages;
 	u32 freelist_flags;
-	u8 pm_global_pb;
+	u8 update_pending;
 	u8 pad_3d[3];
-	u64 cleanup_state;
+	u32 update_new_pages;
+	u32 update_new_ready_pages;
 } __aligned(8);
 static_assert(sizeof(struct pvr_laguna_fwif_freelist) == 72);
+static_assert(offsetof(struct pvr_laguna_fwif_freelist, state_dev_addr) == 0x08);
+static_assert(offsetof(struct pvr_laguna_fwif_freelist, last_grow_dev_addr) == 0x10);
 static_assert(offsetof(struct pvr_laguna_fwif_freelist, max_pages) == 0x18);
 static_assert(offsetof(struct pvr_laguna_fwif_freelist, freelist_id) == 0x28);
 static_assert(offsetof(struct pvr_laguna_fwif_freelist, ready_pages) == 0x34);
-static_assert(offsetof(struct pvr_laguna_fwif_freelist, cleanup_state) == 0x40);
+static_assert(offsetof(struct pvr_laguna_fwif_freelist, update_new_pages) == 0x40);
+
+struct pvr_laguna_pm_freelist_state {
+	u64 base_and_flags;
+	u32 stack_top;
+	u32 page_status;
+	u32 mmu_page_status;
+	u32 reserved[3];
+};
+static_assert(sizeof(struct pvr_laguna_pm_freelist_state) == 32);
 
 struct pvr_laguna_fwif_tracebuf {
 	u32 log_type;
@@ -677,16 +688,20 @@ struct pvr_laguna_fwif_fwccb_zsbuf {
 	u32 zs_buffer_id;
 } __aligned(8);
 
+/* Production FW reports device-wide freelist IDs, including the HWR epoch
+ * in reconstruction requests. Each command carries at most 12 IDs.
+ */
 struct pvr_laguna_fwif_fwccb_fl_grow {
-	u32 freelist_id;
-	u32 pad_04;
+	u64 freelist_id;
 } __aligned(8);
 
 struct pvr_laguna_fwif_fwccb_fl_reconstruct {
 	u32 freelist_count;
-	u32 pad_04;
-	u32 freelist_ids[24];
+	u32 hwr_counter;
+	u64 freelist_ids[12];
 } __aligned(8);
+static_assert(sizeof(struct pvr_laguna_fwif_fwccb_fl_reconstruct) == 104);
+static_assert(offsetof(struct pvr_laguna_fwif_fwccb_fl_reconstruct, freelist_ids) == 8);
 
 struct pvr_laguna_fwif_fwccb_ctx_reset {
 	u32 server_common_context_id;
