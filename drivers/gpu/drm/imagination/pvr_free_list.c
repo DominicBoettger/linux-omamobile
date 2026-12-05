@@ -201,6 +201,7 @@ free_list_write_pfns(struct pvr_free_list_node *node, u32 *dst)
 			break;
 	}
 	/* clang-format on */
+	WARN_ON_ONCE(num_pages);
 }
 
 /* The persistent mapping starts at obj_offset, including for a VM submap. */
@@ -362,7 +363,7 @@ pvr_free_list_grow_locked(struct pvr_free_list *free_list, u32 num_pages)
 	free_list_node->start_page = free_list->max_pages - free_list->current_pages - num_pages;
 	if (pvr_dev->laguna) {
 		/* The init callback fills the initial stack with the descriptor. */
-		if (!list_empty(&free_list->mem_block_list)) {
+		if (free_list->fw_obj) {
 			free_list_write_pfns(free_list_node, laguna_free_list_pfn_table(free_list) +
 							     free_list_node->start_page);
 			wmb();
