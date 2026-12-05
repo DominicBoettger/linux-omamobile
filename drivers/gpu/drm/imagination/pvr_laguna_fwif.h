@@ -36,6 +36,7 @@
 #define PVR_LAGUNA_KCCB_CMD_KICK		(101U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_KCCB_CMD_MMUCACHE		(102U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_KCCB_CMD_CLEANUP		(105U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
+#define PVR_LAGUNA_KCCB_CMD_FREELIST_GROW_UPDATE	(108U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_KCCB_CMD_HEALTH_CHECK	(111U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_KCCB_CMD_POW			(200U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 
@@ -666,6 +667,14 @@ struct pvr_laguna_kccb_cmd_cleanup {
 	u32 resource_fw_addr;
 };
 
+struct pvr_laguna_kccb_cmd_freelist_grow {
+	u32 freelist_fw_addr;
+	u32 delta_pages;
+	u32 new_pages;
+	u32 ready_pages;
+};
+static_assert(sizeof(struct pvr_laguna_kccb_cmd_freelist_grow) == 16);
+
 struct pvr_laguna_kccb_cmd_pow {
 	u32 pow_type;
 	u32 arg0;
@@ -680,6 +689,7 @@ struct pvr_laguna_fwif_kccb_cmd {
 		struct pvr_laguna_kccb_cmd_mmucache mmucache;
 		struct pvr_laguna_kccb_cmd_cleanup cleanup;
 		struct pvr_laguna_kccb_cmd_pow pow;
+		struct pvr_laguna_kccb_cmd_freelist_grow fl_grow;
 		u8 raw[104];
 	} data __aligned(8);
 } __aligned(8);
