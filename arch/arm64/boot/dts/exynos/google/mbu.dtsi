@@ -6,8 +6,8 @@
  * the accelerator, IOMMU and firmware-carveout fabric:
  * - SMMUv3 register windows halved from 0x40000 (256 KiB) to 0x20000
  *   (128 KiB); amb/disp/med/aurdsp controllers renamed or relocated, the
- *   Laguna inf_smmu removed, and MMU-700 TCU PMCG (SMMUv3 PMU) blocks added
- *   on amb, disp and med.
+ *   Laguna inf_smmu removed, and MMU-700 TCU (6) + TBU (28) PMCG
+ *   (arm,smmu-v3-pmcg) stubs added across all six SMMUv3 instances.
  * - EdgeTPU "santafe" (google,edgetpu-malibu): 5 register windows, 5 host
  *   stream IDs, 3 guest (VFIO) mailbox apertures and a split host/guest
  *   firmware carveout. gcip-dma-window and the IIF wait/signal tables are
@@ -148,15 +148,70 @@
 		 * SMMUv3 PMU driver accesses the counters through this second
 		 * reg entry. (+0x12000 is TBU PMCG page 1, relative to a TBU
 		 * base, not the TCU.) Page 1 lies beyond the 0x20000 (128 KiB)
-		 * TCU window described above. Keep this node and its disp/med
-		 * siblings disabled until hardware or a stock Malibu DTB
-		 * confirms that the SoC exposes the counter page at +0x22000,
-		 * together with the PMCG interrupt.
+		 * TCU window described above. Keep this node and its sibling
+		 * TCU/TBU PMCG nodes disabled until hardware or a stock Malibu
+		 * DTB confirms counter page 1 exposure together with interrupt
+		 * and power-domain routing.
 		 */
 		amb_smmu_pmcg: pmu@4192000 {
 			compatible = "arm,smmu-v3-pmcg";
 			reg = <0x0 0x04192000 0x0 0x1000>,
 			      <0x0 0x041b2000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		/*
+		 * MMU-700 TBU PMCGs for amb_smmu (TBU0..TBU6 at SMMU base +
+		 * 0x40000 + n * 0x20000): page 0 at TBU base + 0x02000, counter
+		 * page 1 at TBU base + 0x12000 (+0x10000 above page 0). Keep
+		 * disabled until page 1, IRQ and power-domain wiring is verified.
+		 */
+		amb_aoss_tbu_pmcg: pmu@41d2000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x041d2000 0x0 0x1000>,
+			      <0x0 0x041e2000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		amb_gsa_tbu_pmcg: pmu@41f2000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x041f2000 0x0 0x1000>,
+			      <0x0 0x04202000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		amb_gpca_tbu_pmcg: pmu@4212000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x04212000 0x0 0x1000>,
+			      <0x0 0x04222000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		amb_cpuacc_tbu_pmcg: pmu@4232000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x04232000 0x0 0x1000>,
+			      <0x0 0x04242000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		amb_hsios_ufs_tbu_pmcg: pmu@4252000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x04252000 0x0 0x1000>,
+			      <0x0 0x04262000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		amb_usbdp_tbu_pmcg: pmu@4272000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x04272000 0x0 0x1000>,
+			      <0x0 0x04282000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		amb_pcie_tbu_pmcg: pmu@4292000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x04292000 0x0 0x1000>,
+			      <0x0 0x042a2000 0x0 0x1000>;
 			status = "disabled";
 		};
 
@@ -193,10 +248,36 @@
 			status = "disabled";
 		};
 
-		/* PF-state block relocated from 0x34813000 / 0x5361500. */
-		gpu_pf_state: clock-controller@34812000 {
+		/* MMU-700 TBU PMCGs for disp_smmu (TBU0..TBU2). */
+		disp_dpu2_tbu_pmcg: pmu@f1d2000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x0f1d2000 0x0 0x1000>,
+			      <0x0 0x0f1e2000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		disp_dpu1_tbu_pmcg: pmu@f1f2000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x0f1f2000 0x0 0x1000>,
+			      <0x0 0x0f202000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		disp_g2d_tbu_pmcg: pmu@f212000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x0f212000 0x0 0x1000>,
+			      <0x0 0x0f222000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		/*
+		 * PF-state block relocated from Laguna 0x34813000 / 0x5361500.
+		 * Base 0x34809000 matches Malibu DT; reg spans and fabric_vote
+		 * wiring remain pending full FDT property confirmation.
+		 */
+		gpu_pf_state: clock-controller@34809000 {
 			compatible = "google,mbu-gpu-pf-state";
-			reg = <0x0 0x34812000 0x0 0xc>,
+			reg = <0x0 0x34809000 0x0 0xc>,
 			      <0x0 0x0eb61500 0x0 0x44>;
 			reg-names = "pfsm-ns", "fabric_vote";
 			#clock-cells = <0>;
@@ -208,6 +289,39 @@
 			compatible = "arm,smmu-v3";
 			reg = <0x0 0x34c00000 0x0 0x20000>;
 			#iommu-cells = <1>;
+			status = "disabled";
+		};
+
+		/*
+		 * TCU PMCG pages at +0x02000 / +0x22000, as for amb_smmu_pmcg.
+		 * Page 1 exposure on Malibu is unverified; keep disabled.
+		 */
+		gpu_smmu_pmcg: pmu@34c02000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x34c02000 0x0 0x1000>,
+			      <0x0 0x34c22000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		/* MMU-700 TBU PMCGs for gpu_smmu (TBU0..TBU2). */
+		gpu_tbu0_pmcg: pmu@34c42000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x34c42000 0x0 0x1000>,
+			      <0x0 0x34c52000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		gpu_tbu1_pmcg: pmu@34c62000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x34c62000 0x0 0x1000>,
+			      <0x0 0x34c72000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		gpu_tbu2_pmcg: pmu@34c82000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x34c82000 0x0 0x1000>,
+			      <0x0 0x34c92000 0x0 0x1000>;
 			status = "disabled";
 		};
 
@@ -233,6 +347,32 @@
 			compatible = "arm,smmu-v3";
 			reg = <0x0 0x36100000 0x0 0x20000>;
 			#iommu-cells = <1>;
+			status = "disabled";
+		};
+
+		/*
+		 * TCU PMCG pages at +0x02000 / +0x22000, as for amb_smmu_pmcg.
+		 * Page 1 exposure on Malibu is unverified; keep disabled.
+		 */
+		tpu_smmu_pmcg: pmu@36102000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x36102000 0x0 0x1000>,
+			      <0x0 0x36122000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		/* MMU-700 TBU PMCGs for tpu_smmu (TBU0..TBU1). */
+		tpu_tbu0_pmcg: pmu@36142000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x36142000 0x0 0x1000>,
+			      <0x0 0x36152000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		tpu_tbu1_pmcg: pmu@36162000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x36162000 0x0 0x1000>,
+			      <0x0 0x36172000 0x0 0x1000>;
 			status = "disabled";
 		};
 
@@ -291,6 +431,39 @@
 		};
 
 		/*
+		 * TCU PMCG pages at +0x02000 / +0x22000, as for amb_smmu_pmcg.
+		 * Page 1 exposure on Malibu is unverified; keep disabled.
+		 */
+		aurdsp_smmu_pmcg: pmu@385c0000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x385c0000 0x0 0x1000>,
+			      <0x0 0x385e0000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		/* MMU-700 TBU PMCGs for aurdsp_smmu (TBU0..TBU2). */
+		aurdsp_tbu0_pmcg: pmu@38600000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x38600000 0x0 0x1000>,
+			      <0x0 0x38610000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		aurdsp_tbu1_pmcg: pmu@38620000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x38620000 0x0 0x1000>,
+			      <0x0 0x38630000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		aurdsp_tbu2_pmcg: pmu@38640000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x38640000 0x0 0x1000>,
+			      <0x0 0x38650000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		/*
 		 * Aurora DSP: 2 cores (core2_mba removed). aur moves to
 		 * 0x388a0000 + 0x240000 and lpm stays at 0x38000000 + 0x40000.
 		 * Mailbox offsets follow the google,gxp-aurora.yaml example,
@@ -337,6 +510,77 @@
 			compatible = "arm,smmu-v3-pmcg";
 			reg = <0x0 0x3d192000 0x0 0x1000>,
 			      <0x0 0x3d1b2000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		/* MMU-700 TBU PMCGs for med_smmu (TBU0..TBU9). */
+		med_ispfe0_tbu_pmcg: pmu@3d1d2000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x3d1d2000 0x0 0x1000>,
+			      <0x0 0x3d1e2000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		med_ispfe1_tbu_pmcg: pmu@3d1f2000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x3d1f2000 0x0 0x1000>,
+			      <0x0 0x3d202000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		med_ispfe2_tbu_pmcg: pmu@3d212000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x3d212000 0x0 0x1000>,
+			      <0x0 0x3d222000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		med_ispbe0_tbu_pmcg: pmu@3d232000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x3d232000 0x0 0x1000>,
+			      <0x0 0x3d242000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		med_ispbe1_tbu_pmcg: pmu@3d252000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x3d252000 0x0 0x1000>,
+			      <0x0 0x3d262000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		med_ispbe2_tbu_pmcg: pmu@3d272000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x3d272000 0x0 0x1000>,
+			      <0x0 0x3d282000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		med_gcv0_tbu_pmcg: pmu@3d292000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x3d292000 0x0 0x1000>,
+			      <0x0 0x3d2a2000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		med_gcv1_tbu_pmcg: pmu@3d2b2000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x3d2b2000 0x0 0x1000>,
+			      <0x0 0x3d2c2000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		med_c3p0_tbu_pmcg: pmu@3d2d2000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x3d2d2000 0x0 0x1000>,
+			      <0x0 0x3d2e2000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		med_c3p1_tbu_pmcg: pmu@3d2f2000 {
+			compatible = "arm,smmu-v3-pmcg";
+			reg = <0x0 0x3d2f2000 0x0 0x1000>,
+			      <0x0 0x3d302000 0x0 0x1000>;
 			status = "disabled";
 		};
 	};
