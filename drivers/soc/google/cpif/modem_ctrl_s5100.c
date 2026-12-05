@@ -1195,6 +1195,9 @@ static int register_pcie(struct link_device *ld)
 #endif
 	mif_info("CP EP driver initialization start.\n");
 
+	/* The root complex has to power on before the endpoint can probe. */
+	cpif_pcie_set_google(mc->variant == MODEM_SEC_5400);
+
 	if (!mld->msi_reg_base && (mld->attrs & LINK_ATTR_XMIT_BTDLR_PCIE))
 		mld->msi_reg_base = cp_shmem_get_region(cp_num, SHMEM_MSI);
 
@@ -1252,7 +1255,6 @@ static int register_pcie(struct link_device *ld)
 	if (is_registered == 0) {
 		/* initialize the pci_dev for modem_ctl */
 		mif_info("s51xx_pcie_init start\n");
-		cpif_pcie_set_google(mc->variant == MODEM_SEC_5400);
 		err = s51xx_pcie_init(mc);
 		if (err || !mc->s51xx_pdev) {
 			mif_err("s51xx_pdev is NULL. Check if CP wake up is done.\n");
