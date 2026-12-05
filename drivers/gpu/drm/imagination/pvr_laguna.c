@@ -3074,14 +3074,14 @@ static int pvr_laguna_read_opp_info(struct pvr_device *pvr_dev)
 }
 
 /* Dedicated Rango diagnostic build. Opt in at module insertion only. */
-static bool handshake_once;
-module_param(handshake_once, bool, 0444);
-MODULE_PARM_DESC(handshake_once, "Run a single Laguna shared-memory boot handshake");
+static bool scratch14_once;
+module_param(scratch14_once, bool, 0444);
+MODULE_PARM_DESC(scratch14_once, "Read Laguna SCRATCH14 once after shared-memory boot confirmation");
 static atomic_t handshake_claimed = ATOMIC_INIT(0);
 
 bool pvr_laguna_handshake_requested(void)
 {
-	return handshake_once && !atomic_read(&handshake_claimed);
+	return scratch14_once && !atomic_read(&handshake_claimed);
 }
 
 static int pvr_laguna_diag_wait(struct pvr_device *pvr_dev)
@@ -3203,6 +3203,14 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 	}
 
 	err = pvr_laguna_diag_wait(pvr_dev);
+	if (!err) {
+		u32 scratch14;
+
+		drm_info(drm_dev, "Laguna SCRATCH14 read begin offset=%#x\n",
+			 VOLCANIC_CR_SCRATCH14);
+		scratch14 = pvr_cr_read32(pvr_dev, VOLCANIC_CR_SCRATCH14);
+		drm_info(drm_dev, "Laguna SCRATCH14 read returned value=%#x\n", scratch14);
+	}
 	drm_info(drm_dev, "Laguna handshake result=%d, issuing STOP\n", err);
 	if (pvr_laguna_fw_stop(pvr_dev)) {
 		/* Keep the bound device, PM reference, VM and carveouts alive. */
@@ -3394,7 +3402,7 @@ static int pvr_laguna_devfreq_init(struct pvr_device *pvr_dev,
 		return err;
 
 	/* Keep asynchronous frequency and cooling callbacks out of this observation. */
-	if (handshake_once)
+	if (scratch14_once)
 		return 0;
 
 	pvr_laguna_devfreq_profile.initial_freq =
