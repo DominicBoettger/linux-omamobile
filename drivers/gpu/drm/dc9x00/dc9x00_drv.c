@@ -20,6 +20,7 @@
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_mipi_dsi.h>
+#include <drm/drm_modeset_helper.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_of.h>
 #include <drm/drm_plane.h>
@@ -34,6 +35,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
@@ -57,6 +59,7 @@ module_param(cmd_opt, int, 0644);
 MODULE_PARM_DESC(cmd_opt, "DC9x00 OUTPUT0_CMD_OPT value (default: 0 trigger mode)");
 
 #define DC9X00_MAX_PIPES	2
+#define DC9X00_IRQS_PER_PIPE	4
 
 struct dc9x00_drm;
 
@@ -68,6 +71,9 @@ struct dc9x00_pipe {
 	struct drm_encoder encoder;
 	struct drm_connector *connector;
 	struct drm_bridge *bridge;
+	int irqs[DC9X00_IRQS_PER_PIPE];
+	unsigned int num_irqs;
+	bool irqs_enabled;
 
 	/* Protects pending_event completion against IRQ/watchdog races */
 	spinlock_t event_lock;
@@ -129,21 +135,27 @@ static void dc9x00_update_fabric_qos(struct dc9x00_drm *priv)
 	active = READ_ONCE(priv->active_mask) != 0;
 
 	for (i = 0; i < DC9X00_QOS_NUM_DEVS; i++) {
-		s32 target_khz = active ? dc9x00_fabric_qos_cfg[i].active_min_khz :
-					  PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE;
 		struct device *qdev = priv->qos_devs[i];
 		int ret;
 
+		if (!active) {
+			if (dev_pm_qos_request_active(&priv->qos_reqs[i]))
+				dev_pm_qos_remove_request(&priv->qos_reqs[i]);
+			if (qdev) {
+				put_device(qdev);
+				priv->qos_devs[i] = NULL;
+			}
+			continue;
+		}
+
 		if (!qdev) {
-			if (!active)
-				continue;
 			qdev = bus_find_device_by_name(&platform_bus_type, NULL,
 						       dc9x00_fabric_qos_cfg[i].dev_name);
 			if (!qdev)
 				continue;
 			ret = dev_pm_qos_add_request(qdev, &priv->qos_reqs[i],
 						     DEV_PM_QOS_MIN_FREQUENCY,
-						     target_khz);
+						     dc9x00_fabric_qos_cfg[i].active_min_khz);
 			if (ret < 0) {
 				dev_warn(priv->dev, "failed PM QoS add on %s: %d\n",
 					 dc9x00_fabric_qos_cfg[i].dev_name, ret);
@@ -155,7 +167,8 @@ static void dc9x00_update_fabric_qos(struct dc9x00_drm *priv)
 		}
 
 		if (dev_pm_qos_request_active(&priv->qos_reqs[i])) {
-			ret = dev_pm_qos_update_request(&priv->qos_reqs[i], target_khz);
+			ret = dev_pm_qos_update_request(&priv->qos_reqs[i],
+							dc9x00_fabric_qos_cfg[i].active_min_khz);
 			if (ret < 0)
 				dev_warn_ratelimited(priv->dev,
 						     "failed PM QoS update on %s: %d\n",
@@ -164,6 +177,22 @@ static void dc9x00_update_fabric_qos(struct dc9x00_drm *priv)
 		}
 	}
 	mutex_unlock(&priv->qos_lock);
+}
+
+static void dc9x00_pipe_set_irqs(struct dc9x00_pipe *pipe, bool enable)
+{
+	unsigned int i;
+
+	if (pipe->irqs_enabled == enable)
+		return;
+
+	for (i = 0; i < pipe->num_irqs; i++) {
+		if (enable)
+			enable_irq(pipe->irqs[i]);
+		else
+			disable_irq(pipe->irqs[i]);
+	}
+	pipe->irqs_enabled = enable;
 }
 
 static void dc9x00_release_fabric_qos(void *data)
@@ -639,6 +668,7 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 	WRITE_ONCE(priv->active_mask, priv->active_mask | BIT(id));
 	mutex_unlock(&priv->hw_lock);
 
+	dc9x00_pipe_set_irqs(pipe, true);
 	dc9x00_update_fabric_qos(priv);
 
 	drm_crtc_vblank_on(crtc);
@@ -715,6 +745,7 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 	pm_runtime_put_sync(priv->dev);
 	mutex_unlock(&priv->hw_lock);
 
+	dc9x00_pipe_set_irqs(pipe, false);
 	dc9x00_update_fabric_qos(priv);
 
 	dc9x00_send_crtc_vblank_event(crtc, cstate);
@@ -829,6 +860,7 @@ static void dc9x00_prepare_active_pipe_clocks(struct drm_device *dev,
 static void dc9x00_atomic_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_device *dev = state->dev;
+	struct dc9x00_drm *priv = to_dc9x00(dev);
 
 	drm_atomic_helper_commit_modeset_disables(dev, state);
 
@@ -852,6 +884,9 @@ static void dc9x00_atomic_commit_tail(struct drm_atomic_commit *state)
 	drm_atomic_helper_commit_hw_done(state);
 	drm_atomic_helper_wait_for_vblanks(dev, state);
 	drm_atomic_helper_cleanup_planes(dev, state);
+
+	if (!READ_ONCE(priv->active_mask))
+		dc9x00_update_fabric_qos(priv);
 }
 
 static const struct drm_mode_config_helper_funcs dc9x00_mode_config_helper_funcs = {
@@ -893,14 +928,24 @@ static int dc9x00_setup_irqs(struct platform_device *pdev, struct dc9x00_drm *pr
 	int irq, ret;
 
 	for (i = 0; i < ARRAY_SIZE(irq_names); i++) {
+		unsigned int pipe_idx = i / DC9X00_IRQS_PER_PIPE;
+		struct dc9x00_pipe *pipe;
+
+		if (pipe_idx >= priv->num_pipes)
+			continue;
+
 		irq = platform_get_irq_byname_optional(pdev, irq_names[i]);
 		if (irq < 0)
 			continue;
 
 		ret = devm_request_irq(priv->dev, irq, dc9x00_be_irq,
-				       IRQF_SHARED, irq_names[i], priv);
+				       IRQF_NO_AUTOEN, irq_names[i], priv);
 		if (ret)
 			return ret;
+
+		pipe = &priv->pipes[pipe_idx];
+		if (pipe->num_irqs < DC9X00_IRQS_PER_PIPE)
+			pipe->irqs[pipe->num_irqs++] = irq;
 	}
 
 	return 0;
@@ -1260,9 +1305,39 @@ static void dc9x00_shutdown(struct platform_device *pdev)
 {
 	struct dc9x00_drm *priv = platform_get_drvdata(pdev);
 
-	if (priv)
+	if (priv) {
 		drm_atomic_helper_shutdown(&priv->drm);
+		dc9x00_update_fabric_qos(priv);
+	}
 }
+
+static int dc9x00_suspend(struct device *dev)
+{
+	struct dc9x00_drm *priv = dev_get_drvdata(dev);
+	int ret;
+
+	if (!priv)
+		return 0;
+
+	ret = drm_mode_config_helper_suspend(&priv->drm);
+	if (ret)
+		return ret;
+
+	dc9x00_update_fabric_qos(priv);
+	return 0;
+}
+
+static int dc9x00_resume(struct device *dev)
+{
+	struct dc9x00_drm *priv = dev_get_drvdata(dev);
+
+	if (!priv)
+		return 0;
+
+	return drm_mode_config_helper_resume(&priv->drm);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(dc9x00_pm_ops, dc9x00_suspend, dc9x00_resume);
 
 static const struct of_device_id dc9x00_of_match[] = {
 	{ .compatible = "verisilicon,dc9x00" },
@@ -1277,6 +1352,7 @@ static struct platform_driver dc9x00_platform_driver = {
 	.driver = {
 		.name = "dc9x00",
 		.of_match_table = dc9x00_of_match,
+		.pm = pm_sleep_ptr(&dc9x00_pm_ops),
 	},
 };
 

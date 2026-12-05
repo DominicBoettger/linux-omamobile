@@ -40,7 +40,7 @@
 #define LGA_AOCC_MAX_CHAN_ID		((1U << 30) - 1U)
 
 #define LGA_AOCC_TX_TIMEOUT_MS		1000U
-#define LGA_AOCC_RX_POLL_MS		250U
+#define LGA_AOCC_RX_POLL_MS		5000U
 
 /* Laguna EFW AP transport constants (chre_bt_offload_{ctl,data_tx,data_rx}) */
 #define LGA_EFW_CTL_SERVICE_DEFAULT	"chre_bt_offload_ctl"
@@ -57,7 +57,7 @@
 #define LGA_EFW_MAX_FRAME_SIZE		4096U
 #define LGA_EFW_RX_STREAM_SIZE		8192U
 #define LGA_EFW_CTL_TIMEOUT_MS		2000U
-#define LGA_EFW_RX_POLL_MS		100U
+#define LGA_EFW_RX_POLL_MS		5000U
 #define LGA_EFW_INIT_BAUD		115200U
 #define LGA_EFW_OPER_BAUD_DEFAULT	3000000U
 
@@ -909,7 +909,8 @@ static int hci_lga_aoc_efw_rx_thread(struct hci_lga_aoc *bt)
 		n = lga_aoc_ipc_read_timeout(bt->aoc_dev, bt->rx_svc.index,
 					     stream + buffered, space,
 					     msecs_to_jiffies(LGA_EFW_RX_POLL_MS));
-		if (n == -ETIMEDOUT || n == -ERESTARTSYS || n == -EAGAIN)
+		if (n == -ETIMEDOUT || n == -ERESTARTSYS || n == -EINTR ||
+		    n == -EAGAIN)
 			continue;
 
 		if (n < 0) {
@@ -1135,7 +1136,8 @@ static int hci_lga_aoc_rx_thread(void *arg)
 		n = lga_aoc_ipc_read_timeout(bt->aoc_dev, bt->rx_svc.index,
 					     rx_buf, bt->rx_max_msg,
 					     msecs_to_jiffies(LGA_AOCC_RX_POLL_MS));
-		if (n == -ETIMEDOUT || n == -ERESTARTSYS || n == -EAGAIN)
+		if (n == -ETIMEDOUT || n == -ERESTARTSYS || n == -EINTR ||
+		    n == -EAGAIN)
 			continue;
 
 		if (n < 0) {
