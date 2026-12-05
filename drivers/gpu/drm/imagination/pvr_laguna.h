@@ -13,6 +13,8 @@
 #ifndef PVR_LAGUNA_H
 #define PVR_LAGUNA_H
 
+#include <soc/google/lga_gpu_pf_state.h>
+
 #include "pvr_laguna_fwif.h"
 
 #include <drm/drm_mm.h>
@@ -37,10 +39,24 @@ struct tipc_chan;
 /* Laguna PowerVR firmware carveout layout (gpu_fw@b9f00000, 33 MiB no-map). */
 #define PVR_LAGUNA_FW_CARVEOUT_MIN_SIZE		0x02100000ULL /* 33 MiB */
 #define PVR_LAGUNA_SECURE_FW_MEM_SIZE		0x00200000ULL /* 2 MiB (Trusty isolated) */
+#define PVR_LAGUNA_RISCV_PRIVATE_BASE		0xa0000000U
 #define PVR_LAGUNA_FW_CODE_HEAP_OFFSET		0x00000000ULL
+#ifdef CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41
+#define PVR_LAGUNA_FW_ABI			41U
+#define PVR_LAGUNA_DDK_MAJOR			26U
+#define PVR_LAGUNA_DDK_MINOR			1U
+#define PVR_LAGUNA_DDK_BUILD			6967606U
+#define PVR_LAGUNA_FW_CODE_HEAP_SIZE		0x00130000ULL
+#define PVR_LAGUNA_FW_PRIV_DATA_HEAP_SIZE	0x000B0000ULL
+#else
+#define PVR_LAGUNA_FW_ABI			33U
+#define PVR_LAGUNA_DDK_MAJOR			25U
+#define PVR_LAGUNA_DDK_MINOR			3U
+#define PVR_LAGUNA_DDK_BUILD			6908880U
 #define PVR_LAGUNA_FW_CODE_HEAP_SIZE		0x00120000ULL
-#define PVR_LAGUNA_FW_PRIV_DATA_HEAP_OFFSET	0x00120000ULL
 #define PVR_LAGUNA_FW_PRIV_DATA_HEAP_SIZE	0x000C0000ULL
+#endif
+#define PVR_LAGUNA_FW_PRIV_DATA_HEAP_OFFSET	PVR_LAGUNA_FW_CODE_HEAP_SIZE
 #define PVR_LAGUNA_FW_RODATA_HEAP_OFFSET	0x001E0000ULL
 #define PVR_LAGUNA_FW_RODATA_HEAP_SIZE		0x00020000ULL
 #define PVR_LAGUNA_FW_SHARED_HEAP_OFFSET	0x00200000ULL
@@ -158,6 +174,8 @@ struct pvr_laguna_data {
 	u32 fw_body_file_off;
 	u32 fw_body_size;
 	u32 fw_abi_version;
+	struct pvr_laguna_fwif_opp_info opp_info;
+	struct lga_gpu_fw_voltages fw_voltages;
 	u32 fw_code_alloc_size;
 	u32 fw_data_alloc_size;
 	u32 fw_rodata_alloc_size;

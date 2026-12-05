@@ -135,6 +135,12 @@ struct pvr_laguna_fw_info_hdr {
 	__le32 flags;
 } __packed;
 
+struct pvr_laguna_fw_version {
+	__le16 major;
+	__le16 minor;
+	__le32 build;
+} __packed;
+
 struct pvr_laguna_fw_layout_entry {
 	__le32 id;
 	__le32 type;
@@ -622,6 +628,7 @@ static int pvr_laguna_parse_fw_layout(const u8 *body, u32 body_size,
 				      struct pvr_laguna_fw_parsed *out)
 {
 	struct pvr_laguna_fw_info_hdr info;
+	struct pvr_laguna_fw_version version;
 	u32 hdr_len, entry_num, entry_size;
 	u64 code_sz = 0, data_sz = 0, rodata_sz = 0;
 	u64 coremem_code_sz = 0, coremem_data_sz = 0;
@@ -650,30 +657,55 @@ static int pvr_laguna_parse_fw_layout(const u8 *body, u32 body_size,
 	    (u64)hdr_len + (u64)entry_num * entry_size > PVR_LAGUNA_FW_BLOCK_SIZE)
 		return -EINVAL;
 
+	/* The Pixel footer and the firmware header describe separate interfaces. */
+	if (le32_to_cpu(info.info_version) < 2)
+		return -EPROTONOSUPPORT;
+	if (hdr_len < sizeof(info) + sizeof(version))
+		return -EINVAL;
+	memcpy(&version, trailer + sizeof(info), sizeof(version));
+	if (le16_to_cpu(version.major) != PVR_LAGUNA_DDK_MAJOR ||
+	    le16_to_cpu(version.minor) != PVR_LAGUNA_DDK_MINOR ||
+	    le32_to_cpu(version.build) != PVR_LAGUNA_DDK_BUILD)
+		return -EPROTONOSUPPORT;
+
 	for (u32 i = 0; i < entry_num; i++) {
 		struct pvr_laguna_fw_layout_entry ent;
 		u32 alloc_sz;
+		u64 end;
 
 		memcpy(&ent, trailer + hdr_len + i * entry_size, sizeof(ent));
 		alloc_sz = le32_to_cpu(ent.alloc_size);
 		if (!alloc_sz)
 			continue;
 
+		/* The offsets are relative to the allocation for this section type. */
+		end = (u64)le32_to_cpu(ent.alloc_offset) + alloc_sz;
+		if (alloc_sz > le32_to_cpu(ent.max_size))
+			return -EINVAL;
+
 		switch (le32_to_cpu(ent.type)) {
 		case PVR_LAGUNA_FW_SEC_CODE:
-			code_sz += alloc_sz;
+			code_sz = max(code_sz, end);
 			break;
 		case PVR_LAGUNA_FW_SEC_RWDATA:
-			data_sz += alloc_sz;
+			if (IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) &&
+			    (le32_to_cpu(ent.base_addr) != PVR_LAGUNA_RISCV_PRIVATE_BASE ||
+			     le32_to_cpu(ent.max_size) != PVR_LAGUNA_FW_PRIV_DATA_HEAP_SIZE))
+				return -EPROTONOSUPPORT;
+			data_sz = max(data_sz, end);
 			break;
 		case PVR_LAGUNA_FW_SEC_RODATA:
-			rodata_sz += alloc_sz;
+			if (IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) &&
+			    le32_to_cpu(ent.base_addr) !=
+				PVR_LAGUNA_RISCV_PRIVATE_BASE + PVR_LAGUNA_FW_PRIV_DATA_HEAP_SIZE)
+				return -EPROTONOSUPPORT;
+			rodata_sz = max(rodata_sz, end);
 			break;
 		case PVR_LAGUNA_FW_SEC_COREMEM_CODE:
-			coremem_code_sz += alloc_sz;
+			coremem_code_sz = max(coremem_code_sz, end);
 			break;
 		case PVR_LAGUNA_FW_SEC_COREMEM_DATA:
-			coremem_data_sz += alloc_sz;
+			coremem_data_sz = max(coremem_data_sz, end);
 			break;
 		default:
 			return -EINVAL;
@@ -749,73 +781,63 @@ static int pvr_laguna_parse_signed_entry(const u8 *entry, u32 entry_len,
 					  entry_len - hdr_size, out);
 }
 
+static int pvr_laguna_match_image(const u8 *entry, u32 len, u32 file_offset,
+				  u64 bvnc, struct pvr_laguna_fw_parsed *out)
+{
+	struct pvr_laguna_fw_footer_hdr footer;
+	int err;
+
+	if (len < PVR_LAGUNA_FW_FOOTER_OFF_FROM_END)
+		return -EINVAL;
+	memcpy(&footer, entry + len - PVR_LAGUNA_FW_FOOTER_OFF_FROM_END, sizeof(footer));
+	if (le32_to_cpu(footer.magic) != PVR_LAGUNA_FW_FOOTER_MAGIC ||
+	    le32_to_cpu(footer.footer_version) != PVR_LAGUNA_FW_FOOTER_VERSION ||
+	    le32_to_cpu(footer.pa_range_count) > PVR_LAGUNA_FW_FOOTER_MAX_PA_RANGES)
+		return -EINVAL;
+	if (le32_to_cpu(footer.fwabi_version) != PVR_LAGUNA_FW_ABI)
+		return -EPROTONOSUPPORT;
+
+	err = pvr_laguna_parse_signed_entry(entry, len, file_offset, PVR_LAGUNA_FW_ABI, out);
+	if (err)
+		return err;
+
+	return out->bvnc == bvnc ? 0 : -EPROTONOSUPPORT;
+}
+
 static int pvr_laguna_validate_signed_fw(struct pvr_device *pvr_dev,
 					 const struct firmware *fw,
 					 struct pvr_laguna_fw_parsed *out)
 {
-	u64 target_bvnc = pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id);
-	struct pvr_laguna_fw_parsed fallback = { 0 };
-	bool have_fallback = false;
+	u64 bvnc = pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id);
+	u32 hdr_size, magic_off;
 	size_t pos = 0;
 	int err;
 
-	if (!fw || !fw->data || fw->size == 0 || fw->size > SZ_8M)
+	if (!fw || !fw->data || fw->size < sizeof(__le32) || fw->size > SZ_8M)
 		return -EINVAL;
 
-	/*
-	 * Production rgx.fw.signed is a catalogue of one or more length-prefixed
-	 * signed firmware images (u32 LE entry_len followed by entry bytes with
-	 * a 2 KiB Pixel footer at entry_end - 0x800).
-	 */
-	while (pos + sizeof(__le32) <= fw->size) {
-		struct pvr_laguna_fw_footer_hdr footer;
-		struct pvr_laguna_fw_parsed cand;
-		const u8 *entry;
+	/* Standalone images carry the same header and footer as catalogue entries. */
+	if (!pvr_laguna_detect_signed_hdr(fw->data, fw->size, &hdr_size, &magic_off))
+		return pvr_laguna_match_image(fw->data, fw->size, 0, bvnc, out);
+
+	while (pos < fw->size) {
 		__le32 raw_len;
-		u32 entry_len;
+		u32 len;
 
+		if (fw->size - pos < sizeof(raw_len))
+			return -EINVAL;
 		memcpy(&raw_len, fw->data + pos, sizeof(raw_len));
-		entry_len = le32_to_cpu(raw_len);
-		if (entry_len < PVR_LAGUNA_FW_FOOTER_OFF_FROM_END ||
-		    !IS_ALIGNED(entry_len, sizeof(u32)) ||
-		    entry_len > fw->size - (pos + sizeof(raw_len)))
-			break;
-
-		entry = fw->data + pos + sizeof(raw_len);
-		memcpy(&footer,
-		       entry + entry_len - PVR_LAGUNA_FW_FOOTER_OFF_FROM_END,
-		       sizeof(footer));
-
-		if (le32_to_cpu(footer.magic) != PVR_LAGUNA_FW_FOOTER_MAGIC ||
-		    le32_to_cpu(footer.footer_version) != PVR_LAGUNA_FW_FOOTER_VERSION ||
-		    le32_to_cpu(footer.pa_range_count) > PVR_LAGUNA_FW_FOOTER_MAX_PA_RANGES)
-			break;
-
-		err = pvr_laguna_parse_signed_entry(entry, entry_len,
-						    (u32)(pos + sizeof(raw_len)),
-						    le32_to_cpu(footer.fwabi_version),
-						    &cand);
-		if (!err) {
-			if (cand.bvnc == target_bvnc) {
-				*out = cand;
-				return 0;
-			}
-			if (!have_fallback) {
-				fallback = cand;
-				have_fallback = true;
-			}
-		}
-
-		pos += sizeof(raw_len) + entry_len;
+		pos += sizeof(raw_len);
+		len = le32_to_cpu(raw_len);
+		if (!len || !IS_ALIGNED(len, sizeof(u32)) || len > fw->size - pos)
+			return -EINVAL;
+		err = pvr_laguna_match_image(fw->data + pos, len, pos, bvnc, out);
+		if (err != -EPROTONOSUPPORT)
+			return err;
+		pos += len;
 	}
 
-	if (have_fallback) {
-		*out = fallback;
-		return 0;
-	}
-
-	/* Fallback: standalone signed image without 4-byte catalogue prefix. */
-	return pvr_laguna_parse_signed_entry(fw->data, (u32)fw->size, 0, 0, out);
+	return -EPROTONOSUPPORT;
 }
 
 static void pvr_laguna_release_firmware(void *data)
@@ -1984,7 +2006,9 @@ void pvr_laguna_init_fw_common_context(struct pvr_queue *queue, void *fw_ctx_map
 	cctx_fw->cccb_fw_addr = cccb->cccb_fw_addr;
 	cctx_fw->ccb_meta_dma_addr.dev_addr =
 		pvr_fw_obj_get_gpu_addr(cccb->cccb_obj);
+#ifndef CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41
 	cctx_fw->ccb_meta_dma_addr.fw_addr = cccb->cccb_fw_addr;
+#endif
 	cctx_fw->priority = ctx->priority;
 	cctx_fw->priority_seq_num = 0;
 	cctx_fw->compat_flags = PVR_LAGUNA_CTX_COMPAT_HAS_DEFER_COUNT;
@@ -2214,8 +2238,10 @@ static void pvr_laguna_hwperf_rtcfg_init(void *cpu_ptr, void *priv)
 
 	rtcfg->hwperf_ctl_dma_addr.dev_addr =
 		pvr_fw_obj_get_gpu_addr(laguna->fwif_hwperf_ctl_obj);
+#ifndef CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41
 	pvr_fw_object_get_fw_addr(laguna->fwif_hwperf_ctl_obj,
 				  &rtcfg->hwperf_ctl_dma_addr.fw_addr);
+#endif
 }
 
 static void pvr_laguna_osdata_init(void *cpu_ptr, void *priv)
@@ -2294,8 +2320,14 @@ static void pvr_laguna_align_checks_init(void *cpu_ptr, void *priv)
 {
 	static const u32 km_align_checks[PVR_LAGUNA_ALIGN_CHECKS_KM_COUNT] = {
 		952, 0, 16, 80, 156, 160, 128, 0,
-		4, 12, 16, 36, 40, 976, 0, 488,
-		488, 0, 488, 0, 488, 112, 96, 4,
+		4, 12, 16, 36, 40,
+		sizeof(struct pvr_laguna_fwif_fwrendercontext), 0,
+		offsetof(struct pvr_laguna_fwif_fwrendercontext, frag_context),
+		sizeof(struct pvr_laguna_fwif_fwcomputecontext), 0,
+		sizeof(struct pvr_laguna_fwif_fwtransfercontext), 0,
+		sizeof(struct pvr_laguna_fwif_fwcommoncontext),
+		offsetof(struct pvr_laguna_fwif_fwcommoncontext, fw_mem_context_fw_addr),
+		offsetof(struct pvr_laguna_fwif_fwcommoncontext, run_node), 4,
 		12, 0, 4, 8,
 	};
 	u32 *out = cpu_ptr;
@@ -2340,10 +2372,13 @@ static void pvr_laguna_sysinit_init(void *cpu_ptr, void *priv)
 	if (laguna->fw_coremem_data_alloc_size) {
 		sysinit->coremem_data_store.dev_addr =
 			ROGUE_FW_HEAP_BASE + laguna->fw_coremem_data_carveout_off;
+#ifndef CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41
 		sysinit->coremem_data_store.fw_addr =
 			VOLCANIC_RISCVFW_SHARED_CACHED_DATA0_BASE +
 			(u32)laguna->fw_coremem_data_carveout_off;
+#endif
 	}
+	sysinit->opp_info = laguna->opp_info;
 	sysinit->firmware_perf = FW_PERF_CONF_NONE;
 	sysinit->gpio_validation_mode = ROGUE_FWIF_GPIO_VAL_OFF;
 	strscpy((char *)sysinit->bvnc_km_feature_flags,
@@ -2975,6 +3010,66 @@ int pvr_laguna_fw_stop(struct pvr_device *pvr_dev)
 	return 0;
 }
 
+/*
+ * The firmware takes enabled OPPs in ascending frequency order. Fabric vote
+ * triplets in the PF-state clock node are in descending frequency order.
+ */
+static int pvr_laguna_read_opp_info(struct pvr_device *pvr_dev)
+{
+	struct device *dev = from_pvr_device(pvr_dev)->dev;
+	struct pvr_laguna_fwif_opp_info *info = &pvr_dev->laguna->opp_info;
+	u32 votes[ARRAY_SIZE(info->opps) * 3];
+	struct of_phandle_args clock;
+	unsigned long freq = 0;
+	int count, cells, i, ret;
+
+	count = dev_pm_opp_get_opp_count(dev);
+	if (count <= 0)
+		return count ? count : -ENODATA;
+	if (count > ARRAY_SIZE(info->opps))
+		return -E2BIG;
+
+	i = of_property_match_string(dev->of_node, "clock-names", "gpu_pf_state");
+	if (i < 0)
+		return i;
+	ret = of_parse_phandle_with_args(dev->of_node, "clocks", "#clock-cells", i, &clock);
+	if (ret)
+		return ret;
+	cells = of_property_count_u32_elems(clock.np, "google,pf-state-rates");
+	if (cells < count * 3 || cells > ARRAY_SIZE(votes) || cells % 3)
+		ret = -EINVAL;
+	else
+		ret = of_property_read_u32_array(clock.np, "google,pf-state-rates", votes, cells);
+	of_node_put(clock.np);
+	if (ret)
+		return ret;
+	for (i = 0; i < cells; i++)
+		if (votes[i] > 15)
+			return -ERANGE;
+
+	for (i = 0; i < count; i++) {
+		struct pvr_laguna_fwif_opp *dst = &info->opps[i];
+		struct dev_pm_opp *opp = dev_pm_opp_find_freq_ceil(dev, &freq);
+		u32 level;
+
+		if (IS_ERR(opp))
+			return PTR_ERR(opp);
+		level = dev_pm_opp_get_level(opp);
+		dev_pm_opp_put(opp);
+		if (level >= ARRAY_SIZE(pvr_dev->laguna->fw_voltages.uv_by_level) ||
+		    !freq || freq > U32_MAX)
+			return -ERANGE;
+		dst->voltage_uv = pvr_dev->laguna->fw_voltages.uv_by_level[level];
+		dst->level = level;
+		dst->frequency_hz = freq;
+		memcpy(dst->fabric_votes, &votes[(count - 1 - i) * 3], sizeof(dst->fabric_votes));
+		freq++;
+	}
+
+	info->max_opp = count - 1;
+	return 0;
+}
+
 int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 {
 	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
@@ -2990,6 +3085,13 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 	err = fw_dev->defs->init(pvr_dev);
 	if (err)
 		return err;
+
+	if (IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41)) {
+		err = pvr_laguna_read_opp_info(pvr_dev);
+		if (err)
+			return dev_err_probe(drm_dev->dev, err,
+					     "Laguna firmware OPP table unavailable\n");
+	}
 
 	/*
 	 * Authenticate the signed firmware image first so Trusty locks the
@@ -3209,7 +3311,7 @@ static void pvr_laguna_devfreq_opps_remove(void *data)
 	dev_pm_opp_remove_all_dynamic(data);
 }
 
-static void pvr_laguna_devfreq_init(struct pvr_device *pvr_dev,
+static int pvr_laguna_devfreq_init(struct pvr_device *pvr_dev,
 				    struct pvr_laguna_data *laguna)
 {
 	struct device *dev = from_pvr_device(pvr_dev)->dev;
@@ -3218,17 +3320,22 @@ static void pvr_laguna_devfreq_init(struct pvr_device *pvr_dev,
 	int err;
 
 	if (!IS_ENABLED(CONFIG_PM_DEVFREQ) || !laguna->pf_state_clk)
-		return;
+		return IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) ? -ENODEV : 0;
 
-	err = lga_gpu_pf_state_populate_opps(dev);
+	if (IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
+		err = lga_gpu_pf_state_populate_fw_opps(dev, &laguna->fw_voltages);
+	else
+		err = lga_gpu_pf_state_populate_opps(dev);
 	if (err) {
+		if (IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
+			return dev_err_probe(dev, err, "Laguna GPU OPP discovery failed\n");
 		dev_warn(dev, "Laguna GPU OPP discovery skipped (%d)\n", err);
-		return;
+		return 0;
 	}
 
 	err = devm_add_action_or_reset(dev, pvr_laguna_devfreq_opps_remove, dev);
 	if (err)
-		return;
+		return err;
 
 	pvr_laguna_devfreq_profile.initial_freq =
 		pvr_laguna_get_core_clk_rate(pvr_dev);
@@ -3238,7 +3345,7 @@ static void pvr_laguna_devfreq_init(struct pvr_device *pvr_dev,
 	if (IS_ERR(df)) {
 		dev_warn(dev, "Laguna GPU devfreq registration failed (%ld)\n",
 			 PTR_ERR(df));
-		return;
+		return 0;
 	}
 
 	laguna->devfreq = df;
@@ -3256,6 +3363,8 @@ static void pvr_laguna_devfreq_init(struct pvr_device *pvr_dev,
 						 cooling);
 		}
 	}
+
+	return 0;
 }
 
 static int pvr_laguna_power_init(struct pvr_device *pvr_dev)
@@ -3340,9 +3449,7 @@ static int pvr_laguna_power_init(struct pvr_device *pvr_dev)
 
 	pvr_laguna_tz_init(&laguna->tz, dev);
 	pvr_dev->laguna = laguna;
-	pvr_laguna_devfreq_init(pvr_dev, laguna);
-
-	return 0;
+	return pvr_laguna_devfreq_init(pvr_dev, laguna);
 }
 
 static int pvr_laguna_power_on(struct pvr_device *pvr_dev)
