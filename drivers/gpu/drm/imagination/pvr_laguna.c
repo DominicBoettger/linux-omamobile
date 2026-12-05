@@ -1929,13 +1929,14 @@ void pvr_laguna_fwccb_process(struct pvr_device *pvr_dev)
 			break;
 		case PVR_LAGUNA_FWCCB_CMD_FREELIST_GROW:
 			drm_dbg(from_pvr_device(pvr_dev),
-				"Laguna FWCCB FREELIST_GROW (id=%u)\n",
+				"Laguna FWCCB FREELIST_GROW (id=%llu)\n",
 				cmd.data.fl_grow.freelist_id);
 			break;
 		case PVR_LAGUNA_FWCCB_CMD_FREELISTS_RECONSTRUCT:
 			drm_warn(from_pvr_device(pvr_dev),
-				 "Laguna FWCCB FREELISTS_RECONSTRUCT (count=%u)\n",
-				 cmd.data.fl_reconstruct.freelist_count);
+				 "Laguna FWCCB FREELISTS_RECONSTRUCT (count=%u, hwr=%u)\n",
+				 cmd.data.fl_reconstruct.freelist_count,
+				 cmd.data.fl_reconstruct.hwr_counter);
 			break;
 		case PVR_LAGUNA_FWCCB_CMD_CONTEXT_RESET:
 			pvr_laguna_handle_context_reset(pvr_dev,
