@@ -470,6 +470,15 @@
 		status = "okay";
 	};
 
+	cpm_irq: interrupt-controller {
+		compatible = "google,cpm-irq";
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		mboxes = <&goog_mba_cpm_iface>;
+		mba-dest-channel = <0x6e>;
+		mba-dest-service-id = <0x6e>;
+	};
+
 	power_controller: power-controller {
 		compatible = "google,lga-power-controller";
 		mboxes = <&goog_mba_cpm_iface>;
@@ -579,7 +588,7 @@
 			#power-domain-cells = <0>;
 			sswrp-id = <0x18>;
 			on-at-init;
-			rpm-always-on;
+			always-on;
 		};
 
 		hsio_s_ufs_prep_pd: hsio_s_ufs_prep_pd {
@@ -588,6 +597,7 @@
 			power-domains = <&sswrp_hsio_s_pd>;
 			subdomain-id = <0x3>;
 			on-at-init;
+			always-on;
 		};
 
 		hsio_s_ufs_pd: hsio_s_ufs_pd {
@@ -596,7 +606,7 @@
 			power-domains = <&hsio_s_ufs_prep_pd>;
 			subdomain-id = <0x0>;
 			on-at-init;
-			rpm-always-on;
+			always-on;
 		};
 
 		hsio_s_pcie_pd: hsio_s_pcie_pd {
@@ -1035,6 +1045,15 @@
 			#gpio-cells = <2>;
 			ngpios = <32>;
 			status = "disabled";
+		};
+
+		da9188_rtc: da9188-rtc {
+			compatible = "google,da9188-rtc";
+			mba-dest-channel = <0xa>;
+			mboxes = <&goog_mba_cpm_iface>;
+			interrupt-parent = <&cpm_irq>;
+			interrupts = <0 0>;
+			wakeup-source;
 		};
 	};
 
@@ -2158,7 +2177,10 @@
 			pinctrl-0 = <&cli19_int2_spi_clk_mosi_miso_func
 				     &cli19_int2_spi_cs_gpio_func
 				     &cli_int2_spi_conf>;
-			pinctrl-names = "default";
+			pinctrl-1 = <&cli19_int2_spi_clk_mosi_miso_func
+				     &cli19_int2_spi_cs_gpio_func>;
+			pinctrl-2 = <&cli_int2_spi_conf>;
+			pinctrl-names = "default", "sleep", "cli";
 			cs-gpios = <&pinctrl_aoc 0x4e GPIO_ACTIVE_LOW>;
 			google,cs-clock-delay-us = <10>;
 			polling-busy-wait-mode;
@@ -2180,7 +2202,10 @@
 			pinctrl-0 = <&cli20_int3_spi_clk_mosi_miso_func
 				     &cli20_int3_spi_cs_gpio_func
 				     &cli_int3_spi_conf>;
-			pinctrl-names = "default";
+			pinctrl-1 = <&cli20_int3_spi_clk_mosi_miso_func
+				     &cli20_int3_spi_cs_gpio_func>;
+			pinctrl-2 = <&cli_int3_spi_conf>;
+			pinctrl-names = "default", "sleep", "cli";
 			cs-gpios = <&pinctrl_aoc 0x4a GPIO_ACTIVE_LOW>;
 			google,cs-clock-delay-us = <10>;
 			polling-busy-wait-mode;
