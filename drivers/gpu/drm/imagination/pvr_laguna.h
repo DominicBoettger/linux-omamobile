@@ -26,6 +26,14 @@
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
+/* A mapping or a page catalogue whose backing must survive an invalidate. */
+struct pvr_laguna_mmu_retirement {
+	struct list_head node;
+	struct work_struct work;
+	struct drm_device *drm;
+	void (*release)(struct pvr_laguna_mmu_retirement *);
+};
+
 struct clk;
 struct firmware;
 struct pvr_device;
@@ -255,6 +263,11 @@ struct pvr_laguna_data {
 	 * discovery of pending flush flags and the initial IRQ proof.
 	 */
 	struct mutex mmucache_lock;
+	spinlock_t mmu_retire_lock;
+	struct list_head mmu_retired;
+	struct delayed_work mmu_flush_work;
+	bool mmu_final_stop;
+	bool mmu_retire_failed;
 	u32 mmucache_sync_seq;
 	u32 irq_probe_target; /* Nonzero only during the probe's MMUCACHE check. */
 	u32 irq_probe_seen; /* Matching sync value observed by the OS0 IRQ thread. */
@@ -286,6 +299,8 @@ int pvr_laguna_fw_start(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_stop(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_wait_boot(struct pvr_device *pvr_dev);
 void pvr_laguna_note_fw_irq(struct pvr_device *pvr_dev);
+void pvr_laguna_mmu_retire(struct pvr_device *dev, struct pvr_laguna_mmu_retirement *item,
+			   void (*release)(struct pvr_laguna_mmu_retirement *));
 int pvr_laguna_mmu_flush(struct pvr_device *dev);
 int pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev);
 void pvr_laguna_slc_program_lut(struct pvr_device *pvr_dev);

@@ -13,6 +13,7 @@
 #include "pvr_job.h"
 #include "pvr_laguna.h"
 #include "pvr_power.h"
+#include "pvr_mmu.h"
 #include "pvr_queue.h"
 #include "pvr_rogue_cr_defs.h"
 #include "pvr_rogue_fwif.h"
@@ -1122,6 +1123,74 @@ static void pvr_laguna_mark_wedged(struct pvr_device *pvr_dev)
 		pvr_device_lost(pvr_dev);
 }
 
+static void pvr_laguna_mmu_release_work(struct work_struct *work)
+{
+	struct pvr_laguna_mmu_retirement *item =
+		container_of(work, struct pvr_laguna_mmu_retirement, work);
+	struct drm_device *drm = item->drm;
+
+	item->release(item);
+	drm_dev_put(drm);
+}
+
+static void pvr_laguna_mmu_release_list(struct pvr_device *dev, struct list_head *list)
+{
+	struct pvr_laguna_mmu_retirement *item, *next;
+
+	list_for_each_entry_safe(item, next, list, node) {
+		list_del_init(&item->node);
+		queue_work(dev->sched_wq, &item->work);
+	}
+}
+
+/* The caller has already synchronized the modified tables for device access.
+ * A later global invalidate covers this record. Remove can instead prove
+ * permanent quiescence, including for records submitted by a late postclose.
+ */
+void pvr_laguna_mmu_retire(struct pvr_device *dev, struct pvr_laguna_mmu_retirement *item,
+			   void (*release)(struct pvr_laguna_mmu_retirement *))
+{
+	struct pvr_laguna_data *laguna = dev->laguna;
+
+	item->release = release;
+	item->drm = from_pvr_device(dev);
+	drm_dev_get(item->drm);
+	INIT_WORK(&item->work, pvr_laguna_mmu_release_work);
+	spin_lock(&laguna->mmu_retire_lock);
+	if (laguna->mmu_final_stop) {
+		spin_unlock(&laguna->mmu_retire_lock);
+		queue_work(dev->sched_wq, &item->work);
+		return;
+	}
+	list_add_tail(&item->node, &laguna->mmu_retired);
+	if (!READ_ONCE(laguna->mmu_retire_failed))
+		mod_delayed_work(dev->sched_wq, &laguna->mmu_flush_work, 0);
+	else
+		queue_delayed_work(dev->sched_wq, &laguna->mmu_flush_work, HZ);
+	spin_unlock(&laguna->mmu_retire_lock);
+}
+
+static void pvr_laguna_mmu_flush_worker(struct work_struct *work)
+{
+	struct pvr_laguna_data *laguna =
+		container_of(to_delayed_work(work), struct pvr_laguna_data, mmu_flush_work);
+	struct pvr_device *dev = laguna->pvr_dev;
+	int err = pvr_mmu_flush_exec(dev, true);
+
+	/* A reset temporarily excludes new flushes. Timeout requests recovery;
+	 * retry after it without releasing any retired memory in the interim.
+	 */
+	if (err) {
+		spin_lock(&laguna->mmu_retire_lock);
+		if (!list_empty(&laguna->mmu_retired))
+			WRITE_ONCE(laguna->mmu_retire_failed, true);
+		if (!list_empty(&laguna->mmu_retired) && !READ_ONCE(dev->lost) &&
+		    !READ_ONCE(laguna->fw_wedged) && !drm_dev_is_unplugged(from_pvr_device(dev)))
+			queue_delayed_work(dev->sched_wq, &laguna->mmu_flush_work, HZ);
+		spin_unlock(&laguna->mmu_retire_lock);
+	}
+}
+
 /* Called after DRM unplug, with reset and watchdog workers disabled.
  * force_suspend invokes runtime_suspend synchronously through genpd, or
  * skips it for an already suspended device. Keep resume closed in both cases.
@@ -1129,8 +1198,10 @@ static void pvr_laguna_mark_wedged(struct pvr_device *pvr_dev)
 void pvr_laguna_suspend_for_remove(struct pvr_device *dev)
 {
 	struct pvr_laguna_data *laguna = dev->laguna;
+	LIST_HEAD(retired);
 	int err;
 
+	disable_delayed_work_sync(&laguna->mmu_flush_work);
 	WRITE_ONCE(laguna->remove_task, current);
 	err = pm_runtime_force_suspend(from_pvr_device(dev)->dev);
 	WRITE_ONCE(laguna->remove_task, NULL);
@@ -1138,6 +1209,14 @@ void pvr_laguna_suspend_for_remove(struct pvr_device *dev)
 		pvr_laguna_mark_wedged(dev);
 		drm_err(from_pvr_device(dev), "GPU remove could not confirm shutdown (suspend=%d running=%d)\n",
 			err, READ_ONCE(laguna->fw_running));
+		return;
+	}
+	if (!READ_ONCE(laguna->fw_wedged)) {
+		spin_lock(&laguna->mmu_retire_lock);
+		laguna->mmu_final_stop = true;
+		list_splice_init(&laguna->mmu_retired, &retired);
+		spin_unlock(&laguna->mmu_retire_lock);
+		pvr_laguna_mmu_release_list(dev, &retired);
 	}
 }
 
@@ -3157,6 +3236,7 @@ int pvr_laguna_fw_health_check_irq(struct pvr_device *dev)
 int pvr_laguna_mmu_flush(struct pvr_device *dev)
 {
 	struct pvr_laguna_data *laguna = dev->laguna;
+	LIST_HEAD(retired);
 	u32 flags;
 	int err;
 
@@ -3180,18 +3260,34 @@ int pvr_laguna_mmu_flush(struct pvr_device *dev)
 	    READ_ONCE(dev->lost)) {
 		err = -EIO;
 	} else {
+		spin_lock(&laguna->mmu_retire_lock);
+		list_splice_init(&laguna->mmu_retired, &retired);
 		flags = atomic_xchg(&dev->mmu_flush_cache_flags, 0);
+		spin_unlock(&laguna->mmu_retire_lock);
+		if (!list_empty(&retired))
+			flags |= ROGUE_FWIF_MMUCACHEDATA_FLAGS_PT |
+				 ROGUE_FWIF_MMUCACHEDATA_FLAGS_PD |
+				 ROGUE_FWIF_MMUCACHEDATA_FLAGS_PC;
 		err = 0;
 		if (flags) {
 			/* The host collects edits device-wide, across client VMs. */
 			err = pvr_laguna_mmucache_wait(dev, flags |
 					       ROGUE_FWIF_MMUCACHEDATA_FLAGS_CTX_ALL, false);
-			if (err)
+			if (err) {
+				spin_lock(&laguna->mmu_retire_lock);
+				list_splice_init(&retired, &laguna->mmu_retired);
 				atomic_or(flags, &dev->mmu_flush_cache_flags);
+				if (!list_empty(&laguna->mmu_retired))
+					WRITE_ONCE(laguna->mmu_retire_failed, true);
+				spin_unlock(&laguna->mmu_retire_lock);
+			} else {
+				WRITE_ONCE(laguna->mmu_retire_failed, false);
+			}
 		}
 	}
 	mutex_unlock(&laguna->mmucache_lock);
 	up_read(&dev->reset_sem);
+	pvr_laguna_mmu_release_list(dev, &retired);
 	if (err == -ETIMEDOUT)
 		pvr_laguna_schedule_restart(dev);
 out_pm:
@@ -3854,6 +3950,9 @@ static int pvr_laguna_power_init(struct pvr_device *pvr_dev)
 	laguna->pvr_dev = pvr_dev;
 	init_completion(&laguna->bind_done);
 	mutex_init(&laguna->mmucache_lock);
+	spin_lock_init(&laguna->mmu_retire_lock);
+	INIT_LIST_HEAD(&laguna->mmu_retired);
+	INIT_DELAYED_WORK(&laguna->mmu_flush_work, pvr_laguna_mmu_flush_worker);
 	spin_lock_init(&laguna->restart_lock);
 	INIT_DELAYED_WORK(&laguna->freelist_work, pvr_laguna_freelist_worker);
 	INIT_WORK(&laguna->unplug_work, pvr_laguna_unplug_worker);
