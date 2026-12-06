@@ -50,6 +50,8 @@
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_domain.h>
+#include <linux/suspend.h>
 #include <linux/refcount.h>
 #include <linux/sched.h>
 #include <linux/sizes.h>
@@ -530,6 +532,17 @@ static int pvr_laguna_tz_xchg(struct pvr_laguna_tz *tz,
 }
 #endif
 
+static void pvr_laguna_tz_release(void *data)
+{
+	struct pvr_laguna_data *laguna = data;
+
+	/* The secure TA may still own the running firmware after an
+	 * unconfirmed STOP. Keep its channel and callback storage together.
+	 */
+	if (!laguna->bind_retained)
+		pvr_laguna_tz_close(&laguna->tz);
+}
+
 static void pvr_laguna_tz_init(struct pvr_laguna_tz *tz, struct device *dev)
 {
 	tz->dev = dev;
@@ -918,12 +931,40 @@ int pvr_laguna_request_signed_firmware(struct pvr_device *pvr_dev)
 					pvr_laguna_release_firmware, pvr_dev);
 }
 
+/*
+ * The secure protocol exposes SEND, START and STOP, with no release of
+ * the signed image. Keep the staging claim across unbind and module reload
+ * until reboot. Runtime START on the authenticated binding skips staging.
+ */
+static struct device_node *staged_gpu_node;
+
+bool pvr_laguna_probe_blocked(struct device *dev)
+{
+	return dev->of_node && dev->of_node == READ_ONCE(staged_gpu_node);
+}
+
+static int pvr_laguna_claim_staging(struct device *dev)
+{
+	struct device_node *node = of_node_get(dev->of_node);
+
+	if (!node)
+		return -ENODEV;
+
+	if (cmpxchg(&staged_gpu_node, NULL, node)) {
+		of_node_put(node);
+		return -EBUSY;
+	}
+	__module_get(THIS_MODULE);
+	return 0;
+}
+
 static int pvr_laguna_stage_signed_fw(struct pvr_device *pvr_dev)
 {
 	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
 	const struct firmware *fw = pvr_dev->fw_dev.firmware;
 	u8 *carveout;
+	int err;
 
 	if (!laguna || !fw || !laguna->fw_body_size || !laguna->fw_hdr_size)
 		return -EINVAL;
@@ -938,6 +979,12 @@ static int pvr_laguna_stage_signed_fw(struct pvr_device *pvr_dev)
 	if (!carveout) {
 		drm_err(drm_dev, "failed to remap gpu_fw secure carveout\n");
 		return -ENOMEM;
+	}
+
+	err = pvr_laguna_claim_staging(drm_dev->dev);
+	if (err) {
+		memunmap(carveout);
+		return err;
 	}
 
 	memset(carveout, 0, PVR_LAGUNA_SECURE_FW_MEM_SIZE);
@@ -2898,58 +2945,55 @@ err_destroy:
 	return err;
 }
 
-static void pvr_laguna_fw_health_check_poll(struct pvr_device *pvr_dev)
+static int pvr_laguna_fw_health_check_poll(struct pvr_device *pvr_dev)
 {
-	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
+	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
+	struct pvr_laguna_fwif_ccb_ctl *ctl = laguna->kccb_ctl;
 	struct rogue_fwif_kccb_cmd cmd = {
 		.cmd_type = ROGUE_FWIF_KCCB_CMD_HEALTH_CHECK,
 	};
+	u32 before, executed, rd, wr, mask, slot = U32_MAX;
 	ktime_t deadline;
-	u32 before_exec;
-	u32 slot = 0;
-	u32 exec = 0;
-	bool done = false;
 	int err;
 
-	before_exec = READ_ONCE(laguna->fwif_osdata->kccb_cmds_executed);
-	err = pvr_kccb_send_cmd_powered(pvr_dev, &cmd, &slot);
-	if (err) {
-		drm_warn(drm_dev, "Volcanic FW health check send failed (%d)\n",
-			 err);
-		return;
+	rd = READ_ONCE(ctl->read_offset);
+	wr = READ_ONCE(ctl->write_offset);
+	mask = READ_ONCE(ctl->wrap_mask);
+	if (rd || wr || mask != PVR_LAGUNA_KCCB_NUMCMDS - 1) {
+		drm_err(drm_dev, "Laguna HEALTH_CHECK unexpected initial ring rd=%u wr=%u mask=%u\n",
+			rd, wr, mask);
+		return -EPROTO;
 	}
 
-	/*
-	 * DDK 25.3 KCCB_CMD_HEALTH_CHECK advances read_offset and increments
-	 * osdata->kccb_cmds_executed without writing kccb_rtn[slot] or raising
-	 * a host IRQ.
-	 */
+	before = READ_ONCE(laguna->fwif_osdata->kccb_cmds_executed);
+	err = pvr_kccb_send_cmd_powered(pvr_dev, &cmd, &slot);
+	if (err)
+		return err;
+
+	wr = READ_ONCE(ctl->write_offset);
+	if (slot || wr != 1 || READ_ONCE(laguna->kccb[0].cmd_type) != PVR_LAGUNA_KCCB_CMD_HEALTH_CHECK) {
+		drm_err(drm_dev, "Laguna HEALTH_CHECK publication unconfirmed slot=%u wr=%u\n",
+			slot, wr);
+		return -EPROTO;
+	}
+
 	deadline = ktime_add_us(ktime_get(), PVR_LAGUNA_FW_HEALTH_TIMEOUT_US);
-	while (ktime_before(ktime_get(), deadline)) {
-		exec = READ_ONCE(laguna->fwif_osdata->kccb_cmds_executed);
-		if (exec != before_exec &&
-		    READ_ONCE(laguna->kccb_ctl->read_offset) ==
-		    READ_ONCE(laguna->kccb_ctl->write_offset)) {
-			done = true;
-			break;
+	for (;;) {
+		rd = READ_ONCE(ctl->read_offset);
+		executed = READ_ONCE(laguna->fwif_osdata->kccb_cmds_executed);
+		if (rd == 1 && executed == before + 1U) {
+			drm_info(drm_dev, "Laguna HEALTH_CHECK consumed rd=1 wr=1 mask=%u executed=%u->%u\n",
+				 mask, before, executed);
+			return 0;
 		}
+		if (!ktime_before(ktime_get(), deadline))
+			break;
 		usleep_range(200, 500);
 	}
-
-	if (done) {
-		drm_info(drm_dev,
-			 "Volcanic FW KCCB HEALTH_CHECK passed (slot=%u, woff=%u, roff=%u, executed=%u)\n",
-			 slot, READ_ONCE(laguna->kccb_ctl->write_offset),
-			 READ_ONCE(laguna->kccb_ctl->read_offset), exec);
-	} else {
-		drm_warn(drm_dev,
-			 "Volcanic FW KCCB HEALTH_CHECK timed out (slot=%u, woff=%u, roff=%u, executed=%u)\n",
-			 slot, READ_ONCE(laguna->kccb_ctl->write_offset),
-			 READ_ONCE(laguna->kccb_ctl->read_offset),
-			 READ_ONCE(laguna->fwif_osdata->kccb_cmds_executed));
-		pvr_laguna_dump_fw_state(pvr_dev, "health-poll-timeout");
-	}
+	drm_warn(drm_dev, "Laguna HEALTH_CHECK unconfirmed rd=%u wr=1 executed=%u->%u\n",
+		 rd, before, executed);
+	return -ETIMEDOUT;
 }
 
 /* Called only from the IRQ thread after acknowledging a pending FW source. */
@@ -2958,11 +3002,13 @@ void pvr_laguna_note_fw_irq(struct pvr_device *pvr_dev)
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
 	u32 target = smp_load_acquire(&laguna->irq_probe_target);
 
-	if (target && READ_ONCE(*laguna->mmucache_sync) == target)
+	if (target && READ_ONCE(*laguna->mmucache_sync) == target) {
 		WRITE_ONCE(laguna->irq_probe_seen, target);
+		wake_up_all(&pvr_dev->kccb.rtn_q);
+	}
 }
 
-void pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev)
+int pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev)
 {
 	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
@@ -2978,7 +3024,7 @@ void pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev)
 
 	if (!laguna || !READ_ONCE(laguna->fw_kccb_ready) ||
 	    !laguna->fwif_mmucache_sync_obj || !laguna->mmucache_sync)
-		return;
+		return -ENODEV;
 
 	sync_target = ++laguna->mmucache_sync_seq;
 	if (!sync_target)
@@ -3005,7 +3051,7 @@ void pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev)
 		WRITE_ONCE(laguna->irq_probe_target, 0);
 		drm_warn(drm_dev, "Volcanic FW IRQ health check send failed (%d)\n",
 			 err);
-		return;
+		return err;
 	}
 
 	/* A shared-memory update alone can satisfy wait_event even when the
@@ -3022,7 +3068,7 @@ void pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev)
 			 "Volcanic MMUCACHE IRQ unconfirmed (slot=%u, rtn=%#x, sync=%u/%u, fw_irq_count=%u->%u)\n",
 			 slot, rtn, sync_val, sync_target, fw_irqs_before,
 			 READ_ONCE(laguna->fwif_osdata->interrupt_count));
-		return;
+		return -ETIMEDOUT;
 	}
 
 	drm_info(drm_dev,
@@ -3030,6 +3076,7 @@ void pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev)
 		 sync_target, pvr_dev->irq, slot, rtn,
 		 READ_ONCE(laguna->fwif_osdata->kccb_cmds_executed), fw_irqs_before,
 		 READ_ONCE(laguna->fwif_osdata->interrupt_count));
+	return 0;
 }
 
 int pvr_laguna_wait_pow_off(struct pvr_device *pvr_dev)
@@ -3201,6 +3248,124 @@ static int pvr_laguna_read_opp_info(struct pvr_device *pvr_dev)
 	return 0;
 }
 
+/*
+ * The platform bus can detach its primary domain after unbind. Keep a
+ * separate genpd consumer through cold admission, including DRM registration.
+ * Its notifiers do not reference the platform device's devres.
+ */
+static int pvr_laguna_bind_pd_notify(struct notifier_block *nb,
+				      unsigned long event, void *data)
+{
+	return event == GENPD_NOTIFY_PRE_OFF ? notifier_from_errno(-EBUSY) : NOTIFY_DONE;
+}
+
+static int pvr_laguna_bind_sleep_notify(struct notifier_block *nb,
+					 unsigned long event, void *data)
+{
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		return notifier_from_errno(-EBUSY);
+	default:
+		return NOTIFY_DONE;
+	}
+}
+
+static void pvr_laguna_bind_guard_put(void *data)
+{
+	struct pvr_laguna_data *laguna = data;
+
+	if (laguna->bind_retained)
+		return;
+
+	unregister_pm_notifier(&laguna->bind_sleep_nb);
+	dev_pm_genpd_remove_notifier(laguna->bind_pd);
+	dev_pm_domain_detach(laguna->bind_pd, false);
+	laguna->bind_pd = NULL;
+	module_put(THIS_MODULE);
+}
+
+static int pvr_laguna_bind_guard_get(struct pvr_device *pvr_dev)
+{
+	struct pvr_laguna_data *laguna = pvr_dev->laguna;
+	struct device *dev = from_pvr_device(pvr_dev)->dev;
+	int err;
+
+	if (!try_module_get(THIS_MODULE))
+		return -ENODEV;
+
+	/* The platform bus already attached dev itself to domain index 0. */
+	laguna->bind_pd = genpd_dev_pm_attach_by_id(dev, 0);
+	if (IS_ERR_OR_NULL(laguna->bind_pd)) {
+		err = laguna->bind_pd ? PTR_ERR(laguna->bind_pd) : -ENODEV;
+		goto err_module;
+	}
+
+	laguna->bind_pd_nb.notifier_call = pvr_laguna_bind_pd_notify;
+	err = dev_pm_genpd_add_notifier(laguna->bind_pd, &laguna->bind_pd_nb);
+	if (err)
+		goto err_detach;
+	laguna->bind_sleep_nb.notifier_call = pvr_laguna_bind_sleep_notify;
+	err = register_pm_notifier(&laguna->bind_sleep_nb);
+	if (err)
+		goto err_pd_notifier;
+
+	return devm_add_action_or_reset(dev, pvr_laguna_bind_guard_put, laguna);
+
+err_pd_notifier:
+	dev_pm_genpd_remove_notifier(laguna->bind_pd);
+err_detach:
+	dev_pm_domain_detach(laguna->bind_pd, false);
+err_module:
+	laguna->bind_pd = NULL;
+	module_put(THIS_MODULE);
+	return err;
+}
+
+static void pvr_laguna_bind_retain(struct pvr_device *pvr_dev)
+{
+	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
+	struct pvr_laguna_data *laguna = pvr_dev->laguna;
+
+	/* The caller still owns the probe PM ref. The RISC-V may still
+	 * access the kernel VM and FWIF objects even after a manual unbind.
+	 */
+	drm_dev_get(drm_dev);
+	WRITE_ONCE(laguna->fw_kccb_ready, false);
+	WRITE_ONCE(laguna->fw_wedged, true);
+	laguna->bind_retained = true;
+	drm_err(drm_dev, "Laguna boot quiescence unconfirmed; retaining GPU memory and power until reboot\n");
+}
+
+int pvr_laguna_bind_stop(struct pvr_device *pvr_dev)
+{
+	int err = pvr_laguna_fw_stop(pvr_dev);
+
+	if (err)
+		pvr_laguna_bind_retain(pvr_dev);
+	return err;
+}
+
+static int pvr_laguna_bind_start(struct pvr_device *pvr_dev)
+{
+	int err;
+
+	err = pvr_laguna_fw_start(pvr_dev);
+	if (err) {
+		/* Auth completed above. An error from START can be a partial start. */
+		pvr_laguna_bind_retain(pvr_dev);
+		return err;
+	}
+
+	err = pvr_laguna_fw_wait_boot(pvr_dev);
+	if (!err)
+		err = pvr_laguna_fw_health_check_poll(pvr_dev);
+	if (err)
+		pvr_laguna_bind_stop(pvr_dev);
+	return err;
+}
+
 int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 {
 	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
@@ -3229,6 +3394,10 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 	 * 2 MiB secure carveout, sets up FW_PT_HEAP, and completes TF-A
 	 * OEM_GPU_CONTROL_SETUP before we populate FW_SHARED_HEAP.
 	 */
+	err = pvr_laguna_bind_guard_get(pvr_dev);
+	if (err)
+		return dev_err_probe(drm_dev->dev, err, "Laguna power retention unavailable\n");
+
 	err = pvr_laguna_fw_auth(pvr_dev);
 	if (err)
 		return err;
@@ -3278,17 +3447,10 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 	if (err)
 		goto err_remove_secure_rsvd;
 
-	err = pvr_laguna_fw_start(pvr_dev);
-	if (err)
-		goto err_destroy_fwif;
+	err = pvr_laguna_bind_start(pvr_dev);
+	if (!err || laguna->bind_retained)
+		return err;
 
-	if (!pvr_laguna_fw_wait_boot(pvr_dev))
-		pvr_laguna_fw_health_check_poll(pvr_dev);
-
-	WRITE_ONCE(fw_dev->initialised, true);
-	return 0;
-
-err_destroy_fwif:
 	pvr_laguna_fwif_destroy_structures(pvr_dev);
 err_remove_secure_rsvd:
 	drm_mm_remove_node(&laguna->fw_secure_rsvd);
@@ -3444,12 +3606,10 @@ static void pvr_laguna_devfreq_opps_remove(void *data)
 	dev_pm_opp_remove_all_dynamic(data);
 }
 
-static int pvr_laguna_devfreq_init(struct pvr_device *pvr_dev,
+static int pvr_laguna_opps_init(struct pvr_device *pvr_dev,
 				    struct pvr_laguna_data *laguna)
 {
 	struct device *dev = from_pvr_device(pvr_dev)->dev;
-	struct thermal_cooling_device *cooling;
-	struct devfreq *df;
 	int err;
 
 	if (!IS_ENABLED(CONFIG_PM_DEVFREQ) || !laguna->pf_state_clk)
@@ -3470,6 +3630,24 @@ static int pvr_laguna_devfreq_init(struct pvr_device *pvr_dev,
 	if (err)
 		return err;
 
+	laguna->opps_available = true;
+	return 0;
+}
+
+/* Probe still holds power here. Keep governor and thermal requests out of
+ * secure START, the admission checks, and retained failed probes.
+ */
+void pvr_laguna_bind_complete(struct pvr_device *pvr_dev)
+{
+	struct device *dev = from_pvr_device(pvr_dev)->dev;
+	struct pvr_laguna_data *laguna = pvr_dev->laguna;
+	struct thermal_cooling_device *cooling;
+	struct devfreq *df;
+
+	devm_release_action(dev, pvr_laguna_bind_guard_put, laguna);
+	if (!laguna->opps_available)
+		return;
+
 	pvr_laguna_devfreq_profile.initial_freq =
 		pvr_laguna_get_core_clk_rate(pvr_dev);
 	df = devm_devfreq_add_device(dev, &pvr_laguna_devfreq_profile,
@@ -3478,11 +3656,10 @@ static int pvr_laguna_devfreq_init(struct pvr_device *pvr_dev,
 	if (IS_ERR(df)) {
 		dev_warn(dev, "Laguna GPU devfreq registration failed (%ld)\n",
 			 PTR_ERR(df));
-		return 0;
+		return;
 	}
 
 	laguna->devfreq = df;
-	devfreq_suspend_device(df);
 
 	if (IS_ENABLED(CONFIG_DEVFREQ_THERMAL)) {
 		cooling = of_devfreq_cooling_register(dev->of_node, df);
@@ -3496,8 +3673,6 @@ static int pvr_laguna_devfreq_init(struct pvr_device *pvr_dev,
 						 cooling);
 		}
 	}
-
-	return 0;
 }
 
 static int pvr_laguna_power_init(struct pvr_device *pvr_dev)
@@ -3511,11 +3686,12 @@ static int pvr_laguna_power_init(struct pvr_device *pvr_dev)
 	};
 	int err;
 
-	laguna = devm_kzalloc(dev, sizeof(*laguna), GFP_KERNEL);
+	laguna = drmm_kzalloc(drm_dev, sizeof(*laguna), GFP_KERNEL);
 	if (!laguna)
 		return -ENOMEM;
 
 	laguna->pvr_dev = pvr_dev;
+	init_completion(&laguna->bind_done);
 	spin_lock_init(&laguna->restart_lock);
 	INIT_DELAYED_WORK(&laguna->freelist_work, pvr_laguna_freelist_worker);
 	INIT_WORK(&laguna->restart_work, pvr_laguna_restart_worker);
@@ -3582,8 +3758,11 @@ static int pvr_laguna_power_init(struct pvr_device *pvr_dev)
 		return err;
 
 	pvr_laguna_tz_init(&laguna->tz, dev);
+	err = devm_add_action_or_reset(dev, pvr_laguna_tz_release, laguna);
+	if (err)
+		return err;
 	pvr_dev->laguna = laguna;
-	return pvr_laguna_devfreq_init(pvr_dev, laguna);
+	return pvr_laguna_opps_init(pvr_dev, laguna);
 }
 
 static int pvr_laguna_power_on(struct pvr_device *pvr_dev)
