@@ -142,7 +142,12 @@ pvr_power_fw_enable(struct pvr_device *pvr_dev, bool rpm_resume)
 {
 	int err;
 
-	if (rpm_resume)
+	/*
+	 * On Laguna the boot acknowledgement is polled in shared memory.
+	 * Keep the level IRQ masked until firmware is ready for register
+	 * access. Any event it raises in the meantime remains pending.
+	 */
+	if (rpm_resume && !pvr_dev->laguna)
 		enable_irq(pvr_dev->irq);
 
 	err = pvr_fw_start(pvr_dev);
@@ -156,6 +161,8 @@ pvr_power_fw_enable(struct pvr_device *pvr_dev, bool rpm_resume)
 			pvr_fw_stop(pvr_dev);
 			goto out;
 		}
+		if (rpm_resume)
+			enable_irq(pvr_dev->irq);
 	} else if (pvr_dev->fw_dev.fwif_sysinit) {
 		err = pvr_wait_for_fw_boot(pvr_dev);
 		if (err) {
@@ -173,7 +180,7 @@ pvr_power_fw_enable(struct pvr_device *pvr_dev, bool rpm_resume)
 	return 0;
 
 out:
-	if (rpm_resume)
+	if (rpm_resume && !pvr_dev->laguna)
 		disable_irq(pvr_dev->irq);
 
 	return err;
