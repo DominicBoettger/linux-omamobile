@@ -13,6 +13,8 @@
 #include <linux/kexec.h>
 #include <linux/kmod.h>
 #include <linux/kmsg_dump.h>
+#include <linux/of.h>
+#include <linux/rango-reboot.h>
 #include <linux/rcupdate.h>
 #include <linux/reboot.h>
 #include <linux/sched/signal.h>
@@ -792,6 +794,13 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
 			break;
 		}
 		buffer[sizeof(buffer) - 1] = '\0';
+
+		/* Rango's firmware needs a verified reason before shutdown. */
+		if (of_machine_is_compatible("google,lga-rango")) {
+			ret = rango_reboot_prepare(buffer);
+			if (ret)
+				break;
+		}
 
 		kernel_restart(buffer);
 		break;

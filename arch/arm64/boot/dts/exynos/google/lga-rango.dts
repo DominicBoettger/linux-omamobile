@@ -303,6 +303,11 @@
 	master_arb_en = <0>;
 	prescalar = <4>;
 	status = "okay";
+
+	max77779sp@1 {
+		compatible = "maxim,max77779sp-spmi";
+		reg = <0x1 SPMI_USID>;
+	};
 };
 
 &max77779_fg {
