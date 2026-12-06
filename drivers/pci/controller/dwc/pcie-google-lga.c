@@ -35,6 +35,9 @@
 #include "../../pci.h"
 #include "pcie-designware.h"
 
+#define LGA_PCIE_S5400_ROM_DEVICE_ID	0xa5a5
+#define LGA_PCIE_S5400_ROM_MSI_CTRL	(0x50 + PCI_MSI_FLAGS)
+
 #define LGA_PCIE_SII_RST_STS		0x1c
 #define LGA_PCIE_SII_SMLH_REQ_RST_NOT	BIT(1)
 #define LGA_PCIE_SII_PM_MSG		0x24
@@ -139,6 +142,7 @@ struct google_lga_pcie {
 	bool l1_pwrgate_disable;
 	bool allow_suspend_in_linkup;
 	bool on_demand;
+	bool s5400_rom_msi_quirk;
 	bool poweron_active;
 	bool enumeration_done;
 	bool auto_gate_enabled;
@@ -509,6 +513,7 @@ static int google_lga_pcie_pci_cfg_access(struct pci_bus *bus,
 	struct google_lga_pcie *lga = google_lga_pcie_from_bus(bus);
 	struct pci_ops *orig_ops = google_lga_pcie_orig_ops(lga, bus);
 	unsigned long flags;
+	u32 id;
 	int ret;
 
 	raw_spin_lock_irqsave(&lga->cfg_lock, flags);
@@ -521,6 +526,22 @@ static int google_lga_pcie_pci_cfg_access(struct pci_bus *bus,
 	}
 	ret = write ? orig_ops->write(bus, devfn, where, size, *val) :
 		      orig_ops->read(bus, devfn, where, size, val);
+
+	/*
+	 * The Samsung boot ROM reports one MSI vector. The stock Laguna
+	 * controller reports MMC=4 (16 vectors) for this function so the
+	 * modem driver can allocate its six boot and data interrupts.
+	 * Adjust only the returned capability, leaving config writes to PCI.
+	 */
+	if (ret == PCIBIOS_SUCCESSFUL && !write && lga->s5400_rom_msi_quirk &&
+	    bus->parent && pci_is_root_bus(bus->parent) &&
+	    devfn == PCI_DEVFN(0, 0) && where == LGA_PCIE_S5400_ROM_MSI_CTRL &&
+	    size == sizeof(u16) && !(*val & PCI_MSI_FLAGS_QMASK) &&
+	    orig_ops->read(bus, devfn, PCI_VENDOR_ID, sizeof(u32), &id) ==
+	    PCIBIOS_SUCCESSFUL &&
+	    id == (LGA_PCIE_S5400_ROM_DEVICE_ID << 16 | PCI_VENDOR_ID_SAMSUNG))
+		*val |= FIELD_PREP(PCI_MSI_FLAGS_QMASK, 4);
+
 	raw_spin_unlock_irqrestore(&lga->cfg_lock, flags);
 
 	return ret;
@@ -1479,6 +1500,8 @@ static void google_lga_pcie_parse_dt(struct device *dev,
 	lga->domain = of_get_pci_domain_nr(dev->of_node);
 	if (lga->domain < 0)
 		lga->domain = 0;
+	lga->s5400_rom_msi_quirk = lga->domain == 0 &&
+		of_machine_is_compatible("google,lga-rango");
 
 	lga->max_link_speed = 4;
 	if (!device_property_read_u32(dev, "max-link-speed", &val))
