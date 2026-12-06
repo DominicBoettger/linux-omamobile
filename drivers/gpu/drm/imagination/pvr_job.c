@@ -17,7 +17,9 @@
 #include "pvr_stream_defs.h"
 #include "pvr_sync.h"
 #include "pvr_trace.h"
+#include "pvr_vm.h"
 
+#include <drm/drm_drv.h>
 #include <drm/drm_exec.h>
 #include <drm/drm_gem.h>
 #include <linux/types.h>
@@ -38,10 +40,12 @@ static void pvr_job_destroy(struct pvr_job *job)
 	/* Laguna free_job can hold the final reference after file close.
 	 * Context teardown stops and drains the scheduler that called us.
 	 */
-	if (job->ctx && job->pvr_dev->laguna)
+	if (job->ctx && job->pvr_dev->laguna) {
+		pvr_vm_job_put(job->ctx->vm_ctx);
 		pvr_context_put_deferred(job->ctx);
-	else
+	} else {
 		pvr_context_put(job->ctx);
+	}
 
 	kfree(job->cmd);
 	kfree(job);
@@ -771,6 +775,9 @@ create_job(struct pvr_device *pvr_dev,
 		err = -EINVAL;
 		goto err_put_job;
 	}
+
+	if (pvr_dev->laguna)
+		pvr_vm_job_get(job->ctx->vm_ctx);
 
 	if (args->hwrt.set_handle) {
 		job->hwrt = pvr_hwrt_data_lookup(pvr_file, args->hwrt.set_handle,
