@@ -251,6 +251,10 @@ struct pvr_laguna_data {
 	struct pvr_laguna_fwif_fwccb_cmd *fwccb;
 	u32 *power_sync;
 	u32 *mmucache_sync;
+	/* Serializes MMUCACHE publishers through acknowledgement, including
+	 * discovery of pending flush flags and the initial IRQ proof.
+	 */
+	struct mutex mmucache_lock;
 	u32 mmucache_sync_seq;
 	u32 irq_probe_target; /* Nonzero only during the probe's MMUCACHE check. */
 	u32 irq_probe_seen; /* Matching sync value observed by the OS0 IRQ thread. */
@@ -282,6 +286,7 @@ int pvr_laguna_fw_start(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_stop(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_wait_boot(struct pvr_device *pvr_dev);
 void pvr_laguna_note_fw_irq(struct pvr_device *pvr_dev);
+int pvr_laguna_mmu_flush(struct pvr_device *dev);
 int pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev);
 void pvr_laguna_slc_program_lut(struct pvr_device *pvr_dev);
 int pvr_laguna_mba_send_msg(struct pvr_device *pvr_dev, u32 client_idx, u32 msg);
