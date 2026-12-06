@@ -15,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/soc/google/lga-aoc.h>
@@ -214,11 +215,19 @@ struct lga_aoc_cmd_in_modem_start2 {
 } __packed;
 
 #if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+#define LGA_AOC_VOICE_SINK_AP U8_MAX /* Driver-only route; never sent to AoC. */
+#define LGA_AOC_MODEM_MIC_INCALL 3
+
 /* ALSA's item order differs from firmware's MODEM_INPUT_START_2 IDs. */
-static const u8 lga_aoc_voice_mic_fw_ids[] = { 0, 0, 2, 1, 3 };
+static const u8 lga_aoc_voice_mic_fw_ids[] = { 0, 0, 2, 1, LGA_AOC_MODEM_MIC_INCALL };
+
+static bool ap_voice;
+module_param(ap_voice, bool, 0444);
+MODULE_PARM_DESC(ap_voice, "Allow the experimental Rango AP voice route");
 
 struct lga_aoc_voice {
 	struct mutex lock;
+	bool ap_available;
 	bool enabled;
 	bool faulted;
 	bool notified;
@@ -1184,8 +1193,13 @@ static int lga_aoc_voice_open_route_locked(struct lga_aoc_audio *audio)
 		return -EIO;
 	if (voice->mic_active)
 		return 0;
-	if (voice->sink != LGA_AOC_SINK_BT && voice->sink != LGA_AOC_SINK_USB)
+	mic.mic_input_source = lga_aoc_voice_mic_fw_ids[voice->mic_item];
+	if (voice->sink == LGA_AOC_VOICE_SINK_AP) {
+		if (!voice->ap_available || mic.mic_input_source != LGA_AOC_MODEM_MIC_INCALL)
+			return -ENODEV;
+	} else if (voice->sink != LGA_AOC_SINK_BT && voice->sink != LGA_AOC_SINK_USB) {
 		return -ENODEV;
+	}
 
 	/* Save and restore the previous DSP mode; a call must not leave the AoC
 	 * in Telephony mode after the modem and route have stopped.
@@ -1205,7 +1219,6 @@ static int lga_aoc_voice_open_route_locked(struct lga_aoc_audio *audio)
 	/* The stock Rango kernel defaults ft_aec_ref_source to DEFAULT (0),
 	 * which maps ref_input_source to the chosen mic_input_source.
 	 */
-	mic.mic_input_source = lga_aoc_voice_mic_fw_ids[voice->mic_item];
 	mic.ref_input_source = mic.mic_input_source;
 	voice->mic_active = true; /* Treat a timed-out command as possibly applied. */
 	ret = lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_MODEM_START2,
@@ -1246,18 +1259,21 @@ static int lga_aoc_voice_start_call_locked(struct lga_aoc_audio *audio)
 	if (!voice->mic_active || !voice->dsp_mode_changed)
 		return -EPIPE;
 
-	/* DSP requires mic source active before the sink is activated. */
-	voice->sink_active = true; /* A timeout may still mean the sink is active. */
-	ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SINK2,
-				&sink, sizeof(sink), NULL, 0);
-	if (ret < 0)
-		goto unwind;
+	/* Stock INCALL_RX selects no physical firmware sink for the AP route. */
+	if (voice->sink != LGA_AOC_VOICE_SINK_AP) {
+		/* A timeout may still mean the sink is active. */
+		voice->sink_active = true;
+		ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SINK2,
+						&sink, sizeof(sink), NULL, 0);
+		if (ret < 0)
+			goto unwind;
 
-	voice->sink_bound = true;
-	ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_BIND2,
-				&bind, sizeof(bind), NULL, 0);
-	if (ret < 0)
-		goto unwind;
+		voice->sink_bound = true;
+		ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_BIND2,
+						&bind, sizeof(bind), NULL, 0);
+		if (ret < 0)
+			goto unwind;
+	}
 
 	/* Stock notifies CPIF before issuing MODEM_START so PCIe remains awake. */
 	voice->notified = true;
@@ -1781,11 +1797,24 @@ static const struct soc_enum lga_aoc_voice_mic_enum =
 			    lga_aoc_voice_mic_texts);
 
 static const char * const lga_aoc_voice_sink_texts[] = {
-	"Bluetooth", "USB", "Disabled",
+	"Bluetooth", "USB", "Disabled", "Application Processor",
 };
-static const struct soc_enum lga_aoc_voice_sink_enum =
-	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(lga_aoc_voice_sink_texts),
-			    lga_aoc_voice_sink_texts);
+static const u8 lga_aoc_voice_sinks[] = {
+	LGA_AOC_SINK_BT, LGA_AOC_SINK_USB, LGA_AOC_SINK_NONE, LGA_AOC_VOICE_SINK_AP,
+};
+static_assert(ARRAY_SIZE(lga_aoc_voice_sink_texts) == ARRAY_SIZE(lga_aoc_voice_sinks));
+
+static int lga_aoc_voice_sink_info(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_info *uinfo)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
+	unsigned int items = ARRAY_SIZE(lga_aoc_voice_sink_texts);
+
+	if (!audio->voice.ap_available)
+		items--; /* The optional AP route is the last enum item. */
+	return snd_ctl_enum_info(uinfo, 1, items, lga_aoc_voice_sink_texts);
+}
 
 static int lga_aoc_voice_enable_get(struct snd_kcontrol *kcontrol,
 				   struct snd_ctl_elem_value *ucontrol)
@@ -1871,9 +1900,12 @@ static int lga_aoc_voice_sink_get(struct snd_kcontrol *kcontrol,
 	unsigned int item;
 
 	mutex_lock(&audio->voice.lock);
-	item = audio->voice.sink == LGA_AOC_SINK_BT ? 0 :
-	       audio->voice.sink == LGA_AOC_SINK_USB ? 1 : 2;
+	for (item = 0; item < ARRAY_SIZE(lga_aoc_voice_sinks); item++)
+		if (lga_aoc_voice_sinks[item] == audio->voice.sink)
+			break;
 	mutex_unlock(&audio->voice.lock);
+	if (item == ARRAY_SIZE(lga_aoc_voice_sinks))
+		return -EINVAL;
 	ucontrol->value.enumerated.item[0] = item;
 	return 0;
 }
@@ -1886,10 +1918,11 @@ static int lga_aoc_voice_sink_put(struct snd_kcontrol *kcontrol,
 	unsigned int item = ucontrol->value.enumerated.item[0];
 	u8 sink;
 
-	if (item >= ARRAY_SIZE(lga_aoc_voice_sink_texts))
+	if (item >= ARRAY_SIZE(lga_aoc_voice_sinks))
 		return -EINVAL;
-	sink = item == 0 ? LGA_AOC_SINK_BT :
-	       item == 1 ? LGA_AOC_SINK_USB : LGA_AOC_SINK_NONE;
+	sink = lga_aoc_voice_sinks[item];
+	if (sink == LGA_AOC_VOICE_SINK_AP && !audio->voice.ap_available)
+		return -ENODEV;
 	mutex_lock(&audio->voice.lock);
 	if (audio->voice.faulted) {
 		mutex_unlock(&audio->voice.lock);
@@ -1953,8 +1986,13 @@ static const struct snd_kcontrol_new lga_aoc_controls[] = {
 			    lga_aoc_voice_enable_put),
 	SOC_ENUM_EXT("Voice Call Mic Source", lga_aoc_voice_mic_enum,
 		     lga_aoc_voice_mic_get, lga_aoc_voice_mic_put),
-	SOC_ENUM_EXT("Voice Call Sink", lga_aoc_voice_sink_enum,
-		     lga_aoc_voice_sink_get, lga_aoc_voice_sink_put),
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Voice Call Sink",
+		.info = lga_aoc_voice_sink_info,
+		.get = lga_aoc_voice_sink_get,
+		.put = lga_aoc_voice_sink_put,
+	},
 #endif
 };
 
@@ -2030,6 +2068,27 @@ static const struct snd_soc_component_driver lga_aoc_component_drv = {
 SND_SOC_DAILINK_DEF(lga_aoc_dummy_codec,
 		    DAILINK_COMP_ARRAY(COMP_DUMMY()));
 
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+static bool lga_aoc_ap_voice_available(struct lga_aoc_audio *audio)
+{
+	struct lga_aoc_service_info cap, pb;
+
+	if (!ap_voice || !of_machine_is_compatible("google,lga-rango") ||
+	    !audio->have_in_ctrl || !audio->have_out_ctrl)
+		return false;
+
+	if (lga_aoc_find_service(audio->aoc_dev, "audio_incall_cap_0", &cap) ||
+	    lga_aoc_find_service(audio->aoc_dev, "audio_incall_pb_1", &pb))
+		return false;
+
+	/* CP4A has a 16 KiB, single-slot, one-direction ring per stream. */
+	return cap.type == LGA_AOC_SVC_RING && cap.up_size == 16384 &&
+	       cap.up_slots == 1 && !cap.down_size && !cap.down_slots &&
+	       pb.type == LGA_AOC_SVC_RING && pb.down_size == 16384 &&
+	       pb.down_slots == 1 && !pb.up_size && !pb.up_slots;
+}
+#endif
+
 static int lga_aoc_audio_probe(struct platform_device *pdev)
 {
 	struct device *aoc_dev = pdev->dev.parent;
@@ -2091,6 +2150,10 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 				  &audio->in_ctrl) &&
 	    audio->in_ctrl.type == LGA_AOC_SVC_QUEUE)
 		audio->have_in_ctrl = true;
+
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+	audio->voice.ap_available = lga_aoc_ap_voice_available(audio);
+#endif
 
 	if (audio->have_out_ctrl &&
 	    !lga_aoc_find_service(aoc_dev, playback_service, &audio->pb.svc) &&
