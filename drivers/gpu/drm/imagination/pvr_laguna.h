@@ -21,6 +21,7 @@
 
 #include <linux/completion.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
@@ -190,6 +191,13 @@ struct pvr_laguna_data {
 	bool fw_running;
 	bool fw_kccb_ready;
 	bool fw_wedged;
+	struct completion bind_done;
+	bool bind_admitted;
+	bool bind_retained;
+	bool opps_available;
+	struct device *bind_pd;
+	struct notifier_block bind_pd_nb;
+	struct notifier_block bind_sleep_nb;
 
 	/* Shared FW heap (gpu_fw@b9f00000 + 2 MiB, 30 MiB pre-mapped by Trusty). */
 	void *fw_shared_cpu;
@@ -257,12 +265,15 @@ extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_laguna;
 
 int pvr_laguna_request_signed_firmware(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_init(struct pvr_device *pvr_dev);
+bool pvr_laguna_probe_blocked(struct device *dev);
+void pvr_laguna_bind_complete(struct pvr_device *pvr_dev);
+int pvr_laguna_bind_stop(struct pvr_device *pvr_dev);
 void pvr_laguna_fw_fini(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_start(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_stop(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_wait_boot(struct pvr_device *pvr_dev);
 void pvr_laguna_note_fw_irq(struct pvr_device *pvr_dev);
-void pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev);
+int pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev);
 int pvr_laguna_wait_pow_off(struct pvr_device *pvr_dev);
 void pvr_laguna_slc_program_lut(struct pvr_device *pvr_dev);
 int pvr_laguna_mba_send_msg(struct pvr_device *pvr_dev, u32 client_idx, u32 msg);
