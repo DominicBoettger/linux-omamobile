@@ -22,6 +22,7 @@
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_modeset_helper_vtables.h>
+#include <drm/drm_modeset_lock.h>
 #include <drm/drm_of.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_print.h>
@@ -43,6 +44,7 @@
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/timer.h>
+#include <linux/workqueue.h>
 
 #include "dc9x00_internal.h"
 #include "dc9x00_regs.h"
@@ -56,6 +58,7 @@ module_param(cmd_opt, int, 0644);
 MODULE_PARM_DESC(cmd_opt, "DC9x00 OUTPUT0_CMD_OPT value (default: 0 trigger mode)");
 
 #define DC9X00_MAX_PIPES	2
+#define DC9X00_RECOVERY_LIMIT	2
 
 struct dc9x00_drm;
 
@@ -71,6 +74,13 @@ struct dc9x00_pipe {
 	/* Published with the hardware trigger under priv->intr_lock. */
 	struct drm_pending_vblank_event *pending_event;
 	struct timer_list commit_watchdog;
+	/* Keep the last pair of submitted scanout buffers until the next
+	 * accepted flip, or a full reset if their latch timed out.
+	 */
+	struct drm_framebuffer *previous_fb, *submitted_fb;
+	bool needs_reset;
+	/* Consecutive automatic replays since a confirmed flip or fresh enable. */
+	unsigned int recovery_attempts;
 	atomic64_t irq_frm_start;
 	atomic64_t irq_frm_done;
 	atomic64_t irq_underrun;
@@ -103,6 +113,7 @@ struct dc9x00_drm {
 
 	/* Serializes pipeline enable/disable and HW reset across pipes */
 	struct mutex hw_lock;
+	struct work_struct recovery_work;
 	/* Serializes display-active memory fabric PM QoS floor votes */
 	struct mutex qos_lock;
 	struct device *qos_devs[DC9X00_QOS_NUM_DEVS];
@@ -282,8 +293,17 @@ static void dc9x00_handle_pipe_irq(struct dc9x00_pipe *pipe, u32 st0)
 			dc9x00_set_underrun_irq_locked(pipe, true);
 		}
 		timer_delete(&pipe->commit_watchdog);
+		if (pipe->pending_event)
+			pipe->recovery_attempts = 0;
 		dc9x00_complete_pending_event_locked(pipe, 0);
 	}
+}
+
+static void dc9x00_request_recovery_locked(struct dc9x00_pipe *pipe)
+{
+	lockdep_assert_held(&pipe->priv->intr_lock);
+	if (pipe->recovery_attempts < DC9X00_RECOVERY_LIMIT)
+		queue_work(system_long_wq, &pipe->priv->recovery_work);
 }
 
 static void dc9x00_commit_watchdog_fn(struct timer_list *t)
@@ -333,6 +353,8 @@ static void dc9x00_commit_watchdog_fn(struct timer_list *t)
 				     readl(priv->base + DC9X00_BE_DEBUG_REV_BURST_CNT),
 				     atomic64_read(&pipe->irq_te));
 	}
+	WRITE_ONCE(pipe->needs_reset, true);
+	dc9x00_request_recovery_locked(pipe);
 	dc9x00_complete_pending_event_locked(pipe, -ETIMEDOUT);
 unlock:
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
@@ -407,25 +429,142 @@ static void dc9x00_force_be_csr_read(struct dc9x00_drm *priv)
 		readl(priv->base + DC9X00_POST_PROCESS_OUT);
 }
 
-static void dc9x00_sw_reset(struct dc9x00_drm *priv)
+static bool dc9x00_sw_reset(struct dc9x00_drm *priv)
 {
+	bool completed = true;
 	u32 sts;
 
+	writel(DC9X00_FE0_INTR_SW_RST_DONE, priv->base + DC9X00_FE0_INTR_STATUS);
 	writel(DC9X00_FE0_INTR_SW_RST_DONE, priv->base + DC9X00_FE0_INTR_ENABLE);
 	writel(DC9X00_FE0_SW_RESET_RESET, priv->base + DC9X00_FE0_SW_RESET);
 	if (readl_poll_timeout(priv->base + DC9X00_FE0_INTR_STATUS, sts,
-			       sts & DC9X00_FE0_INTR_SW_RST_DONE, 100, 20000))
+			       sts & DC9X00_FE0_INTR_SW_RST_DONE, 100, 20000)) {
 		dev_warn(priv->dev, "FE0 SW reset poll timeout\n");
+		completed = false;
+	}
 	writel(DC9X00_FE0_INTR_SW_RST_DONE, priv->base + DC9X00_FE0_INTR_STATUS);
 	writel(0, priv->base + DC9X00_FE0_INTR_ENABLE);
 
+	writel(DC9X00_BE_INTR1_SW_RST_DONE, priv->base + DC9X00_BE_INTR_STATUS1);
 	writel(DC9X00_BE_INTR1_SW_RST_DONE, priv->base + DC9X00_BE_INTR_ENABLE1);
 	writel(DC9X00_BE_SW_RESET_RESET, priv->base + DC9X00_BE_SW_RESET);
 	if (readl_poll_timeout(priv->base + DC9X00_BE_INTR_STATUS1, sts,
-			       sts & DC9X00_BE_INTR1_SW_RST_DONE, 100, 20000))
+			       sts & DC9X00_BE_INTR1_SW_RST_DONE, 100, 20000)) {
 		dev_warn(priv->dev, "BE SW reset poll timeout\n");
+		completed = false;
+	}
 	writel(DC9X00_BE_INTR1_SW_RST_DONE, priv->base + DC9X00_BE_INTR_STATUS1);
 	writel(0, priv->base + DC9X00_BE_INTR_ENABLE1);
+
+	return completed;
+}
+
+static void dc9x00_put_scanout_buffers(struct dc9x00_pipe *pipe)
+{
+	drm_framebuffer_assign(&pipe->previous_fb, NULL);
+	drm_framebuffer_assign(&pipe->submitted_fb, NULL);
+}
+
+static void dc9x00_reset_outputs(struct dc9x00_drm *priv)
+{
+	bool reset_done;
+	unsigned int i;
+
+	lockdep_assert_held(&priv->hw_lock);
+	reset_done = dc9x00_sw_reset(priv);
+
+	dc9x00_force_be_csr_read(priv);
+	writel(readl(priv->base + DC9X00_BE_INTR_STATUS),
+	       priv->base + DC9X00_BE_INTR_STATUS);
+	writel(readl(priv->base + DC9X00_BE_INTR_STATUS1),
+	       priv->base + DC9X00_BE_INTR_STATUS1);
+	writel(readl(priv->base + DC9X00_BE_INTR_OVERFLOW),
+	       priv->base + DC9X00_BE_INTR_OVERFLOW);
+	writel(0, priv->base + DC9X00_BE_INTR_ENABLE);
+	/* All outputs are disabled here. Both fresh reset acknowledgements
+	 * and the W1C drain delimit the next frame-start epoch.
+	 */
+	readl(priv->base + DC9X00_BE_INTR_STATUS);
+	for (i = 0; i < priv->num_pipes; i++) {
+		if (reset_done)
+			dc9x00_put_scanout_buffers(&priv->pipes[i]);
+		WRITE_ONCE(priv->pipes[i].needs_reset, !reset_done);
+	}
+}
+
+/* devres detaches the DPU power domains before dropping the final pins,
+ * including when removal follows a failed reset.
+ */
+static void dc9x00_release_scanout_buffers(void *data)
+{
+	struct dc9x00_drm *priv = data;
+	unsigned int i;
+
+	for (i = 0; i < priv->num_pipes; i++)
+		dc9x00_put_scanout_buffers(&priv->pipes[i]);
+}
+
+/* Both CRTCs share the FE/BE reset. Replay the current active outputs as
+ * one blocking modeset, including commits swapped before the timeout.
+ */
+static int dc9x00_replay_active_outputs(struct dc9x00_drm *priv,
+				       struct drm_modeset_acquire_ctx *ctx)
+{
+	struct drm_atomic_commit *state;
+	bool requested = false;
+	unsigned long flags;
+	unsigned int i;
+	int ret = 0;
+
+	spin_lock_irqsave(&priv->intr_lock, flags);
+	for (i = 0; i < priv->num_pipes; i++) {
+		struct dc9x00_pipe *pipe = &priv->pipes[i];
+
+		if (pipe->crtc.state->active && pipe->needs_reset &&
+		    pipe->recovery_attempts < DC9X00_RECOVERY_LIMIT) {
+			pipe->recovery_attempts++;
+			requested = true;
+		}
+	}
+	spin_unlock_irqrestore(&priv->intr_lock, flags);
+	if (!requested)
+		return 0;
+
+	state = drm_atomic_commit_alloc(&priv->drm);
+	if (!state)
+		return -ENOMEM;
+	state->acquire_ctx = ctx;
+	for (i = 0; i < priv->num_pipes; i++) {
+		struct drm_crtc *crtc = &priv->pipes[i].crtc;
+		struct drm_crtc_state *cstate;
+
+		if (!crtc->state->active)
+			continue;
+		cstate = drm_atomic_get_crtc_state(state, crtc);
+		if (IS_ERR(cstate)) {
+			ret = PTR_ERR(cstate);
+			goto out;
+		}
+		cstate->connectors_changed = true;
+	}
+	ret = drm_atomic_commit(state);
+out:
+	drm_atomic_commit_put(state);
+	return ret;
+}
+
+static void dc9x00_recover_outputs(struct work_struct *work)
+{
+	struct dc9x00_drm *priv = container_of(work, struct dc9x00_drm, recovery_work);
+	struct drm_device *dev = &priv->drm;
+	struct drm_modeset_acquire_ctx ctx;
+	int ret;
+
+	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
+	ret = dc9x00_replay_active_outputs(priv, &ctx);
+	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
+	if (ret)
+		drm_err(&priv->drm, "Frame timeout recovery failed: %d\n", ret);
 }
 
 static int dc9x00_plane_atomic_check(struct drm_plane *plane,
@@ -458,6 +597,9 @@ static void dc9x00_plane_atomic_update(struct drm_plane *plane,
 	dma_addr_t paddr;
 	u8 id = pipe->id;
 	u32 fmt, cfg, w, h, roi_orig;
+
+	if (READ_ONCE(pipe->needs_reset))
+		return;
 
 	if (!pipe->active || !fb || !pstate->visible) {
 		if (pipe->active) {
@@ -513,7 +655,7 @@ static void dc9x00_plane_atomic_disable(struct drm_plane *plane,
 	struct dc9x00_drm *priv = pipe->priv;
 	u8 id = pipe->id;
 
-	if (!pipe->active)
+	if (!pipe->active || READ_ONCE(pipe->needs_reset))
 		return;
 
 	writel(0, priv->base + DC9X00_SH_LAYER_CONFIG(id));
@@ -614,23 +756,16 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 		 readl(priv->base + DC9X00_CHIP_REV),
 		 readl(priv->base + DC9X00_PRODUCT_ID), w, h);
 
-	if (!priv->active_mask) {
-		dc9x00_sw_reset(priv);
-		dc9x00_force_be_csr_read(priv);
-		writel(readl(priv->base + DC9X00_BE_INTR_STATUS),
-		       priv->base + DC9X00_BE_INTR_STATUS);
-		writel(readl(priv->base + DC9X00_BE_INTR_STATUS1),
-		       priv->base + DC9X00_BE_INTR_STATUS1);
-		writel(readl(priv->base + DC9X00_BE_INTR_OVERFLOW),
-		       priv->base + DC9X00_BE_INTR_OVERFLOW);
-		writel(0, priv->base + DC9X00_BE_INTR_ENABLE);
-	}
+	if (!priv->active_mask)
+		dc9x00_reset_outputs(priv);
 
 	intr_bits = DC9X00_BE_OUTPATH_FRM_START(id) |
 		    DC9X00_BE_OUTPATH_FRM_DONE(id) |
 		    DC9X00_BE_OUTPATH_TE_RISING(id);
 
 	spin_lock_irqsave(&priv->intr_lock, flags);
+	if (!drm_atomic_get_old_crtc_state(state, crtc)->active)
+		pipe->recovery_attempts = 0;
 	dc9x00_enable_output_clock(priv, id);
 
 	writel(intr_bits | DC9X00_BE_OUTPATH_UNDERRUN(id),
@@ -773,6 +908,8 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 	}
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
 
+	if (!READ_ONCE(pipe->needs_reset))
+		dc9x00_put_scanout_buffers(pipe);
 	pm_runtime_put_sync(priv->dev);
 
 	dc9x00_update_fabric_qos(priv);
@@ -788,6 +925,8 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct dc9x00_pipe *pipe = pipe_from_crtc(crtc);
 	struct dc9x00_drm *priv = pipe->priv;
 	struct drm_crtc_state *cstate = drm_atomic_get_new_crtc_state(state, crtc);
+	struct drm_framebuffer *retired_fb = NULL;
+	struct drm_plane_state *pstate;
 	u8 id = pipe->id;
 	u32 mux;
 	unsigned long flags;
@@ -801,6 +940,26 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 	if (cstate->event)
 		timer_delete_sync(&pipe->commit_watchdog);
 	spin_lock_irqsave(&priv->intr_lock, flags);
+	if (pipe->needs_reset) {
+		dc9x00_request_recovery_locked(pipe);
+		pipe->pending_event = cstate->event;
+		cstate->event = NULL;
+		dc9x00_complete_pending_event_locked(pipe, -EIO);
+		spin_unlock_irqrestore(&priv->intr_lock, flags);
+		return;
+	}
+
+	pstate = drm_atomic_get_new_plane_state(state, &pipe->primary);
+	if (pstate) {
+		struct drm_framebuffer *fb = pstate->visible ? pstate->fb : NULL;
+
+		if (fb)
+			drm_framebuffer_get(fb);
+		retired_fb = pipe->previous_fb;
+		pipe->previous_fb = pipe->submitted_fb;
+		pipe->submitted_fb = fb;
+	}
+
 	writel(DC9X00_LAYER0_REG_SWITCH, priv->base + DC9X00_LAYER_CONFIG(id));
 	writel(DC9X00_PANEL0_REG_SWITCH, priv->base + DC9X00_PANEL_CONFIG(id));
 	writel(DC9X00_OUTPUT0_REG_SWITCH, priv->base + DC9X00_OUTPUT_CONFIG(id));
@@ -823,6 +982,8 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 		mod_timer(&pipe->commit_watchdog, jiffies + msecs_to_jiffies(50));
 	}
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
+	if (retired_fb)
+		drm_framebuffer_put(retired_fb);
 }
 
 static const struct drm_crtc_helper_funcs dc9x00_crtc_helper_funcs = {
@@ -968,7 +1129,7 @@ static bool dc9x00_try_refresh_switch(struct drm_atomic_commit *state)
 		after = new;
 	}
 
-	if (!pipe || !READ_ONCE(pipe->active) ||
+	if (!pipe || READ_ONCE(pipe->needs_reset) || !READ_ONCE(pipe->active) ||
 	    !dw_dsi2h_can_switch_rate(pipe->bridge, &before->adjusted_mode, &after->adjusted_mode))
 		return false;
 
@@ -1263,14 +1424,15 @@ static int dc9x00_display_regs_show(struct seq_file *m, void *data)
 		struct dc9x00_pipe *pipe = &priv->pipes[i];
 
 		seq_printf(m,
-			   "pipe%u active=%d irqs: frm_start=%lld frm_done=%lld underrun=%lld te=%lld watchdog=%lld watchdog_latched_start=%lld\n",
+			   "pipe%u active=%d irqs: frm_start=%lld frm_done=%lld underrun=%lld te=%lld watchdog=%lld watchdog_latched_start=%lld needs_reset=%d\n",
 			   pipe->id, READ_ONCE(pipe->active),
 			   atomic64_read(&pipe->irq_frm_start),
 			   atomic64_read(&pipe->irq_frm_done),
 			   atomic64_read(&pipe->irq_underrun),
 			   atomic64_read(&pipe->irq_te),
 			   atomic64_read(&pipe->watchdog_fires),
-			   atomic64_read(&pipe->watchdog_latched_starts));
+			   atomic64_read(&pipe->watchdog_latched_starts),
+			   READ_ONCE(pipe->needs_reset));
 	}
 
 	ret = pm_runtime_get_if_active(priv->dev);
@@ -1401,6 +1563,7 @@ static int dc9x00_probe(struct platform_device *pdev)
 
 	drm = &priv->drm;
 	priv->dev = dev;
+	INIT_WORK(&priv->recovery_work, dc9x00_recover_outputs);
 	mutex_init(&priv->hw_lock);
 	mutex_init(&priv->qos_lock);
 	spin_lock_init(&priv->intr_lock);
@@ -1429,6 +1592,10 @@ static int dc9x00_probe(struct platform_device *pdev)
 		pd_cfg.pd_names = pd_names_single;
 		pd_cfg.num_pd_names = ARRAY_SIZE(pd_names_single);
 	}
+
+	ret = devm_add_action_or_reset(dev, dc9x00_release_scanout_buffers, priv);
+	if (ret)
+		return ret;
 
 	ret = devm_pm_domain_attach_list(dev, &pd_cfg, &priv->pd_list);
 	if (ret < 0)
@@ -1490,6 +1657,7 @@ static void dc9x00_remove(struct platform_device *pdev)
 
 	dc9x00_gpu_probe_debugfs_cleanup();
 	debugfs_remove_recursive(priv->debug_dir);
+	disable_work_sync(&priv->recovery_work);
 	drm_dev_unplug(&priv->drm);
 	drm_atomic_helper_shutdown(&priv->drm);
 	for (i = 0; i < priv->num_pipes; i++)
@@ -1501,22 +1669,32 @@ static void dc9x00_shutdown(struct platform_device *pdev)
 {
 	struct dc9x00_drm *priv = platform_get_drvdata(pdev);
 
-	if (priv)
+	if (priv) {
+		disable_work_sync(&priv->recovery_work);
 		drm_atomic_helper_shutdown(&priv->drm);
+	}
 }
 
 static int dc9x00_suspend(struct device *dev)
 {
 	struct dc9x00_drm *priv = dev_get_drvdata(dev);
+	int ret;
 
-	return drm_mode_config_helper_suspend(&priv->drm);
+	disable_work_sync(&priv->recovery_work);
+	ret = drm_mode_config_helper_suspend(&priv->drm);
+	if (ret)
+		enable_and_queue_work(system_long_wq, &priv->recovery_work);
+	return ret;
 }
 
 static int dc9x00_resume(struct device *dev)
 {
 	struct dc9x00_drm *priv = dev_get_drvdata(dev);
+	int ret;
 
-	return drm_mode_config_helper_resume(&priv->drm);
+	ret = drm_mode_config_helper_resume(&priv->drm);
+	enable_and_queue_work(system_long_wq, &priv->recovery_work);
+	return ret;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(dc9x00_pm_ops, dc9x00_suspend, dc9x00_resume);
