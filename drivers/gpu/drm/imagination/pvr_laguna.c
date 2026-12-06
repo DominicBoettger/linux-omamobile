@@ -3526,7 +3526,7 @@ void pvr_laguna_fw_fini(struct pvr_device *pvr_dev)
 		return;
 
 	disable_delayed_work_sync(&laguna->freelist_work);
-	cancel_work_sync(&laguna->restart_work);
+	disable_work_sync(&laguna->restart_work);
 	if (pvr_laguna_fw_stop(pvr_dev))
 		return;
 	pvr_laguna_fwif_destroy_structures(pvr_dev);
