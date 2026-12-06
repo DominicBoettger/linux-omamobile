@@ -505,42 +505,50 @@ struct pvr_kccb_fence {
 
 	/** @node: Node used to insert the fence in the pvr_device::kccb::waiters list. */
 	struct list_head node;
+
+	/* Protected by kccb.ccb.lock until the job consumes the reservation. */
+	bool reserved;
 };
 
-/**
- * pvr_kccb_wake_up_waiters() - Check the KCCB waiters
- * @pvr_dev: Target PowerVR device
- *
- * Signal as many KCCB fences as we have slots available.
+/* Transfer an available slot to the oldest waiter. The job owns the
+ * list entry and removes it under this same lock if it is cancelled.
  */
+static void pvr_kccb_grant_waiter_locked(struct pvr_device *pvr_dev)
+{
+	struct pvr_kccb_fence *fence;
+
+	lockdep_assert_held(&pvr_dev->kccb.ccb.lock);
+	fence = list_first_entry(&pvr_dev->kccb.waiters, struct pvr_kccb_fence, node);
+	list_del_init(&fence->node);
+	fence->reserved = true;
+	dma_fence_signal(&fence->base);
+}
+
+/* Grant free ring space to queued jobs before admitting a new waiter. */
+static u32 pvr_kccb_distribute_slots_locked(struct pvr_device *pvr_dev)
+{
+	u32 used = pvr_kccb_used_slot_count_locked(pvr_dev);
+	u32 capacity = pvr_kccb_capacity(pvr_dev);
+	u32 available;
+
+	if (WARN_ON(used > capacity || pvr_dev->kccb.reserved_count > capacity - used))
+		return 0;
+
+	available = capacity - used - pvr_dev->kccb.reserved_count;
+	while (available && !list_empty(&pvr_dev->kccb.waiters)) {
+		pvr_dev->kccb.reserved_count++;
+		pvr_kccb_grant_waiter_locked(pvr_dev);
+		available--;
+	}
+	return available;
+}
+
 void pvr_kccb_wake_up_waiters(struct pvr_device *pvr_dev)
 {
-	struct pvr_kccb_fence *fence, *tmp_fence;
-	u32 used_count, available_count;
-
-	/* Wake up those waiting for KCCB slot execution. */
 	wake_up_all(&pvr_dev->kccb.rtn_q);
 
-	/* Then iterate over all KCCB fences and signal as many as we can. */
 	mutex_lock(&pvr_dev->kccb.ccb.lock);
-	used_count = pvr_kccb_used_slot_count_locked(pvr_dev);
-
-	if (WARN_ON(used_count + pvr_dev->kccb.reserved_count > pvr_kccb_capacity(pvr_dev)))
-		goto out_unlock;
-
-	available_count = pvr_kccb_capacity(pvr_dev) - used_count - pvr_dev->kccb.reserved_count;
-	list_for_each_entry_safe(fence, tmp_fence, &pvr_dev->kccb.waiters, node) {
-		if (!available_count)
-			break;
-
-		list_del(&fence->node);
-		pvr_dev->kccb.reserved_count++;
-		available_count--;
-		dma_fence_signal(&fence->base);
-		dma_fence_put(&fence->base);
-	}
-
-out_unlock:
+	pvr_kccb_distribute_slots_locked(pvr_dev);
 	mutex_unlock(&pvr_dev->kccb.ccb.lock);
 }
 
@@ -591,6 +599,7 @@ struct dma_fence *pvr_kccb_fence_alloc(void)
 	if (!kccb_fence)
 		return NULL;
 
+	INIT_LIST_HEAD(&kccb_fence->node);
 	return &kccb_fence->base;
 }
 
@@ -622,54 +631,78 @@ void pvr_kccb_fence_put(struct dma_fence *fence)
  * Try to reserve a KCCB slot, and if there's no slot available,
  * initializes the fence object and queue it to the waiters list.
  *
- * If NULL is returned, that means the slot is reserved. In that case,
- * the @f is freed and shouldn't be accessed after that point.
+ * The job keeps @f until it submits or is cancelled. Repeated prepare
+ * callbacks for an already granted reservation do not claim another slot.
  *
- * Return:
- *  * NULL if a slot was available directly, or
- *  * A valid dma_fence object to wait on if no slot was available.
+ * Return: NULL when reserved, or a reference to the fence to wait on.
  */
 struct dma_fence *
 pvr_kccb_reserve_slot(struct pvr_device *pvr_dev, struct dma_fence *f)
 {
 	struct pvr_kccb_fence *fence = container_of(f, struct pvr_kccb_fence, base);
-	struct dma_fence *out_fence = NULL;
-	u32 used_count;
+	struct dma_fence *wait = NULL;
 
 	mutex_lock(&pvr_dev->kccb.ccb.lock);
+	if (fence->reserved)
+		goto out;
 
-	used_count = pvr_kccb_used_slot_count_locked(pvr_dev);
-	if (pvr_dev->kccb.reserved_count >= pvr_kccb_capacity(pvr_dev) - used_count) {
-		dma_fence_init(&fence->base, &pvr_kccb_fence_ops,
-			       &pvr_dev->kccb.fence_ctx.lock,
+	if (!list_empty(&fence->node)) {
+		wait = dma_fence_get(f);
+	} else if (pvr_kccb_distribute_slots_locked(pvr_dev)) {
+		pvr_dev->kccb.reserved_count++;
+		fence->reserved = true;
+	} else {
+		dma_fence_init(f, &pvr_kccb_fence_ops, &pvr_dev->kccb.fence_ctx.lock,
 			       pvr_dev->kccb.fence_ctx.id,
 			       atomic_inc_return(&pvr_dev->kccb.fence_ctx.seqno));
-		out_fence = dma_fence_get(&fence->base);
 		list_add_tail(&fence->node, &pvr_dev->kccb.waiters);
-	} else {
-		pvr_kccb_fence_put(f);
-		pvr_dev->kccb.reserved_count++;
+		wait = dma_fence_get(f);
 	}
-
+out:
 	mutex_unlock(&pvr_dev->kccb.ccb.lock);
-
-	return out_fence;
+	return wait;
 }
 
-/**
- * pvr_kccb_release_slot() - Release a KCCB slot reserved with
- * pvr_kccb_reserve_slot()
- * @pvr_dev: Target PowerVR device
- *
- * Should only be called if something failed after the
- * pvr_kccb_reserve_slot() call and you know you won't call
- * pvr_kccb_send_cmd_reserved().
- */
+static void pvr_kccb_release_slot_locked(struct pvr_device *pvr_dev)
+{
+	lockdep_assert_held(&pvr_dev->kccb.ccb.lock);
+	if (WARN_ON(!pvr_dev->kccb.reserved_count))
+		return;
+
+	if (list_empty(&pvr_dev->kccb.waiters))
+		pvr_dev->kccb.reserved_count--;
+	else
+		pvr_kccb_grant_waiter_locked(pvr_dev);
+}
+
+/* No firmware access: the slot has not been published to the ring. */
+void pvr_kccb_cancel_job_slot(struct pvr_device *pvr_dev, struct dma_fence *f)
+{
+	struct pvr_kccb_fence *fence;
+
+	if (!f)
+		return;
+
+	might_sleep();
+	fence = container_of(f, struct pvr_kccb_fence, base);
+	mutex_lock(&pvr_dev->kccb.ccb.lock);
+	if (!list_empty(&fence->node)) {
+		list_del_init(&fence->node);
+		dma_fence_set_error(f, -ECANCELED);
+		dma_fence_signal(f);
+	} else if (fence->reserved) {
+		fence->reserved = false;
+		pvr_kccb_release_slot_locked(pvr_dev);
+	}
+	mutex_unlock(&pvr_dev->kccb.ccb.lock);
+	pvr_kccb_fence_put(f);
+}
+
+/* Release a synchronous reservation without sending its command. */
 void pvr_kccb_release_slot(struct pvr_device *pvr_dev)
 {
 	mutex_lock(&pvr_dev->kccb.ccb.lock);
-	if (!WARN_ON(!pvr_dev->kccb.reserved_count))
-		pvr_dev->kccb.reserved_count--;
+	pvr_kccb_release_slot_locked(pvr_dev);
 	mutex_unlock(&pvr_dev->kccb.ccb.lock);
 }
 
