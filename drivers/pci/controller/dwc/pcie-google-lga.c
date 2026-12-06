@@ -35,7 +35,7 @@
 #include "../../pci.h"
 #include "pcie-designware.h"
 
-#define LGA_PCIE_S5400_ROM_DEVICE_ID	0xa5a5
+#define LGA_PCIE_S5400_ROM_DEVICE_ID	0xa5a5U
 #define LGA_PCIE_S5400_ROM_MSI_CTRL	(0x50 + PCI_MSI_FLAGS)
 
 #define LGA_PCIE_SII_RST_STS		0x1c
