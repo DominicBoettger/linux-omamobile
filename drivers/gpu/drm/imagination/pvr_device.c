@@ -227,6 +227,8 @@ static irqreturn_t pvr_device_irq_thread_handler(int irq, void *data)
 	 */
 	while (pvr_fw_irq_pending(pvr_dev)) {
 		pvr_fw_irq_clear(pvr_dev);
+		if (pvr_dev->laguna)
+			pvr_laguna_note_fw_irq(pvr_dev);
 
 		if (READ_ONCE(pvr_dev->fw_dev.initialised) &&
 		    (pvr_dev->fw_dev.fwif_osdata ||
