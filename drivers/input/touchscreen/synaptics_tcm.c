@@ -872,6 +872,21 @@ static int tcm_input_init(struct tcm_ts *ts)
 	return 0;
 }
 
+/*
+ * devres releases in reverse order, and the interrupt is requested before
+ * the report config and the input device exist, so on unbind they would be
+ * freed while the IRQ thread can still be reading a touch report into
+ * them. This action is added after both, so it runs before they go: it
+ * stops the thread from using them and waits for one that already is.
+ */
+static void tcm_quiesce(void *data)
+{
+	struct tcm_ts *ts = data;
+
+	WRITE_ONCE(ts->input_ready, false);
+	disable_irq(ts->spi->irq);
+}
+
 static int tcm_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
@@ -952,7 +967,7 @@ static int tcm_probe(struct spi_device *spi)
 	if (error)
 		return dev_err_probe(dev, error, "failed to register input\n");
 
-	return 0;
+	return devm_add_action_or_reset(dev, tcm_quiesce, ts);
 }
 
 /*
