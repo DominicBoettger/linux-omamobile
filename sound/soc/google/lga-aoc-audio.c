@@ -214,6 +214,9 @@ struct lga_aoc_cmd_in_modem_start2 {
 } __packed;
 
 #if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+/* ALSA's item order differs from firmware's MODEM_INPUT_START_2 IDs. */
+static const u8 lga_aoc_voice_mic_fw_ids[] = { 0, 0, 2, 1, 3 };
+
 struct lga_aoc_voice {
 	struct mutex lock;
 	bool enabled;
@@ -225,7 +228,7 @@ struct lga_aoc_voice {
 	bool sink_bound;
 	bool dsp_mode_changed;
 	u8 dsp_mode_before;
-	u8 mic_source;
+	u8 mic_item;
 	u8 sink;
 };
 #endif
@@ -1202,8 +1205,8 @@ static int lga_aoc_voice_open_route_locked(struct lga_aoc_audio *audio)
 	/* The stock Rango kernel defaults ft_aec_ref_source to DEFAULT (0),
 	 * which maps ref_input_source to the chosen mic_input_source.
 	 */
-	mic.mic_input_source = voice->mic_source;
-	mic.ref_input_source = voice->mic_source;
+	mic.mic_input_source = lga_aoc_voice_mic_fw_ids[voice->mic_item];
+	mic.ref_input_source = mic.mic_input_source;
 	voice->mic_active = true; /* Treat a timed-out command as possibly applied. */
 	ret = lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_MODEM_START2,
 				&mic, sizeof(mic), NULL, 0);
@@ -1772,6 +1775,7 @@ static int lga_aoc_mic_mask_put(struct snd_kcontrol *kcontrol,
 static const char * const lga_aoc_voice_mic_texts[] = {
 	"Default", "Builtin_MIC", "USB_MIC", "BT_MIC", "IN_CALL_MUSIC",
 };
+static_assert(ARRAY_SIZE(lga_aoc_voice_mic_texts) == ARRAY_SIZE(lga_aoc_voice_mic_fw_ids));
 static const struct soc_enum lga_aoc_voice_mic_enum =
 	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(lga_aoc_voice_mic_texts),
 			    lga_aoc_voice_mic_texts);
@@ -1825,7 +1829,7 @@ static int lga_aoc_voice_mic_get(struct snd_kcontrol *kcontrol,
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
 
 	mutex_lock(&audio->voice.lock);
-	ucontrol->value.enumerated.item[0] = audio->voice.mic_source;
+	ucontrol->value.enumerated.item[0] = audio->voice.mic_item;
 	mutex_unlock(&audio->voice.lock);
 	return 0;
 }
@@ -1836,9 +1840,8 @@ static int lga_aoc_voice_mic_put(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
 	unsigned int item = ucontrol->value.enumerated.item[0];
-	static const u8 source_map[] = { 0, 0, 2, 1, 3 };
 
-	if (item >= ARRAY_SIZE(source_map))
+	if (item >= ARRAY_SIZE(lga_aoc_voice_mic_fw_ids))
 		return -EINVAL;
 	mutex_lock(&audio->voice.lock);
 	if (audio->voice.faulted) {
@@ -1851,7 +1854,11 @@ static int lga_aoc_voice_mic_put(struct snd_kcontrol *kcontrol,
 		mutex_unlock(&audio->voice.lock);
 		return -EBUSY;
 	}
-	audio->voice.mic_source = source_map[item];
+	if (audio->voice.mic_item == item) {
+		mutex_unlock(&audio->voice.lock);
+		return 0;
+	}
+	audio->voice.mic_item = item;
 	mutex_unlock(&audio->voice.lock);
 	return 1;
 }
@@ -2045,7 +2052,7 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 #if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
 	mutex_init(&audio->voice.lock);
 	audio->voice.sink = LGA_AOC_SINK_NONE;
-	audio->voice.mic_source = 0;
+	audio->voice.mic_item = 0;
 #endif
 
 	/* Default mixer policy: Speaker route, Internal Mic, unmuted, 80% */
