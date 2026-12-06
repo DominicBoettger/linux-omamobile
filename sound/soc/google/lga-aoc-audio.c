@@ -226,6 +226,8 @@ struct lga_aoc_cmd_in_modem_start2 {
 #define LGA_AOC_INCALL_PERIOD_FRAMES 480
 #define LGA_AOC_INCALL_BUFFER_BYTES 3840
 #define LGA_AOC_INCALL_RING_BYTES 16384
+/* A full 16 KiB playback ring is about 85 ms at 48 kHz stereo S16_LE. */
+#define LGA_AOC_INCALL_DRAIN_MS 120
 
 struct lga_aoc_cmd_incall_ring {
 	struct lga_aoc_audio_hdr hdr;
@@ -1480,7 +1482,7 @@ static int lga_aoc_incall_trigger(struct lga_aoc_audio *audio,
 				  struct snd_pcm_substream *substream, int cmd)
 {
 	struct lga_aoc_incall_stream *st = &audio->incall[substream->stream];
-	int ret;
+	int ret, drain_ret = 0;
 
 	guard(mutex)(&audio->voice.lock);
 	switch (cmd) {
@@ -1501,7 +1503,22 @@ static int lga_aoc_incall_trigger(struct lga_aoc_audio *audio,
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 		WRITE_ONCE(st->running, false);
 		st->prepared = false;
-		return lga_aoc_incall_ring_locked(audio, substream->stream, false);
+		/* ALSA's pointer tracks bytes submitted to AoC. Keep the ring
+		 * enabled during a drain until firmware has read those bytes.
+		 * A normal drop and system suspend still stop immediately.
+		 */
+		if (cmd == SNDRV_PCM_TRIGGER_STOP && st->enabled &&
+		    substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+		    substream->runtime->state == SNDRV_PCM_STATE_DRAINING &&
+		    snd_pcm_playback_hw_avail(substream->runtime) == 0) {
+			drain_ret = lga_aoc_ipc_flush_tx(audio->aoc_dev, st->svc.index,
+						msecs_to_jiffies(LGA_AOC_INCALL_DRAIN_MS));
+			if (drain_ret)
+				dev_warn_ratelimited(audio->dev, "in-call playback drain failed: %d\n",
+						     drain_ret);
+		}
+		ret = lga_aoc_incall_ring_locked(audio, substream->stream, false);
+		return ret ?: drain_ret;
 	default:
 		return -EINVAL;
 	}
@@ -1513,6 +1530,7 @@ static ssize_t lga_aoc_incall_transfer(struct lga_aoc_incall_stream *st)
 	struct lga_aoc_audio *audio = st->audio;
 	bool playback = st->substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
 	size_t period_bytes = frames_to_bytes(rt, rt->period_size);
+	size_t write_bytes = period_bytes;
 	snd_pcm_sframes_t avail;
 
 	guard(mutex)(&audio->voice.lock);
@@ -1520,18 +1538,36 @@ static ssize_t lga_aoc_incall_transfer(struct lga_aoc_incall_stream *st)
 		return -EPIPE;
 
 	avail = playback ? snd_pcm_playback_hw_avail(rt) : snd_pcm_capture_hw_avail(rt);
-	if (avail < (snd_pcm_sframes_t)rt->period_size)
-		return -EAGAIN;
+	if (avail < (snd_pcm_sframes_t)rt->period_size) {
+		if (!playback || avail <= 0 || rt->state != SNDRV_PCM_STATE_DRAINING)
+			return -EAGAIN;
+		write_bytes = frames_to_bytes(rt, avail);
+	}
 	if (avail > rt->buffer_size)
 		return -EPIPE;
 
 	if (playback) {
+		u8 *padded __free(kfree) = NULL;
+		const u8 *samples = rt->dma_area + st->pos;
 		ssize_t written;
 
-		/* The PCM lock serializes the application pointer with this read. */
+		/* Keep the firmware's configured period size on the final write.
+		 * The PCM pointer still advances by the submitted frames only.
+		 */
+		if (write_bytes != period_bytes) {
+			padded = kzalloc(period_bytes, GFP_KERNEL);
+			if (!padded)
+				return -ENOMEM;
+			memcpy(padded, samples, write_bytes);
+			samples = padded;
+		}
 		written = lga_aoc_ipc_write(audio->aoc_dev, st->svc.index,
-					    rt->dma_area + st->pos, period_bytes);
-		return written > 0 && written != period_bytes ? -EIO : written;
+					    samples, period_bytes);
+		if (written <= 0)
+			return written;
+		if (written != period_bytes)
+			return -EIO;
+		return write_bytes;
 	}
 	return lga_aoc_ipc_read(audio->aoc_dev, st->svc.index,
 			       rt->dma_area + st->pos + st->partial,
@@ -1542,6 +1578,7 @@ static int lga_aoc_incall_pump(void *data)
 {
 	struct lga_aoc_incall_stream *st = data;
 	struct snd_pcm_substream *sub = st->substream;
+	bool playback = sub->stream == SNDRV_PCM_STREAM_PLAYBACK;
 	unsigned int period_bytes;
 	ssize_t ret;
 
@@ -1563,9 +1600,9 @@ static int lga_aoc_incall_pump(void *data)
 		if (ret > 0) {
 			st->partial += ret;
 			period_bytes = snd_pcm_lib_period_bytes(sub);
-			if (st->partial == period_bytes) {
+			if (playback || st->partial == period_bytes) {
+				st->pos = (st->pos + st->partial) % snd_pcm_lib_buffer_bytes(sub);
 				st->partial = 0;
-				st->pos = (st->pos + period_bytes) % snd_pcm_lib_buffer_bytes(sub);
 				snd_pcm_period_elapsed_under_stream_lock(sub);
 			}
 		} else if (ret < 0 && ret != -EAGAIN && ret != -ENOSPC) {
