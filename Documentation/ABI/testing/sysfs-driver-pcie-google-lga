@@ -1,0 +1,11 @@
+What:		/sys/bus/platform/drivers/google-lga-pcie/<device>/modem_sleep_guard
+Date:		December 2026
+Contact:	linux-pci@vger.kernel.org
+Description:
+		Read-only. Present with value 1 when the Rango modem root
+		complex is bound to the driver, its system-sleep callbacks
+		are enabled, and its early suspend notifier was registered.
+		The notifier and the late check refuse sleep while the PCIe
+		link or controller is active. The attribute describes the
+		guard capability. It does not report link state, wake source
+		availability, or a successful suspend and resume.
