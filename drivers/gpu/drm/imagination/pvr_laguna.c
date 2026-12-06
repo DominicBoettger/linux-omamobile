@@ -2953,6 +2953,16 @@ static void pvr_laguna_fw_health_check_poll(struct pvr_device *pvr_dev)
 	}
 }
 
+/* Called only from the IRQ thread after acknowledging a pending FW source. */
+void pvr_laguna_note_fw_irq(struct pvr_device *pvr_dev)
+{
+	struct pvr_laguna_data *laguna = pvr_dev->laguna;
+	u32 target = smp_load_acquire(&laguna->irq_probe_target);
+
+	if (target && READ_ONCE(*laguna->mmucache_sync) == target)
+		WRITE_ONCE(laguna->irq_probe_seen, target);
+}
+
 void pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev)
 {
 	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
@@ -2962,7 +2972,7 @@ void pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev)
 	};
 	u32 slot = 0;
 	u32 rtn = 0;
-	u32 sync_target;
+	u32 sync_target, fw_irqs_before;
 	u32 sync_val = 0;
 	long ret;
 	int err;
@@ -2987,38 +2997,39 @@ void pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev)
 				  &cmd.cmd_data.mmu_cache_data.mmu_cache_sync_fw_addr);
 	cmd.cmd_data.mmu_cache_data.mmu_cache_sync_update_value = sync_target;
 
+	/* Arm before submission so an IRQ arriving before the wait is counted. */
+	fw_irqs_before = READ_ONCE(laguna->fwif_osdata->interrupt_count);
+	WRITE_ONCE(laguna->irq_probe_seen, 0);
+	smp_store_release(&laguna->irq_probe_target, sync_target);
 	err = pvr_kccb_send_cmd_powered(pvr_dev, &cmd, &slot);
 	if (err) {
+		WRITE_ONCE(laguna->irq_probe_target, 0);
 		drm_warn(drm_dev, "Volcanic FW IRQ health check send failed (%d)\n",
 			 err);
 		return;
 	}
 
-	/*
-	 * Verify live GICv3 IRQ 162 delivery at bind: FW writes the sync word
-	 * (and/or kccb_rtn[slot]) and raises OS0 IRQ, whose threaded handler
-	 * wakes pvr_dev->kccb.rtn_q.
+	/* A shared-memory update alone can satisfy wait_event even when the
+	 * host received no interrupt, including on the timeout recheck.
 	 */
 	ret = wait_event_timeout(pvr_dev->kccb.rtn_q,
-				 (READ_ONCE(laguna->kccb_rtn[slot]) &
-				  PVR_LAGUNA_KCCB_RTN_CMD_EXECUTED) ||
-				 READ_ONCE(*laguna->mmucache_sync) == sync_target,
+				 READ_ONCE(laguna->irq_probe_seen) == sync_target,
 				 msecs_to_jiffies(250));
+	WRITE_ONCE(laguna->irq_probe_target, 0);
 	rtn = READ_ONCE(laguna->kccb_rtn[slot]);
 	sync_val = READ_ONCE(*laguna->mmucache_sync);
 	if (!ret) {
 		drm_warn(drm_dev,
-			 "Volcanic FW IRQ health check timed out (slot=%u, rtn=%#x, sync=%u/%u, irq=%#x)\n",
-			 slot, rtn, sync_val, sync_target,
-			 pvr_cr_read32(pvr_dev, VOLCANIC_CR_IRQ_OS0_EVENT_STATUS));
-		pvr_laguna_dump_fw_state(pvr_dev, "health-irq-timeout");
+			 "Volcanic MMUCACHE IRQ unconfirmed (slot=%u, rtn=%#x, sync=%u/%u, fw_irq_count=%u->%u)\n",
+			 slot, rtn, sync_val, sync_target, fw_irqs_before,
+			 READ_ONCE(laguna->fwif_osdata->interrupt_count));
 		return;
 	}
 
 	drm_info(drm_dev,
-		 "Volcanic FW IRQ KCCB MMUCACHE passed (slot=%u, rtn=%#x, sync=%u, executed=%u, irq_cnt=%u)\n",
-		 slot, rtn, sync_val,
-		 READ_ONCE(laguna->fwif_osdata->kccb_cmds_executed),
+		 "Volcanic host IRQ observed MMUCACHE sync=%u (linux_irq=%d, slot=%u, rtn=%#x, executed=%u, fw_irq_count=%u->%u)\n",
+		 sync_target, pvr_dev->irq, slot, rtn,
+		 READ_ONCE(laguna->fwif_osdata->kccb_cmds_executed), fw_irqs_before,
 		 READ_ONCE(laguna->fwif_osdata->interrupt_count));
 }
 
