@@ -625,6 +625,18 @@ static_assert(offsetof(struct pvr_laguna_fwif_freelist, freelist_id) == 0x28);
 static_assert(offsetof(struct pvr_laguna_fwif_freelist, ready_pages) == 0x34);
 static_assert(offsetof(struct pvr_laguna_fwif_freelist, update_new_pages) == 0x40);
 
+/* RGX_PM_RENDERSTATE_BUFFER on DXT-48-1536, placed at a 256-byte stride. */
+struct pvr_laguna_pm_render_state {
+	u32 reserved0[2];
+	u64 mlist_base;
+	u32 reserved1[2];
+	u64 vheap_base; /* Used by the 25.3 ABI. */
+	u32 reserved2[38];
+};
+static_assert(sizeof(struct pvr_laguna_pm_render_state) == 184);
+static_assert(offsetof(struct pvr_laguna_pm_render_state, mlist_base) == 8);
+static_assert(offsetof(struct pvr_laguna_pm_render_state, vheap_base) == 24);
+
 struct pvr_laguna_pm_freelist_state {
 	u64 base_and_flags;
 	u32 stack_top;
