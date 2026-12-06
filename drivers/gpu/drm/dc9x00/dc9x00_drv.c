@@ -78,6 +78,7 @@ struct dc9x00_pipe {
 	atomic64_t last_te_ns;
 	s64 previous_te_ns; /* Protected by intr_lock. */
 	atomic64_t watchdog_fires;
+	atomic64_t watchdog_latched_starts;
 	bool active;
 	bool frame_pending;
 	bool underrun_enabled;
@@ -306,6 +307,7 @@ static void dc9x00_commit_watchdog_fn(struct timer_list *t)
 				  DC9X00_BE_OUTPATH_FRM_DONE(pipe->id);
 			writel(status, priv->base + DC9X00_BE_INTR_STATUS);
 			readl(priv->base + DC9X00_BE_INTR_STATUS);
+			atomic64_inc(&pipe->watchdog_latched_starts);
 			dc9x00_handle_pipe_irq(pipe, status);
 			goto unlock;
 		}
@@ -1261,13 +1263,14 @@ static int dc9x00_display_regs_show(struct seq_file *m, void *data)
 		struct dc9x00_pipe *pipe = &priv->pipes[i];
 
 		seq_printf(m,
-			   "pipe%u active=%d irqs: frm_start=%lld frm_done=%lld underrun=%lld te=%lld watchdog=%lld\n",
+			   "pipe%u active=%d irqs: frm_start=%lld frm_done=%lld underrun=%lld te=%lld watchdog=%lld watchdog_latched_start=%lld\n",
 			   pipe->id, READ_ONCE(pipe->active),
 			   atomic64_read(&pipe->irq_frm_start),
 			   atomic64_read(&pipe->irq_frm_done),
 			   atomic64_read(&pipe->irq_underrun),
 			   atomic64_read(&pipe->irq_te),
-			   atomic64_read(&pipe->watchdog_fires));
+			   atomic64_read(&pipe->watchdog_fires),
+			   atomic64_read(&pipe->watchdog_latched_starts));
 	}
 
 	ret = pm_runtime_get_if_active(priv->dev);
