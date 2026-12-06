@@ -44,6 +44,9 @@ int pvr_vm_unmap_obj(struct pvr_vm_context *vm_ctx,
 		     u64 device_addr, u64 size);
 int pvr_vm_unmap(struct pvr_vm_context *vm_ctx, u64 device_addr, u64 size);
 void pvr_vm_unmap_all(struct pvr_vm_context *vm_ctx);
+void pvr_vm_file_close(struct pvr_vm_context *vm_ctx);
+void pvr_vm_job_get(struct pvr_vm_context *vm_ctx);
+void pvr_vm_job_put(struct pvr_vm_context *vm_ctx);
 
 dma_addr_t pvr_vm_get_page_table_root_addr(struct pvr_vm_context *vm_ctx);
 void pvr_vm_dump_va(struct pvr_vm_context *vm_ctx, u64 device_addr,
