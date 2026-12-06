@@ -1012,7 +1012,13 @@ int google_pcie_rc_poweron(int num)
 	google_lga_pcie_set_auto_gate(lga, true);
 
 	if (!lga->enumeration_done) {
-		pci_rescan_bus(bus);
+		/*
+		 * The root port was enumerated once with the on-demand link down,
+		 * so its bridge windows may already be assigned too small for the
+		 * endpoint. Resize/reassign below this port before binding drivers;
+		 * pci_rescan_bus() only assigns currently unassigned resources.
+		 */
+		pci_rescan_bus_bridge_resize(rc_dev);
 		WRITE_ONCE(lga->enumeration_done, true);
 	}
 
