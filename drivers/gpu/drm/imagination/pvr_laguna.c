@@ -1675,6 +1675,21 @@ u32 pvr_laguna_translate_cccb_cmd_type(u32 rogue_cmd_type)
 	}
 }
 
+static int pvr_laguna_encode_kick(struct pvr_laguna_kccb_cmd_kick *dst,
+				  const struct rogue_fwif_kccb_cmd_kick_data *src)
+{
+	if (src->num_cleanup_ctl > ARRAY_SIZE(dst->cleanup_ctl))
+		return -EINVAL;
+
+	dst->context_fw_addr = src->context_fw_addr;
+	dst->cwoff_update = src->client_woff_update;
+	dst->cwrap_mask_update = src->client_wrap_mask_update;
+	dst->num_cleanup_ctl = src->num_cleanup_ctl;
+	memcpy(dst->cleanup_ctl, src->cleanup_ctl_fw_addr,
+	       src->num_cleanup_ctl * sizeof(*dst->cleanup_ctl));
+	return 0;
+}
+
 static int pvr_laguna_translate_kccb_cmd(const struct rogue_fwif_kccb_cmd *in,
 					 struct pvr_laguna_fwif_kccb_cmd *out)
 {
@@ -1682,20 +1697,24 @@ static int pvr_laguna_translate_kccb_cmd(const struct rogue_fwif_kccb_cmd *in,
 	out->kccb_flags = in->kccb_flags;
 
 	switch (in->cmd_type) {
-	case ROGUE_FWIF_KCCB_CMD_KICK: {
-		const struct rogue_fwif_kccb_cmd_kick_data *src =
-			&in->cmd_data.cmd_kick_data;
-		u32 count = min_t(u32, src->num_cleanup_ctl,
-				  ARRAY_SIZE(out->data.kick.cleanup_ctl));
-
+	case ROGUE_FWIF_KCCB_CMD_KICK:
 		out->cmd_type = PVR_LAGUNA_KCCB_CMD_KICK;
-		out->data.kick.context_fw_addr = src->context_fw_addr;
-		out->data.kick.cwoff_update = src->client_woff_update;
-		out->data.kick.cwrap_mask_update = src->client_wrap_mask_update;
-		out->data.kick.num_cleanup_ctl = count;
-		for (u32 i = 0; i < count; i++)
-			out->data.kick.cleanup_ctl[i] = src->cleanup_ctl_fw_addr[i];
-		return 0;
+		return pvr_laguna_encode_kick(&out->data.kick, &in->cmd_data.cmd_kick_data);
+
+	case ROGUE_FWIF_KCCB_CMD_COMBINED_GEOM_FRAG_KICK: {
+		const struct rogue_fwif_kccb_cmd_combined_geom_frag_kick_data *pair =
+			&in->cmd_data.combined_geom_frag_cmd_kick_data;
+		int err;
+
+		if (!IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
+			return -EOPNOTSUPP;
+
+		out->cmd_type = PVR_LAGUNA_KCCB_CMD_COMBINED_TA_3D_KICK;
+		err = pvr_laguna_encode_kick(&out->data.combined.ta, &pair->geom_cmd_kick_data);
+		if (err)
+			return err;
+
+		return pvr_laguna_encode_kick(&out->data.combined.frag, &pair->frag_cmd_kick_data);
 	}
 
 	case ROGUE_FWIF_KCCB_CMD_MMUCACHE: {
