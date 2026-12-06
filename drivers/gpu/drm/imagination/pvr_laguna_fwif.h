@@ -50,6 +50,7 @@ struct pvr_laguna_cmd_ta {
 static_assert(sizeof(struct pvr_laguna_cmd_ta) == 176);
 static_assert(offsetof(struct pvr_laguna_cmd_ta, rgn_header) == 0x10);
 static_assert(offsetof(struct pvr_laguna_cmd_ta, vertex_shared) == 0x58);
+static_assert(offsetof(struct pvr_laguna_cmd_ta, word_78) == 0x78);
 static_assert(offsetof(struct pvr_laguna_cmd_ta, flags) == 0x90);
 static_assert(offsetof(struct pvr_laguna_cmd_ta, pr_fence) == 0xa0);
 

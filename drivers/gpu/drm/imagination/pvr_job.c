@@ -415,8 +415,16 @@ pvr_geom_job_fw_cmd_init(struct pvr_job *job,
 		return -EINVAL;
 
 	job->fw_ccb_cmd_type = ROGUE_FWIF_CCB_CMD_TYPE_GEOM;
-	if (job->pvr_dev->laguna && IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
+	if (job->pvr_dev->laguna && IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41)) {
+		/* The native group contains one TA and one final 3D per slice.
+		 * Split geometry and the single-core override need different
+		 * firmware flags.
+		 */
+		if (args->flags != (DRM_PVR_SUBMIT_JOB_GEOM_CMD_FIRST |
+				    DRM_PVR_SUBMIT_JOB_GEOM_CMD_LAST))
+			return -EOPNOTSUPP;
 		return pvr_laguna_render_job_init(job, args);
+	}
 
 	err = pvr_fw_cmd_init(job->pvr_dev, job, &pvr_cmd_geom_stream,
 			      args->cmd_stream, args->cmd_stream_len);
@@ -960,7 +968,7 @@ static bool can_combine_jobs(struct pvr_job *a, struct pvr_job *b)
  * final batch has a PR companion and a full fragment for the same slice.
  * PR can have different PBE and event state; its tables must agree.
  */
-static int pvr_laguna_link_ta_tables(struct pvr_job *geom, struct pvr_job *partial,
+static int pvr_laguna_finish_ta(struct pvr_job *geom, struct pvr_job *partial,
 				     struct pvr_job *full)
 {
 	struct pvr_laguna_cmd_ta *ta = geom->cmd;
@@ -974,6 +982,12 @@ static int pvr_laguna_link_ta_tables(struct pvr_job *geom, struct pvr_job *parti
 	if (pr->scissor != frag->scissor || pr->depth_bias[0] != frag->depth_bias[0])
 		return -EINVAL;
 
+	/* TA command: +0x78 = (K & 3) == 3, +0x90 bits 0/1 mark the first
+	 * and final TA of a slice.
+	 * Every supported group starts and finishes the slice in one kick.
+	 */
+	ta->word_78 = 1;
+	ta->flags = BIT(0) | BIT(1);
 	ta->scissor = frag->scissor;
 	ta->depth_bias = frag->depth_bias[0];
 	return 0;
@@ -988,7 +1002,7 @@ static int pvr_laguna_prepare_render_groups(struct pvr_job_data *data, u32 *coun
 			continue;
 
 		if (job->type != DRM_PVR_JOB_TYPE_GEOMETRY || *count - i < 3 ||
-		    pvr_laguna_link_ta_tables(job, data[i + 1].job, data[i + 2].job)) {
+		    pvr_laguna_finish_ta(job, data[i + 1].job, data[i + 2].job)) {
 			*count = i;
 			return -EINVAL;
 		}
