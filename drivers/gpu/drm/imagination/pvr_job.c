@@ -479,6 +479,11 @@ create_job(struct pvr_device *pvr_dev,
 	if (!args->cmd_stream || !args->cmd_stream_len)
 		return ERR_PTR(-EINVAL);
 
+	/* The combined kick requires Volcanic TA and 3D client payloads. */
+	if (IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) && pvr_dev->laguna &&
+	    (args->type == DRM_PVR_JOB_TYPE_GEOMETRY || args->type == DRM_PVR_JOB_TYPE_FRAGMENT))
+		return ERR_PTR(-EOPNOTSUPP);
+
 	if (args->type != DRM_PVR_JOB_TYPE_GEOMETRY &&
 	    args->type != DRM_PVR_JOB_TYPE_FRAGMENT &&
 	    (args->hwrt.set_handle || args->hwrt.data_index))

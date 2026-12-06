@@ -39,6 +39,7 @@
 #define PVR_LAGUNA_KCCB_CMD_FREELIST_GROW_UPDATE	(108U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_KCCB_CMD_FREELISTS_RECONSTRUCTION_UPDATE (109U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_KCCB_CMD_HEALTH_CHECK	(111U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
+#define PVR_LAGUNA_KCCB_CMD_COMBINED_TA_3D_KICK	(113U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_KCCB_CMD_POW			(200U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 
 #define PVR_LAGUNA_KCCB_RTN_NO_RESPONSE		0U
@@ -667,6 +668,15 @@ struct pvr_laguna_kccb_cmd_kick {
 
 static_assert(sizeof(struct pvr_laguna_kccb_cmd_kick) == 28);
 
+/* The ABI 41 production firmware has no per-kick workload-estimation word. */
+struct pvr_laguna_kccb_cmd_combined_kick {
+	struct pvr_laguna_kccb_cmd_kick ta;
+	struct pvr_laguna_kccb_cmd_kick frag;
+};
+
+static_assert(offsetof(struct pvr_laguna_kccb_cmd_combined_kick, frag) == 28);
+static_assert(sizeof(struct pvr_laguna_kccb_cmd_combined_kick) == 56);
+
 struct pvr_laguna_kccb_cmd_mmucache {
 	u32 cache_flags;
 	u32 mmu_cache_sync_fw_addr;
@@ -710,6 +720,7 @@ struct pvr_laguna_fwif_kccb_cmd {
 	u32 kccb_flags;
 	union {
 		struct pvr_laguna_kccb_cmd_kick kick;
+		struct pvr_laguna_kccb_cmd_combined_kick combined;
 		struct pvr_laguna_kccb_cmd_mmucache mmucache;
 		struct pvr_laguna_kccb_cmd_cleanup cleanup;
 		struct pvr_laguna_kccb_cmd_pow pow;
