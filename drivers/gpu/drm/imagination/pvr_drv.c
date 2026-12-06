@@ -463,6 +463,7 @@ pvr_dev_query_quirks_get(struct pvr_device *pvr_dev,
 	 * location
 	 */
 	static const u32 umd_quirks_musthave[] = {
+		PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS,
 		47217,
 		49927,
 		62269,
@@ -515,9 +516,8 @@ pvr_dev_query_quirks_get(struct pvr_device *pvr_dev,
 		return -EFAULT;
 	}
 
-	query.musthave_count = out_musthave_count;
-
 copy_out:
+	query.musthave_count = out_musthave_count;
 	query.count = out_count;
 	err = PVR_UOBJ_SET(args->pointer, args->size, query);
 	if (err < 0)
