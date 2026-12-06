@@ -47,10 +47,6 @@
 #include "dc9x00_internal.h"
 #include "dc9x00_regs.h"
 
-static bool use_te_sync = true;
-module_param(use_te_sync, bool, 0644);
-MODULE_PARM_DESC(use_te_sync, "Synchronize DC9x00 Output0 command frames to panel TE (default: Y)");
-
 static int te_sel;
 module_param(te_sel, int, 0644);
 MODULE_PARM_DESC(te_sel, "DC9x00 OUTPUT0_TE_SEL value (default: 0 matching stock vs_drm)");
@@ -243,40 +239,6 @@ static void dc9x00_complete_pending_event_locked(struct dc9x00_pipe *pipe, int e
 	}
 }
 
-static void dc9x00_commit_watchdog_fn(struct timer_list *t)
-{
-	struct dc9x00_pipe *pipe = timer_container_of(pipe, t, commit_watchdog);
-	struct dc9x00_drm *priv = pipe->priv;
-	unsigned long flags;
-
-	spin_lock_irqsave(&priv->intr_lock, flags);
-	if (!pipe->pending_event)
-		goto unlock;
-	dc9x00_set_underrun_irq_locked(pipe, false);
-	WRITE_ONCE(pipe->frame_pending, false);
-
-	atomic64_inc(&pipe->watchdog_fires);
-	if (pipe->active) {
-		u32 coord = readl(priv->base +
-				  DC9X00_SH_OUTPUT_CURRENT_COORD(pipe->id));
-
-		dev_warn_ratelimited(priv->dev,
-				     "DC9x00 pipe%u watchdog (id=%#x fe0=%#x be0=%#x be1=%#x coord=%#x req=%#x rev=%#x te=%lld)\n",
-				     pipe->id,
-				     readl(priv->base + DC9X00_CHIP_ID),
-				     readl(priv->base + DC9X00_FE0_INTR_STATUS),
-				     readl(priv->base + DC9X00_BE_INTR_STATUS),
-				     readl(priv->base + DC9X00_BE_INTR_STATUS1),
-				     coord,
-				     readl(priv->base + DC9X00_BE_DEBUG_REQ_BURST_CNT),
-				     readl(priv->base + DC9X00_BE_DEBUG_REV_BURST_CNT),
-				     atomic64_read(&pipe->irq_te));
-	}
-	dc9x00_complete_pending_event_locked(pipe, -ETIMEDOUT);
-unlock:
-	spin_unlock_irqrestore(&priv->intr_lock, flags);
-}
-
 static void dc9x00_handle_pipe_irq(struct dc9x00_pipe *pipe, u32 st0)
 {
 	u32 underrun = DC9X00_BE_OUTPATH_UNDERRUN(pipe->id);
@@ -314,11 +276,64 @@ static void dc9x00_handle_pipe_irq(struct dc9x00_pipe *pipe, u32 st0)
 	 */
 	if (st0 & frm_start) {
 		atomic64_inc(&pipe->irq_frm_start);
-		WRITE_ONCE(pipe->frame_pending, true);
-		dc9x00_set_underrun_irq_locked(pipe, true);
+		if (!(st0 & frm_done)) {
+			WRITE_ONCE(pipe->frame_pending, true);
+			dc9x00_set_underrun_irq_locked(pipe, true);
+		}
 		timer_delete(&pipe->commit_watchdog);
 		dc9x00_complete_pending_event_locked(pipe, 0);
 	}
+}
+
+static void dc9x00_commit_watchdog_fn(struct timer_list *t)
+{
+	struct dc9x00_pipe *pipe = timer_container_of(pipe, t, commit_watchdog);
+	struct dc9x00_drm *priv = pipe->priv;
+	unsigned long flags;
+	u32 status;
+
+	spin_lock_irqsave(&priv->intr_lock, flags);
+	if (!pipe->pending_event)
+		goto unlock;
+
+	/* The frame may have latched before its IRQ was serviced. Consume
+	 * just this pipe's frame status. Leave TE to the vblank IRQ path.
+	 */
+	if (pipe->active) {
+		status = readl(priv->base + DC9X00_BE_INTR_STATUS);
+		if (status & DC9X00_BE_OUTPATH_FRM_START(pipe->id)) {
+			status &= DC9X00_BE_OUTPATH_FRM_START(pipe->id) |
+				  DC9X00_BE_OUTPATH_FRM_DONE(pipe->id);
+			writel(status, priv->base + DC9X00_BE_INTR_STATUS);
+			readl(priv->base + DC9X00_BE_INTR_STATUS);
+			dc9x00_handle_pipe_irq(pipe, status);
+			goto unlock;
+		}
+	}
+
+	dc9x00_set_underrun_irq_locked(pipe, false);
+	WRITE_ONCE(pipe->frame_pending, false);
+
+	atomic64_inc(&pipe->watchdog_fires);
+	if (pipe->active) {
+		u32 coord = readl(priv->base +
+				  DC9X00_SH_OUTPUT_CURRENT_COORD(pipe->id));
+
+		dev_warn_ratelimited(priv->dev,
+				     "DC9x00 pipe%u watchdog (id=%#x fe0=%#x be0=%#x be1=%#x coord=%#x req=%#x rev=%#x te=%lld)\n",
+				     pipe->id,
+				     readl(priv->base + DC9X00_CHIP_ID),
+				     readl(priv->base + DC9X00_FE0_INTR_STATUS),
+				     readl(priv->base + DC9X00_BE_INTR_STATUS),
+				     readl(priv->base + DC9X00_BE_INTR_STATUS1),
+				     coord,
+				     readl(priv->base + DC9X00_BE_DEBUG_REQ_BURST_CNT),
+				     readl(priv->base + DC9X00_BE_DEBUG_REV_BURST_CNT),
+				     atomic64_read(&pipe->irq_te));
+	}
+	dc9x00_complete_pending_event_locked(pipe, -ETIMEDOUT);
+unlock:
+	spin_unlock_irqrestore(&priv->intr_lock, flags);
 }
 
 static irqreturn_t dc9x00_be_irq(int irq, void *data)
@@ -712,7 +727,7 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	timer_delete_sync(&pipe->commit_watchdog);
 	spin_lock_irqsave(&priv->intr_lock, flags);
-	dc9x00_complete_pending_event_locked(pipe, 0);
+	dc9x00_complete_pending_event_locked(pipe, -ECANCELED);
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
 	drm_crtc_vblank_off(crtc);
 
@@ -1239,9 +1254,9 @@ static int dc9x00_display_regs_show(struct seq_file *m, void *data)
 	unsigned int i;
 	int ret;
 
-	seq_printf(m, "active_mask=%#x num_pipes=%u use_te_sync=%d te_sel=%d cmd_opt=%d\n",
+	seq_printf(m, "active_mask=%#x num_pipes=%u te_sel=%d cmd_opt=%d\n",
 		   READ_ONCE(priv->active_mask), priv->num_pipes,
-		   use_te_sync, te_sel, cmd_opt);
+		   te_sel, cmd_opt);
 	for (i = 0; i < priv->num_pipes; i++) {
 		struct dc9x00_pipe *pipe = &priv->pipes[i];
 
