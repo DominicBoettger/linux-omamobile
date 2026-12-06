@@ -23,6 +23,13 @@
 #define CTX_COMPUTE_CCCB_SIZE_LOG2 15
 #define CTX_FRAG_CCCB_SIZE_LOG2 15
 #define CTX_GEOM_CCCB_SIZE_LOG2 15
+
+/* An exported fence can drop its last context reference after platform
+ * remove. That release can also be the last DRM put on this very queue,
+ * so a DRM-managed action cannot synchronously destroy it either.
+ */
+static DEFINE_MUTEX(laguna_sched_lock);
+static struct workqueue_struct *laguna_sched_wq;
 #define CTX_TRANSFER_CCCB_SIZE_LOG2 15
 
 static int get_xfer_ctx_state_size(struct pvr_device *pvr_dev)
@@ -1573,7 +1580,6 @@ void pvr_queue_destroy(struct pvr_queue *queue, bool cleanup_queue_entity)
  */
 int pvr_queue_device_init(struct pvr_device *pvr_dev)
 {
-	unsigned int flags = WQ_UNBOUND;
 	int err;
 
 	INIT_LIST_HEAD(&pvr_dev->queues.active);
@@ -1582,10 +1588,16 @@ int pvr_queue_device_init(struct pvr_device *pvr_dev)
 	if (err)
 		return err;
 
-	if (pvr_dev->device_data->is_laguna)
-		flags |= WQ_FREEZABLE;
-
-	pvr_dev->sched_wq = alloc_workqueue("powervr-sched", flags, 0);
+	if (pvr_dev->device_data->is_laguna) {
+		mutex_lock(&laguna_sched_lock);
+		if (!laguna_sched_wq)
+			laguna_sched_wq = alloc_workqueue("powervr-laguna",
+							  WQ_UNBOUND | WQ_FREEZABLE, 0);
+		pvr_dev->sched_wq = laguna_sched_wq;
+		mutex_unlock(&laguna_sched_lock);
+	} else {
+		pvr_dev->sched_wq = alloc_workqueue("powervr-sched", WQ_UNBOUND, 0);
+	}
 	if (!pvr_dev->sched_wq)
 		return -ENOMEM;
 
@@ -1600,5 +1612,16 @@ int pvr_queue_device_init(struct pvr_device *pvr_dev)
  */
 void pvr_queue_device_fini(struct pvr_device *pvr_dev)
 {
-	destroy_workqueue(pvr_dev->sched_wq);
+	if (!pvr_dev->device_data->is_laguna)
+		destroy_workqueue(pvr_dev->sched_wq);
+}
+
+void pvr_queue_module_fini(void)
+{
+	/* platform_driver_unregister() has drained probes. A Laguna device
+	 * which could have published client fences already pins THIS_MODULE
+	 * from its one-time secure staging claim.
+	 */
+	if (laguna_sched_wq)
+		destroy_workqueue(laguna_sched_wq);
 }
