@@ -236,6 +236,8 @@ struct pvr_laguna_data {
 	u32 *power_sync;
 	u32 *mmucache_sync;
 	u32 mmucache_sync_seq;
+	u32 irq_probe_target; /* Nonzero only during the probe's MMUCACHE check. */
+	u32 irq_probe_seen; /* Matching sync value observed by the OS0 IRQ thread. */
 	u64 last_cdm_cs_base;
 	u64 last_cdm_ctx_state_base;
 	u64 last_cdm_stack_base;
@@ -259,6 +261,7 @@ void pvr_laguna_fw_fini(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_start(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_stop(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_wait_boot(struct pvr_device *pvr_dev);
+void pvr_laguna_note_fw_irq(struct pvr_device *pvr_dev);
 void pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev);
 int pvr_laguna_wait_pow_off(struct pvr_device *pvr_dev);
 void pvr_laguna_slc_program_lut(struct pvr_device *pvr_dev);
