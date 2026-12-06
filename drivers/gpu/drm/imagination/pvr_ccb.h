@@ -51,6 +51,7 @@ void pvr_ccb_fini(struct pvr_ccb *ccb);
 void pvr_fwccb_process(struct pvr_device *pvr_dev);
 
 struct dma_fence *pvr_kccb_fence_alloc(void);
+void pvr_kccb_cancel_job_slot(struct pvr_device *pvr_dev, struct dma_fence *f);
 void pvr_kccb_fence_put(struct dma_fence *fence);
 struct dma_fence *
 pvr_kccb_reserve_slot(struct pvr_device *pvr_dev, struct dma_fence *f);
