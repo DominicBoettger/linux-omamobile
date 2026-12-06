@@ -299,7 +299,7 @@ static int laguna_hwrt_init_registers(struct pvr_hwrt_dataset *hwrt,
 	tiles_x = ALIGN(DIV_ROUND_UP(args->width, 32), 4) * samples_x;
 	tiles_y = ALIGN(DIV_ROUND_UP(args->height, 32), 4) * samples_y;
 	region_bytes = tiles_x * tiles_y * sizeof(u32);
-	/* Mesa's GEOM stream carries the layer size in whole pages even for
+	/* Mesa's GEOM stream carries the layer size rounded down to whole pages for
 	 * a single layer. Stock TA+0x88 instead has zero strides in that case.
 	 */
 	hwrt->laguna_te_psg = BIT(17) | (args->layers > 1 ?
