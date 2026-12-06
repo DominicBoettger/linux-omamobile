@@ -1118,6 +1118,8 @@ static void pvr_laguna_mark_wedged(struct pvr_device *pvr_dev)
 
 	drm_dev_get(from_pvr_device(pvr_dev));
 	WRITE_ONCE(laguna->fw_kccb_ready, false);
+	if (READ_ONCE(laguna->bind_admitted))
+		pvr_device_lost(pvr_dev);
 }
 
 int pvr_laguna_fw_start(struct pvr_device *pvr_dev)
@@ -1244,6 +1246,13 @@ void pvr_laguna_clear_hwr_flags(struct pvr_device *pvr_dev)
 	laguna->fwif_sysdata->hwr_state_flags &=
 		~(ROGUE_FWIF_HWR_FW_FAULT | ROGUE_FWIF_HWR_RESTART_REQUESTED);
 	wmb(); /* Ensure cleared HWR flags reach WC carveout before FW restart. */
+}
+
+static void pvr_laguna_unplug_worker(struct work_struct *work)
+{
+	struct pvr_laguna_data *laguna = container_of(work, struct pvr_laguna_data, unplug_work);
+
+	drm_dev_unplug(from_pvr_device(laguna->pvr_dev));
 }
 
 static void pvr_laguna_restart_worker(struct work_struct *work)
@@ -3190,8 +3199,6 @@ int pvr_laguna_fw_stop(struct pvr_device *pvr_dev)
 		drm_err(from_pvr_device(pvr_dev),
 			"Laguna shutdown unconfirmed (POW_OFF=%d STOP=%d); retaining GPU until reboot\n",
 			quiesce, err);
-		if (pvr_dev->sched_wq && READ_ONCE(pvr_dev->fw_dev.initialised))
-			queue_work(pvr_dev->sched_wq, &laguna->restart_work);
 		return err ?: quiesce;
 	}
 
@@ -3728,6 +3735,7 @@ static int pvr_laguna_power_init(struct pvr_device *pvr_dev)
 	init_completion(&laguna->bind_done);
 	spin_lock_init(&laguna->restart_lock);
 	INIT_DELAYED_WORK(&laguna->freelist_work, pvr_laguna_freelist_worker);
+	INIT_WORK(&laguna->unplug_work, pvr_laguna_unplug_worker);
 	INIT_WORK(&laguna->restart_work, pvr_laguna_restart_worker);
 	laguna->core_freq_hz = PVR_LAGUNA_GPU_SOFT_MIN_FREQ_HZ;
 	laguna->pf_state_clk = pvr_dev->core_clk;

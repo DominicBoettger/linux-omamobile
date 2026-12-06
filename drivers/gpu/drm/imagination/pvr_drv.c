@@ -1357,7 +1357,7 @@ pvr_drm_driver_open(struct drm_device *drm_dev, struct drm_file *file)
 		err = wait_for_completion_killable(&pvr_dev->laguna->bind_done);
 		if (err)
 			return err;
-		if (!pvr_dev->laguna->bind_admitted)
+		if (!READ_ONCE(pvr_dev->laguna->bind_admitted) || READ_ONCE(pvr_dev->lost))
 			return -ENODEV;
 	}
 
@@ -1507,10 +1507,10 @@ pvr_probe(struct platform_device *plat_dev)
 
 	if (pvr_dev->laguna) {
 		pvr_laguna_bind_complete(pvr_dev);
+		WRITE_ONCE(pvr_dev->laguna->bind_admitted, true);
 		WRITE_ONCE(pvr_dev->fw_dev.initialised, true);
 		/* Service FW events latched while only the IRQ test was armed. */
 		pvr_laguna_fwccb_process(pvr_dev);
-		WRITE_ONCE(pvr_dev->laguna->bind_admitted, true);
 		complete_all(&pvr_dev->laguna->bind_done);
 		pm_runtime_put(&plat_dev->dev);
 	}
@@ -1542,6 +1542,9 @@ static void pvr_remove(struct platform_device *plat_dev)
 		return;
 	}
 
+	if (pvr_dev->laguna)
+		disable_work_sync(&pvr_dev->laguna->unplug_work);
+
 	pm_runtime_suspend(drm_dev->dev);
 	pvr_device_fini(pvr_dev);
 	WARN_ON(!xa_empty(&pvr_dev->job_ids));
@@ -1550,7 +1553,8 @@ static void pvr_remove(struct platform_device *plat_dev)
 	xa_destroy(&pvr_dev->job_ids);
 	xa_destroy(&pvr_dev->free_list_ids);
 
-	drm_dev_unplug(drm_dev);
+	if (!pvr_dev->laguna || !drm_dev_is_unplugged(drm_dev))
+		drm_dev_unplug(drm_dev);
 	pvr_watchdog_fini(pvr_dev);
 	pvr_queue_device_fini(pvr_dev);
 	pvr_context_device_fini(pvr_dev);
