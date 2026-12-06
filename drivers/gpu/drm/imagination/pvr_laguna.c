@@ -2937,9 +2937,6 @@ static void pvr_laguna_fw_health_check_poll(struct pvr_device *pvr_dev)
 		usleep_range(200, 500);
 	}
 
-	if (!pvr_dev->irq && pvr_laguna_irq_pending(pvr_dev))
-		pvr_laguna_irq_clear(pvr_dev);
-
 	if (done) {
 		drm_info(drm_dev,
 			 "Volcanic FW KCCB HEALTH_CHECK passed (slot=%u, woff=%u, roff=%u, executed=%u)\n",
