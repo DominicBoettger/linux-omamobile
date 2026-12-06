@@ -62,6 +62,13 @@ MODULE_PARM_DESC(cmd_opt, "DC9x00 OUTPUT0_CMD_OPT value (default: 0 trigger mode
 
 struct dc9x00_drm;
 
+struct dc9x00_refresh_counts {
+	u64 live_to_60;
+	u64 live_to_120;
+	u64 full_to_60;
+	u64 full_to_120;
+};
+
 struct dc9x00_pipe {
 	struct dc9x00_drm *priv;
 	u8 id;
@@ -84,6 +91,7 @@ struct dc9x00_pipe {
 	atomic64_t irq_frm_start;
 	atomic64_t irq_frm_done;
 	atomic64_t irq_underrun;
+	struct dc9x00_refresh_counts refresh_counts; /* protected by hw_lock */
 	atomic64_t irq_te;
 	atomic64_t last_te_ns;
 	s64 previous_te_ns; /* Protected by intr_lock. */
@@ -1193,11 +1201,50 @@ fallback:
 	return false;
 }
 
+/* Count the path actually taken for an in-place 60/120 request, including
+ * requests that could not enter the fast path. Fold, DPMS and recovery at
+ * the same rate are separate operations. TE counts confirm physical cadence.
+ */
+static void dc9x00_count_refresh_switch(struct drm_atomic_commit *state, bool live)
+{
+	struct drm_crtc_state *old, *new;
+	struct drm_crtc *crtc;
+	int i;
+
+	for_each_oldnew_crtc_in_state(state, crtc, old, new, i) {
+		struct dc9x00_pipe *pipe = pipe_from_crtc(crtc);
+		struct dc9x00_refresh_counts *counts = &pipe->refresh_counts;
+		int before, after;
+
+		lockdep_assert_held(&pipe->priv->hw_lock);
+		if (!old->active || !new->active || !new->mode_changed ||
+		    !old->connector_mask || old->connector_mask != new->connector_mask ||
+		    old->mode.hdisplay != new->mode.hdisplay ||
+		    old->mode.vdisplay != new->mode.vdisplay)
+			continue;
+
+		before = drm_mode_vrefresh(&old->mode);
+		after = drm_mode_vrefresh(&new->mode);
+		if (before == 60 && after == 120) {
+			if (live)
+				counts->live_to_120++;
+			else
+				counts->full_to_120++;
+		} else if (before == 120 && after == 60) {
+			if (live)
+				counts->live_to_60++;
+			else
+				counts->full_to_60++;
+		}
+	}
+}
+
 static void dc9x00_atomic_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_device *dev = state->dev;
 	struct dc9x00_drm *priv = to_dc9x00(dev);
 	struct dc9x00_modeset_pipes masks = dc9x00_modeset_pipes(state);
+	bool live;
 
 	/* Disjoint CRTCs can have concurrent commit workers. A last-disable
 	 * on the other pipe must not gate clocks during bridge pre_enable.
@@ -1206,7 +1253,8 @@ static void dc9x00_atomic_commit_tail(struct drm_atomic_commit *state)
 	if (masks.changed)
 		mutex_lock(&priv->hw_lock);
 
-	if (masks.enabling && dc9x00_try_refresh_switch(state)) {
+	live = masks.enabling && dc9x00_try_refresh_switch(state);
+	if (live) {
 		drm_atomic_helper_update_legacy_modeset_state(dev, state);
 		drm_atomic_helper_calc_timestamping_constants(state);
 		drm_atomic_helper_commit_crtc_set_mode(dev, state);
@@ -1229,6 +1277,8 @@ static void dc9x00_atomic_commit_tail(struct drm_atomic_commit *state)
 		drm_atomic_helper_commit_crtc_enable(dev, state);
 	}
 
+	if (masks.enabling)
+		dc9x00_count_refresh_switch(state, live);
 	if (masks.changed)
 		mutex_unlock(&priv->hw_lock);
 	if (masks.enabling)
@@ -1745,9 +1795,32 @@ static ssize_t flip_error_counts_show(struct device *dev, struct device_attribut
 }
 static DEVICE_ATTR_RO(flip_error_counts);
 
+/* One row per pipe: id live_to_60 live_to_120 full_to_60 full_to_120.
+ * Full modesets are counted even if panel prepare failed.
+ */
+static ssize_t refresh_switch_counts_show(struct device *dev, struct device_attribute *attr,
+					  char *buf)
+{
+	struct dc9x00_drm *priv = dev_get_drvdata(dev);
+	ssize_t len = 0;
+	unsigned int i;
+
+	mutex_lock(&priv->hw_lock);
+	for (i = 0; i < priv->num_pipes; i++) {
+		const struct dc9x00_refresh_counts *c = &priv->pipes[i].refresh_counts;
+
+		len += sysfs_emit_at(buf, len, "%u %llu %llu %llu %llu\n", i,
+				     c->live_to_60, c->live_to_120, c->full_to_60, c->full_to_120);
+	}
+	mutex_unlock(&priv->hw_lock);
+	return len;
+}
+static DEVICE_ATTR_RO(refresh_switch_counts);
+
 static struct attribute *dc9x00_attrs[] = {
 	&dev_attr_te_counts.attr,
 	&dev_attr_flip_error_counts.attr,
+	&dev_attr_refresh_switch_counts.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(dc9x00);
