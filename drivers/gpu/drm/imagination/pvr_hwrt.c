@@ -279,6 +279,65 @@ get_cr_te_aa_val(struct pvr_device *pvr_dev, u32 samples, u32 *value_out)
 	return 0;
 }
 
+/* The DXT-48-1536 stores these registers in the TA and 3D commands. */
+static int laguna_hwrt_init_registers(struct pvr_hwrt_dataset *hwrt,
+				      const struct drm_pvr_ioctl_create_hwrt_dataset_args *args)
+{
+	u32 samples = args->samples;
+	u32 samples_x, samples_y;
+	u64 tiles_x, tiles_y, tpc_axis, tpc_bytes, region_bytes;
+	u32 region_pages, tpc_pages;
+
+	if (!args->width || args->width - 1 > U16_MAX ||
+	    !args->height || args->height - 1 > U16_MAX ||
+	    !args->layers || args->layers > 256 ||
+	    !is_power_of_2(samples) || samples > 8)
+		return -EINVAL;
+
+	samples_x = samples >= 4 ? 2 : 1;
+	samples_y = samples / samples_x;
+	tiles_x = ALIGN(DIV_ROUND_UP(args->width, 32), 4) * samples_x;
+	tiles_y = ALIGN(DIV_ROUND_UP(args->height, 32), 4) * samples_y;
+	region_bytes = tiles_x * tiles_y * sizeof(u32);
+	tpc_axis = roundup_pow_of_two(max(tiles_x, tiles_y));
+	tpc_bytes = tpc_axis * tpc_axis * 16;
+	if (args->layers > 1) {
+		u64 rtc = args->geom_data_args.rtc_dev_addr;
+		u64 rtc_size = 64 + ARRAY_SIZE(hwrt->data) * ALIGN(args->layers * sizeof(u16), 64);
+
+		if (!IS_ALIGNED(rtc, 64) || !pvr_find_heap_containing(hwrt->pvr_dev, rtc, rtc_size))
+			return -EINVAL;
+
+		region_pages = DIV_ROUND_UP_ULL(region_bytes, SZ_4K);
+		tpc_pages = args->geom_data_args.tpc_stride;
+		if (region_pages > U16_MAX || tpc_pages > U16_MAX ||
+		    tpc_pages < DIV_ROUND_UP_ULL(tpc_bytes, SZ_4K))
+			return -EINVAL;
+
+		/* A caller may pad the TPC layer stride if the allocation covers it. */
+		tpc_bytes = (u64)tpc_pages * SZ_4K * args->layers;
+		region_bytes = (u64)region_pages * SZ_4K * args->layers;
+		hwrt->laguna_region_stride = region_pages;
+		hwrt->common.tpc_stride = tpc_pages;
+	}
+	if (tpc_bytes > args->geom_data_args.tpc_size ||
+	    !pvr_find_heap_containing(hwrt->pvr_dev, args->geom_data_args.tpc_dev_addr, tpc_bytes))
+		return -EINVAL;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(hwrt->data); i++) {
+		u64 addr = args->rt_data_args[i].region_header_dev_addr;
+
+		if (!IS_ALIGNED(addr, 64) ||
+		    !pvr_find_heap_containing(hwrt->pvr_dev, addr, region_bytes))
+			return -EINVAL;
+	}
+
+	hwrt->common.screen_pixel_max = ((args->height - 1) << 16) | (args->width - 1);
+	/* Sample-grid modes for 1x1, 1x2, 2x2 and 2x4 respectively. */
+	hwrt->common.teaa = ((samples_x - 1) << 2) | (samples_y - 1);
+	return get_cr_multisamplectl_val(samples, false, &hwrt->common.multi_sample_ctl);
+}
+
 static void
 hwrtdata_common_init(void *cpu_ptr, void *priv)
 {
@@ -297,9 +356,20 @@ hwrt_init_common_fw_structure(struct pvr_file *pvr_file,
 	struct pvr_rt_mtile_info info;
 	int err;
 
+	hwrt->common.isp_merge_lower_x = args->isp_merge_lower_x;
+	hwrt->common.isp_merge_lower_y = args->isp_merge_lower_y;
+	hwrt->common.isp_merge_upper_x = args->isp_merge_upper_x;
+	hwrt->common.isp_merge_upper_y = args->isp_merge_upper_y;
+	hwrt->common.isp_merge_scale_x = args->isp_merge_scale_x;
+	hwrt->common.isp_merge_scale_y = args->isp_merge_scale_y;
+
 	/* Laguna sends render registers in the job and has no shared HWRT object. */
-	if (pvr_dev->laguna)
+	if (pvr_dev->laguna) {
+		if (IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
+			return laguna_hwrt_init_registers(hwrt, args);
+
 		return 0;
+	}
 
 	err = PVR_FEATURE_VALUE(pvr_dev, tile_size_x, &info.tile_size_x);
 	if (WARN_ON(err))
@@ -347,13 +417,6 @@ hwrt_init_common_fw_structure(struct pvr_file *pvr_file,
 	}
 
 	hwrt->common.geom_caches_need_zeroing = false;
-
-	hwrt->common.isp_merge_lower_x = args->isp_merge_lower_x;
-	hwrt->common.isp_merge_lower_y = args->isp_merge_lower_y;
-	hwrt->common.isp_merge_upper_x = args->isp_merge_upper_x;
-	hwrt->common.isp_merge_upper_y = args->isp_merge_upper_y;
-	hwrt->common.isp_merge_scale_x = args->isp_merge_scale_x;
-	hwrt->common.isp_merge_scale_y = args->isp_merge_scale_y;
 
 	err = get_cr_multisamplectl_val(args->samples, false,
 					&hwrt->common.multi_sample_ctl);
