@@ -54,6 +54,11 @@ struct pvr_job {
 	 */
 	struct pvr_job *paired_job;
 
+	/** @group_full: Full render following this ABI-41 PR in the same client-ring group.
+	 * The PR holds a reference until its job object is released.
+	 */
+	struct pvr_job *group_full;
+
 	/** @cccb_fence: Fence used to wait for CCCB space. */
 	struct dma_fence *cccb_fence;
 
