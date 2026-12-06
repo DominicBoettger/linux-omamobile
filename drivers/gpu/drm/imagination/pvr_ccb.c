@@ -270,7 +270,7 @@ pvr_kccb_used_slot_count_locked(struct pvr_device *pvr_dev)
  * @cmd: Command to send.
  * @kccb_slot: Address to store the KCCB slot for this command. May be %NULL.
  */
-void
+int
 pvr_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 				   struct rogue_fwif_kccb_cmd *cmd,
 				   u32 *kccb_slot)
@@ -280,11 +280,10 @@ pvr_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 	struct rogue_fwif_ccb_ctl *ctrl = pvr_ccb->ctrl;
 	u32 old_write_offset;
 	u32 new_write_offset;
+	int err = -EIO;
 
-	if (pvr_dev->laguna) {
-		pvr_laguna_kccb_send_cmd_reserved_powered(pvr_dev, cmd, kccb_slot);
-		return;
-	}
+	if (pvr_dev->laguna)
+		return pvr_laguna_kccb_send_cmd_reserved_powered(pvr_dev, cmd, kccb_slot);
 
 	WARN_ON(pvr_dev->lost);
 
@@ -296,8 +295,10 @@ pvr_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 	old_write_offset = READ_ONCE(ctrl->write_offset);
 
 	/* We reserved the slot, we should have one available. */
-	if (WARN_ON(!pvr_ccb_slot_available_locked(pvr_ccb, &new_write_offset)))
+	if (WARN_ON(!pvr_ccb_slot_available_locked(pvr_ccb, &new_write_offset))) {
+		pvr_kccb_release_slot_locked(pvr_dev);
 		goto out_unlock;
+	}
 
 	memcpy(&kccb[old_write_offset], cmd,
 	       sizeof(struct rogue_fwif_kccb_cmd));
@@ -314,9 +315,11 @@ pvr_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 	/* Kick MTS */
 	pvr_fw_mts_schedule(pvr_dev,
 			    PVR_FWIF_DM_GP & ~ROGUE_CR_MTS_SCHEDULE_DM_CLRMSK);
+	err = 0;
 
 out_unlock:
 	mutex_unlock(&pvr_ccb->lock);
+	return err;
 }
 
 /**
@@ -398,8 +401,7 @@ pvr_kccb_send_cmd_powered(struct pvr_device *pvr_dev, struct rogue_fwif_kccb_cmd
 	if (err)
 		return err;
 
-	pvr_kccb_send_cmd_reserved_powered(pvr_dev, cmd, kccb_slot);
-	return 0;
+	return pvr_kccb_send_cmd_reserved_powered(pvr_dev, cmd, kccb_slot);
 }
 
 /**
@@ -663,7 +665,7 @@ out:
 	return wait;
 }
 
-static void pvr_kccb_release_slot_locked(struct pvr_device *pvr_dev)
+void pvr_kccb_release_slot_locked(struct pvr_device *pvr_dev)
 {
 	lockdep_assert_held(&pvr_dev->kccb.ccb.lock);
 	if (WARN_ON(!pvr_dev->kccb.reserved_count))
