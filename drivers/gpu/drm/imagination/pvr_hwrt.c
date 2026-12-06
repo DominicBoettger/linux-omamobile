@@ -75,9 +75,69 @@ err_put_free_lists:
 	return err;
 }
 
+/* MList size for 71.2.2448.1212: three PM address spaces, two pipes. */
+static u32 laguna_mlist_size(u64 pages)
+{
+	u32 pte, pde, pce;
+
+	if (pages > SZ_16G / SZ_4K)
+		return 0;
+	pte = max_t(u32, pages / 512, 1);
+	pde = max(pte / 512, 1U);
+	pce = max(pde / 1024, 1U);
+	return ALIGN((pte + pde + pce) * 3 * 2 * sizeof(u32), SZ_4K);
+}
+
+static int laguna_hwrt_acquire_pm(struct pvr_hwrt_dataset *hwrt,
+				  const struct drm_pvr_ioctl_create_hwrt_dataset_args *args)
+{
+	const struct pvr_free_list *local = hwrt->free_lists[ROGUE_FW_LOCAL_FREELIST];
+	const struct pvr_free_list *global = hwrt->free_lists[ROGUE_FW_GLOBAL_FREELIST];
+	struct pvr_vm_context *vm = local->pm_range.vm_ctx;
+	u32 mlist_size = laguna_mlist_size((u64)local->max_pages + global->max_pages);
+
+	if (!mlist_size || vm != global->pm_range.vm_ctx ||
+	    !IS_ALIGNED(args->geom_data_args.vheap_table_dev_addr, 32))
+		return -EINVAL;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(hwrt->data); i++) {
+		const struct drm_pvr_create_hwrt_rt_data_args *rt = &args->rt_data_args[i];
+		struct pvr_hwrt_data *data = &hwrt->data[i];
+		void *map;
+		int err;
+
+		if (!IS_ALIGNED(rt->macrotile_array_dev_addr, 128) ||
+		    !IS_ALIGNED(rt->pm_mlist_dev_addr, 32))
+			return -EINVAL;
+
+		err = pvr_vm_acquire_pm_range(vm, rt->macrotile_array_dev_addr, 256,
+					      &data->pm_state);
+		if (err)
+			return err;
+		err = pvr_vm_acquire_pm_range(vm, rt->pm_mlist_dev_addr, mlist_size,
+					      &data->mlist);
+		if (err)
+			return err;
+
+		map = pvr_gem_object_vmap(data->pm_state.obj);
+		if (IS_ERR(map))
+			return PTR_ERR(map);
+		data->pm_state_cpu = map + data->pm_state.offset;
+	}
+	return 0;
+}
+
 static void
 hwrt_fini_kernel_structure(struct pvr_hwrt_dataset *hwrt)
 {
+	for (unsigned int i = 0; i < ARRAY_SIZE(hwrt->data); i++) {
+		struct pvr_hwrt_data *data = &hwrt->data[i];
+
+		if (data->pm_state_cpu)
+			pvr_gem_object_vunmap(data->pm_state.obj);
+		pvr_vm_release_pm_range(&data->mlist);
+		pvr_vm_release_pm_range(&data->pm_state);
+	}
 	for (int i = 0; i < ARRAY_SIZE(hwrt->free_lists); i++) {
 		pvr_free_list_put(hwrt->free_lists[i]);
 		hwrt->free_lists[i] = NULL;
@@ -364,6 +424,14 @@ laguna_hwrt_fw_data_init(void *cpu_ptr, void *priv)
 	const struct rogue_fwif_hwrtdata *data = &hwrt->data;
 	struct pvr_laguna_fwif_hwrtdata *fw = cpu_ptr;
 
+	/* PM reads this buffer using the render context's GPU address space. */
+	memset(hwrt->pm_state_cpu, 0, sizeof(*hwrt->pm_state_cpu));
+	hwrt->pm_state_cpu->mlist_base = data->pm_mlist_dev_addr;
+	if (!IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
+		hwrt->pm_state_cpu->vheap_base = data->vheap_table_dev_addr;
+	/* Publish the seed before its GPU address in the firmware descriptor. */
+	wmb();
+
 	memset(fw, 0, sizeof(*fw));
 	fw->pm_render_state = data->macrotile_array_dev_addr;
 	fw->tail_ptrs = data->tail_ptrs_dev_addr;
@@ -495,6 +563,12 @@ pvr_hwrt_dataset_create(struct pvr_file *pvr_file,
 	err = hwrt_init_kernel_structure(pvr_file, args, hwrt);
 	if (err < 0)
 		goto err_free;
+
+	if (pvr_file->pvr_dev->laguna) {
+		err = laguna_hwrt_acquire_pm(hwrt, args);
+		if (err)
+			goto err_fini_kernel_structure;
+	}
 
 	err = hwrt_init_common_fw_structure(pvr_file, args, hwrt);
 	if (err < 0)

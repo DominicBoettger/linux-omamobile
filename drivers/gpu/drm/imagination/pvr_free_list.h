@@ -13,6 +13,7 @@
 #include <uapi/drm/pvr_drm.h>
 
 #include "pvr_device.h"
+#include "pvr_vm.h"
 
 /* Forward declaration from pvr_gem.h. */
 struct pvr_fw_object;
@@ -65,6 +66,9 @@ struct pvr_free_list {
 
 	/** @pfn_offset: Offset of the PFN array relative to @obj_offset. */
 	u32 pfn_offset;
+
+	/** @pm_range: Reserved descriptor and PFN-table range on Laguna. */
+	struct pvr_pm_range pm_range;
 
 	/** @laguna_state: CPU mapping of the protected Laguna PM state header. */
 	struct pvr_laguna_pm_freelist_state *laguna_state;

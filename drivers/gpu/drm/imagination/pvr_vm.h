@@ -8,6 +8,7 @@
 
 #include <uapi/drm/pvr_drm.h>
 
+#include <linux/list.h>
 #include <linux/types.h>
 
 /* Forward declaration from "pvr_device.h" */
@@ -60,6 +61,21 @@ struct pvr_gem_object *pvr_vm_find_gem_object(struct pvr_vm_context *vm_ctx,
 					      u64 device_addr,
 					      u64 *mapped_offset_out,
 					      u64 *mapped_size_out);
+
+/* A firmware-owned segment of a protected userspace buffer. The BO and
+ * its unique GPU mapping stay live until the last firmware user is gone.
+ */
+struct pvr_pm_range {
+	struct hlist_node node;
+	struct pvr_vm_context *vm_ctx;
+	struct pvr_gem_object *obj;
+	u64 offset;
+	u64 size;
+};
+
+int pvr_vm_acquire_pm_range(struct pvr_vm_context *vm_ctx, u64 addr, u64 size,
+			    struct pvr_pm_range *range);
+void pvr_vm_release_pm_range(struct pvr_pm_range *range);
 
 struct pvr_fw_object *
 pvr_vm_get_fw_mem_context(struct pvr_vm_context *vm_ctx);
