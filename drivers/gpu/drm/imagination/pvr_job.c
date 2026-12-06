@@ -210,7 +210,9 @@ static int pvr_laguna_pack_geom(struct pvr_job *job, void *stream, u32 len,
 
 /* Ordinary single-view color pass. Width and tile count are packed by
  * Mesa. A lower tile count is allowed through the kick override, bounded
- * by the HWRT's sample mode.
+ * by the HWRT's sample mode. The tiles-in-flight code is 0/1/2 for 2/4/8
+ * output-register dwords; Mesa derives both USC width and pipe_width from
+ * that width, and the command holds the code at +0x10.
  */
 static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 				struct pvr_laguna_cmd_3d *out)
@@ -234,6 +236,9 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	    regs->view_idx)
 		return -EOPNOTSUPP;
 
+	if (regs->isp_bgobjvals & ~BIT(9))
+		return -EOPNOTSUPP;
+
 	width = regs->isp_xtp_pipe_enable;
 	tiles = regs->isp_ctl >> 16;
 	mode = regs->isp_ctl & 0xffff;
@@ -247,6 +252,10 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	memset(out, 0, sizeof(*out));
 	pvr_fw_object_get_fw_addr(rt->fw_obj, &out->shared.hwrt_data_fw_addr);
 	out->pipe_width = width;
+	/* +0x38 holds the background state. A color-only pass has no
+	 * depth-clear store at +0x34.
+	 */
+	out->background_control = regs->isp_bgobjvals;
 	/* Ordinary triangles and clears with default upfront-depth hint. */
 	out->isp_control[0] = 0x784000;
 	out->isp_control[1] = out->isp_control[0];
