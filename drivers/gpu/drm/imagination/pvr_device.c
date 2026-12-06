@@ -291,43 +291,37 @@ static void pvr_device_safety_irq_init(struct pvr_device *pvr_dev)
 		num_ecc_rams > 0 || PVR_HAS_FEATURE(pvr_dev, watchdog_timer);
 }
 
-/**
- * pvr_device_irq_init() - Initialise IRQ required by a PowerVR device
- * @pvr_dev: Target PowerVR device.
- *
- * Returns:
- *  * 0 on success,
- *  * Any error returned by platform_get_irq_byname(), or
- *  * Any error returned by request_irq().
+/*
+ * Laguna has a dedicated, level-triggered GIC line. Reserve it masked
+ * before secure firmware setup. Looking up the IRQ can defer and the
+ * request itself can fail. Neither requires a running RISC-V core.
+ * Other GPUs share their line and must clear their sources before
+ * installing the handler, after GPU initialization.
  */
 static int
-pvr_device_irq_init(struct pvr_device *pvr_dev)
+pvr_device_irq_request(struct pvr_device *pvr_dev)
 {
-	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
-	struct platform_device *plat_dev = to_platform_device(drm_dev->dev);
+	struct device *dev = from_pvr_device(pvr_dev)->dev;
+	unsigned long flags = IRQF_ONESHOT;
 
-	if (!pvr_dev->laguna)
-		init_waitqueue_head(&pvr_dev->kccb.rtn_q);
-
-	pvr_device_safety_irq_init(pvr_dev);
-
-	pvr_dev->irq = platform_get_irq(plat_dev, 0);
+	pvr_dev->irq = platform_get_irq(to_platform_device(dev), 0);
 	if (pvr_dev->irq < 0)
 		return pvr_dev->irq;
 
-	/* Clear any pending events before requesting the IRQ line. */
-	pvr_fw_irq_clear(pvr_dev);
+	if (pvr_dev->laguna) {
+		flags |= IRQF_NO_AUTOEN;
+	} else {
+		flags |= IRQF_SHARED;
+		init_waitqueue_head(&pvr_dev->kccb.rtn_q);
+		pvr_device_safety_irq_init(pvr_dev);
+		pvr_fw_irq_clear(pvr_dev);
+		if (pvr_dev->has_safety_events)
+			pvr_device_safety_irq_clear(pvr_dev);
+	}
 
-	if (pvr_dev->has_safety_events)
-		pvr_device_safety_irq_clear(pvr_dev);
-
-	/*
-	 * The ONESHOT flag ensures IRQs are masked while the thread handler is
-	 * running.
-	 */
 	return request_threaded_irq(pvr_dev->irq, pvr_device_irq_handler,
-				    pvr_device_irq_thread_handler,
-				    IRQF_SHARED | IRQF_ONESHOT, "gpu", pvr_dev);
+				    pvr_device_irq_thread_handler, flags,
+				    "gpu", pvr_dev);
 }
 
 /**
@@ -720,9 +714,15 @@ pvr_device_gpu_init(struct pvr_device *pvr_dev)
 		if (IS_ERR(pvr_dev->kernel_vm_ctx))
 			return PTR_ERR(pvr_dev->kernel_vm_ctx);
 
-		err = pvr_laguna_fw_init(pvr_dev);
+		err = pvr_device_irq_request(pvr_dev);
 		if (err)
 			goto err_vm_ctx_put;
+
+		err = pvr_laguna_fw_init(pvr_dev);
+		if (err) {
+			pvr_device_irq_fini(pvr_dev);
+			goto err_vm_ctx_put;
+		}
 
 		return 0;
 	}
@@ -842,12 +842,17 @@ pvr_device_init(struct pvr_device *pvr_dev)
 	if (err)
 		goto err_pm_runtime_put;
 
-	err = pvr_device_irq_init(pvr_dev);
-	if (err)
-		goto err_device_gpu_fini;
-
-	if (pvr_dev->laguna && pvr_laguna_kccb_ready(pvr_dev))
-		pvr_laguna_fw_health_check_irq(pvr_dev);
+	if (pvr_dev->laguna) {
+		/* The handler can use the firmware queues from this point on. */
+		pvr_fw_irq_clear(pvr_dev);
+		enable_irq(pvr_dev->irq);
+		if (pvr_laguna_kccb_ready(pvr_dev))
+			pvr_laguna_fw_health_check_irq(pvr_dev);
+	} else {
+		err = pvr_device_irq_request(pvr_dev);
+		if (err)
+			goto err_device_gpu_fini;
+	}
 
 	pm_runtime_put(dev);
 
