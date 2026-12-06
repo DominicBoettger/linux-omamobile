@@ -140,6 +140,9 @@ struct dma_resv *pvr_vm_get_dma_resv(struct pvr_vm_context *vm_ctx)
 struct pvr_vm_gpuva {
 	/** @base: The wrapped drm_gpuva object. */
 	struct drm_gpuva base;
+
+	/* PM ranges are protected by the owning VM lock. */
+	struct hlist_head pm_ranges;
 };
 
 #define to_pvr_vm_gpuva(va) container_of_const(va, struct pvr_vm_gpuva, base)
@@ -211,6 +214,28 @@ struct pvr_vm_bind_op {
  */
 static int pvr_vm_bind_op_exec(struct pvr_vm_bind_op *bind_op)
 {
+	struct pvr_vm_context *vm_ctx = bind_op->vm_ctx;
+	struct drm_gpuva *va;
+	u64 start = bind_op->device_addr;
+
+	lockdep_assert_held(&vm_ctx->lock);
+	if (vm_ctx->pvr_dev->laguna) {
+		/* Do this before the first MMU or GPUVA change in a multi-VA bind. */
+		if (bind_op->type == PVR_VM_BIND_TYPE_MAP && bind_op->pvr_obj->pm_users) {
+			/* Retrying the identical mapping leaves the pin intact. */
+			va = drm_gpuva_find(&vm_ctx->gpuvm_mgr, start, bind_op->size);
+			if (va && va->gem.obj == gem_from_pvr_gem(bind_op->pvr_obj) &&
+			    va->gem.offset == bind_op->offset)
+				return 0;
+			return -EBUSY;
+		}
+
+		drm_gpuvm_for_each_va_range(va, &vm_ctx->gpuvm_mgr, start, start + bind_op->size) {
+			if (va->gem.obj && !hlist_empty(&to_pvr_vm_gpuva(va)->pm_ranges))
+				return -EBUSY;
+		}
+	}
+
 	switch (bind_op->type) {
 	case PVR_VM_BIND_TYPE_MAP: {
 		const struct drm_gpuvm_map_req map_req = {
@@ -921,27 +946,22 @@ pvr_vm_unmap(struct pvr_vm_context *vm_ctx, u64 device_addr, u64 size)
  * pvr_vm_unmap_all() - Unmap all mappings associated with a VM context.
  * @vm_ctx: Target VM context.
  *
- * This function ensures that no mappings are left dangling by unmapping them
- * all in order of ascending device-virtual address.
+ * Remove mappings in address order. File close can run while a Laguna
+ * firmware object still owns its PM ranges. Those mappings survive this
+ * pass. Each range owns a VM reference, so the final VM release sees an
+ * empty set of pins and removes the remaining mappings.
  */
 void
 pvr_vm_unmap_all(struct pvr_vm_context *vm_ctx)
 {
+	struct drm_gpuva *va, *next;
+
 	mutex_lock(&vm_ctx->lock);
+	drm_gpuvm_for_each_va_safe(va, next, &vm_ctx->gpuvm_mgr) {
+		if (!va->gem.obj || !hlist_empty(&to_pvr_vm_gpuva(va)->pm_ranges))
+			continue;
 
-	for (;;) {
-		struct pvr_gem_object *pvr_obj;
-		struct drm_gpuva *va;
-
-		va = drm_gpuva_find_first(&vm_ctx->gpuvm_mgr,
-					  vm_ctx->gpuvm_mgr.mm_start,
-					  vm_ctx->gpuvm_mgr.mm_range);
-		if (!va)
-			break;
-
-		pvr_obj = gem_to_pvr_gem(va->gem.obj);
-
-		WARN_ON(pvr_vm_unmap_obj_locked(vm_ctx, pvr_obj,
+		WARN_ON(pvr_vm_unmap_obj_locked(vm_ctx, gem_to_pvr_gem(va->gem.obj),
 						va->va.addr, va->va.range));
 	}
 
@@ -1222,6 +1242,87 @@ err_unlock:
 	mutex_unlock(&vm_ctx->lock);
 
 	return NULL;
+}
+
+/* On this driver the GEM reservation protects the GPUVA lists across VMs.
+ * The VM lock also prevents replacement of the VA while its range is taken.
+ */
+int pvr_vm_acquire_pm_range(struct pvr_vm_context *vm_ctx, u64 addr, u64 size,
+			    struct pvr_pm_range *range)
+{
+	struct drm_gpuvm_bo *vm_bo;
+	struct drm_gpuva *va, *mapped;
+	struct pvr_gem_object *obj;
+	struct pvr_pm_range *other;
+	u64 delta, offset;
+	int err = -EINVAL;
+
+	if (!size || !pvr_find_heap_containing(vm_ctx->pvr_dev, addr, size))
+		return -EINVAL;
+
+	mutex_lock(&vm_ctx->lock);
+	va = drm_gpuva_find_first(&vm_ctx->gpuvm_mgr, addr, 1);
+	if (!va || !va->gem.obj)
+		goto out_vm;
+
+	delta = addr - va->va.addr;
+	if (size > va->va.range - delta)
+		goto out_vm;
+
+	obj = gem_to_pvr_gem(va->gem.obj);
+	if (!(obj->flags & DRM_PVR_BO_PM_FW_PROTECT) ||
+	    (obj->flags & DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS))
+		goto out_vm;
+
+	offset = va->gem.offset + delta;
+	dma_resv_lock(va->gem.obj->resv, NULL);
+	drm_gem_for_each_gpuvm_bo(vm_bo, va->gem.obj) {
+		drm_gpuvm_bo_for_each_va(mapped, vm_bo) {
+			if (mapped != va)
+				goto out_resv;
+		}
+	}
+
+	hlist_for_each_entry(other, &to_pvr_vm_gpuva(va)->pm_ranges, node) {
+		if (offset < other->offset + other->size && other->offset < offset + size) {
+			err = -EBUSY;
+			goto out_resv;
+		}
+	}
+
+	range->vm_ctx = pvr_vm_context_get(vm_ctx);
+	pvr_gem_object_get(obj);
+	range->obj = obj;
+	range->offset = offset;
+	range->size = size;
+	hlist_add_head(&range->node, &to_pvr_vm_gpuva(va)->pm_ranges);
+	obj->pm_users++;
+	err = 0;
+out_resv:
+	dma_resv_unlock(va->gem.obj->resv);
+out_vm:
+	mutex_unlock(&vm_ctx->lock);
+	return err;
+}
+
+void pvr_vm_release_pm_range(struct pvr_pm_range *range)
+{
+	struct pvr_vm_context *vm_ctx = range->vm_ctx;
+	struct pvr_gem_object *obj = range->obj;
+
+	if (!obj)
+		return;
+
+	mutex_lock(&vm_ctx->lock);
+	dma_resv_lock(gem_from_pvr_gem(obj)->resv, NULL);
+	hlist_del_init(&range->node);
+	obj->pm_users--;
+	range->obj = NULL;
+	range->vm_ctx = NULL;
+	dma_resv_unlock(gem_from_pvr_gem(obj)->resv);
+	mutex_unlock(&vm_ctx->lock);
+	pvr_gem_object_put(obj);
+	pvr_vm_context_put(vm_ctx);
 }
 
 /**
