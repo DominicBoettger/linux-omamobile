@@ -201,6 +201,7 @@ struct pvr_laguna_data {
 	struct completion bind_done;
 	bool bind_admitted;
 	bool bind_retained;
+	struct task_struct *remove_task;
 	bool opps_available;
 	struct device *bind_pd;
 	struct notifier_block bind_pd_nb;
@@ -290,6 +291,7 @@ void *pvr_laguna_fw_shared_vaddr(struct pvr_device *pvr_dev, u32 fw_offset);
 phys_addr_t pvr_laguna_fw_shared_paddr(struct pvr_device *pvr_dev, u32 fw_offset);
 bool pvr_laguna_fw_ready(const struct pvr_device *pvr_dev);
 bool pvr_laguna_kccb_ready(const struct pvr_device *pvr_dev);
+void pvr_laguna_suspend_for_remove(struct pvr_device *dev);
 bool pvr_laguna_is_wedged(const struct pvr_device *pvr_dev);
 bool pvr_laguna_power_is_idle(struct pvr_device *pvr_dev);
 bool pvr_laguna_needs_reset(const struct pvr_device *pvr_dev);

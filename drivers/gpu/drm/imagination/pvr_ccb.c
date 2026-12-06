@@ -678,6 +678,22 @@ void pvr_kccb_release_slot_locked(struct pvr_device *pvr_dev)
 		pvr_kccb_grant_waiter_locked(pvr_dev);
 }
 
+/* Called after the scheduler SRCU readers have drained. A waiter has
+ * no reservation yet, and its job owns the reference until cancellation.
+ */
+void pvr_kccb_disconnect_waiters(struct pvr_device *dev)
+{
+	struct pvr_kccb_fence *fence, *next;
+
+	mutex_lock(&dev->kccb.ccb.lock);
+	list_for_each_entry_safe(fence, next, &dev->kccb.waiters, node) {
+		list_del_init(&fence->node);
+		dma_fence_set_error(&fence->base, -ENODEV);
+		dma_fence_signal(&fence->base);
+	}
+	mutex_unlock(&dev->kccb.ccb.lock);
+}
+
 /* No firmware access: the slot has not been published to the ring. */
 void pvr_kccb_cancel_job_slot(struct pvr_device *pvr_dev, struct dma_fence *f)
 {
