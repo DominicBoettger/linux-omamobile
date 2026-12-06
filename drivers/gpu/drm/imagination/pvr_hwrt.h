@@ -75,6 +75,9 @@ struct pvr_hwrt_dataset {
 	/** @common: Common HWRT data. */
 	struct rogue_fwif_hwrtdata_common common;
 
+	/** @laguna_region_stride: Pages between region-header layers on ABI 41. */
+	u32 laguna_region_stride;
+
 	/** @data: HWRT data structures belonging to this set. */
 	struct pvr_hwrt_data data[ROGUE_FWIF_NUM_RTDATAS];
 
