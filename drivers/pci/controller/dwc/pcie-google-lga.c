@@ -30,6 +30,7 @@
 #include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <soc/google/clk-cpm.h>
 
 #include "../../pci.h"
@@ -125,6 +126,7 @@ struct google_lga_pcie {
 	struct pci_ops *orig_root_ops;
 	struct pci_ops *orig_child_ops;
 	struct pci_saved_state *saved_state;
+	struct notifier_block suspend_notifier;
 	google_pcie_callback_func cb_func;
 	void *cb_priv;
 	int domain;
@@ -142,7 +144,7 @@ struct google_lga_pcie {
 	bool l1_pwrgate_disable;
 	bool allow_suspend_in_linkup;
 	bool on_demand;
-	bool s5400_rom_msi_quirk;
+	bool rango_modem_rc;
 	bool poweron_active;
 	bool enumeration_done;
 	bool auto_gate_enabled;
@@ -533,7 +535,7 @@ static int google_lga_pcie_pci_cfg_access(struct pci_bus *bus,
 	 * modem driver can allocate its six boot and data interrupts.
 	 * Adjust only the returned capability, leaving config writes to PCI.
 	 */
-	if (ret == PCIBIOS_SUCCESSFUL && !write && lga->s5400_rom_msi_quirk &&
+	if (ret == PCIBIOS_SUCCESSFUL && !write && lga->rango_modem_rc &&
 	    bus->parent && pci_is_root_bus(bus->parent) &&
 	    devfn == PCI_DEVFN(0, 0) && where == LGA_PCIE_S5400_ROM_MSI_CTRL &&
 	    size == sizeof(u16) && !(*val & PCI_MSI_FLAGS_QMASK) &&
@@ -1500,7 +1502,7 @@ static void google_lga_pcie_parse_dt(struct device *dev,
 	lga->domain = of_get_pci_domain_nr(dev->of_node);
 	if (lga->domain < 0)
 		lga->domain = 0;
-	lga->s5400_rom_msi_quirk = lga->domain == 0 &&
+	lga->rango_modem_rc = lga->domain == 0 &&
 		of_machine_is_compatible("google,lga-rango");
 
 	lga->max_link_speed = 4;
@@ -1512,6 +1514,58 @@ static void google_lga_pcie_parse_dt(struct device *dev,
 	if (!device_property_read_u32(dev, "num-lanes", &val))
 		lga->max_link_width = val;
 }
+
+static bool google_lga_pcie_sleep_busy(struct google_lga_pcie *lga)
+{
+	unsigned long flags;
+	bool busy;
+
+	lockdep_assert_held(&lga->link_lock);
+	spin_lock_irqsave(&lga->state_lock, flags);
+	busy = lga->powered_on || lga->is_link_up || lga->poweron_active ||
+	       google_lga_pcie_in_recovery(lga);
+	spin_unlock_irqrestore(&lga->state_lock, flags);
+	return busy;
+}
+
+static int google_lga_pcie_suspend_notify(struct notifier_block *nb,
+					  unsigned long event, void *unused)
+{
+	struct google_lga_pcie *lga = container_of(nb, struct google_lga_pcie,
+						 suspend_notifier);
+	bool busy;
+
+	if (event != PM_SUSPEND_PREPARE)
+		return NOTIFY_DONE;
+
+	mutex_lock(&lga->link_lock);
+	busy = google_lga_pcie_sleep_busy(lga);
+	mutex_unlock(&lga->link_lock);
+	if (busy) {
+		dev_info(lga->pci.dev,
+			 "modem PCIe: sleep refused before the freeze (link or power active)\n");
+		return notifier_from_errno(-EBUSY);
+	}
+	return NOTIFY_OK;
+}
+
+static int google_lga_pcie_suspend_noirq(struct device *dev)
+{
+	struct google_lga_pcie *lga = dev_get_drvdata(dev);
+	bool busy;
+
+	if (!lga->rango_modem_rc)
+		return 0;
+	if (!mutex_trylock(&lga->link_lock))
+		return -EBUSY;
+	busy = google_lga_pcie_sleep_busy(lga);
+	mutex_unlock(&lga->link_lock);
+	return busy ? -EBUSY : 0;
+}
+
+static const struct dev_pm_ops google_lga_pcie_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(google_lga_pcie_suspend_noirq, NULL)
+};
 
 static int google_lga_pcie_probe(struct platform_device *pdev)
 {
@@ -1574,6 +1628,16 @@ static int google_lga_pcie_probe(struct platform_device *pdev)
 		google_lga_pcie_power_down_hw(lga);
 		pm_runtime_put_sync(dev);
 	}
+	if (IS_ENABLED(CONFIG_PM_SLEEP) && lga->rango_modem_rc) {
+		lga->suspend_notifier.notifier_call = google_lga_pcie_suspend_notify;
+		/* Refuse before CPIF starts latching CP2AP wake requests. */
+		lga->suspend_notifier.priority = 1;
+		ret = register_pm_notifier(&lga->suspend_notifier);
+		if (ret) {
+			lga->suspend_notifier.notifier_call = NULL;
+			dev_warn(dev, "no early modem PCIe sleep refusal: %d\n", ret);
+		}
+	}
 
 	return 0;
 }
@@ -1583,6 +1647,9 @@ static void google_lga_pcie_remove(struct platform_device *pdev)
 	struct google_lga_pcie *lga = platform_get_drvdata(pdev);
 	struct device *dev = &pdev->dev;
 	unsigned long flags;
+
+	if (lga->suspend_notifier.notifier_call)
+		unregister_pm_notifier(&lga->suspend_notifier);
 
 	spin_lock_irqsave(&google_lga_pcie_list_lock, flags);
 	list_del_init(&lga->node);
@@ -1622,6 +1689,7 @@ static struct platform_driver google_lga_pcie_driver = {
 	.driver = {
 		.name = "google-lga-pcie",
 		.of_match_table = google_lga_pcie_of_match,
+		.pm = pm_sleep_ptr(&google_lga_pcie_pm_ops),
 	},
 };
 module_platform_driver(google_lga_pcie_driver);
