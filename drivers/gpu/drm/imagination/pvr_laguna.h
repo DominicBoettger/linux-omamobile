@@ -190,6 +190,13 @@ struct pvr_laguna_data {
 	bool fw_authenticated;
 	bool fw_running;
 	bool fw_kccb_ready;
+
+	/* Protected by kccb.ccb.lock. Control commands remain available
+	 * while admission of client kicks is closed for POW_OFF.
+	 */
+	bool client_kicks_closed;
+	u64 quiesce_epoch;
+	struct list_head unretired_jobs;
 	bool fw_wedged;
 	struct completion bind_done;
 	bool bind_admitted;
@@ -293,7 +300,7 @@ u32 pvr_laguna_translate_cccb_cmd_type(u32 rogue_cmd_type);
 u32 pvr_laguna_kccb_used_slot_count_locked(struct pvr_device *pvr_dev);
 int pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 					       struct rogue_fwif_kccb_cmd *cmd,
-					       u32 *kccb_slot);
+					       u32 *kccb_slot, u64 *kick_epoch);
 bool pvr_laguna_kccb_is_idle(struct pvr_device *pvr_dev);
 void pvr_laguna_fwccb_process(struct pvr_device *pvr_dev);
 void pvr_laguna_init_fw_common_context(struct pvr_queue *queue, void *fw_ctx_map);
