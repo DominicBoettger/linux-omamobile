@@ -36,6 +36,13 @@ struct pvr_context {
 	/** @release_work: Last put from a firmware event that cannot wait on IRQ. */
 	struct work_struct release_work;
 
+	/* Only the ABI-41 geometry scheduler writes this fence. After its
+	 * entity is stopped, close owns the reference until fragment handoff.
+	 */
+	struct dma_fence *last_group_scheduled;
+	struct dma_fence_cb frag_close_cb;
+	struct work_struct frag_close_work;
+
 	/** @pvr_dev: Pointer to owning device. */
 	struct pvr_device *pvr_dev;
 
