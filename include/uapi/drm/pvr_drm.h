@@ -276,6 +276,14 @@ enum drm_pvr_heap_id {
 	/** @DRM_PVR_HEAP_TRANSFER_FRAG: Transfer fragment heap. */
 	DRM_PVR_HEAP_TRANSFER_FRAG,
 
+	/* Private Laguna extension, matching the Volcanic Mesa winsys. */
+	/** @DRM_PVR_HEAP_PDS_INDIRECT: Volcanic indirect PDS heap. */
+	DRM_PVR_HEAP_PDS_INDIRECT,
+	/** @DRM_PVR_HEAP_VDM_DCE: Volcanic VDM/DCE component stream heap. */
+	DRM_PVR_HEAP_VDM_DCE,
+	/** @DRM_PVR_HEAP_TEXTURE_STATE: Volcanic indirect texture state heap. */
+	DRM_PVR_HEAP_TEXTURE_STATE,
+
 	/**
 	 * @DRM_PVR_HEAP_COUNT: The number of heaps returned by
 	 * %DRM_PVR_DEV_QUERY_HEAP_INFO_GET.
