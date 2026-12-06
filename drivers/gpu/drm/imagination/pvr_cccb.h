@@ -52,7 +52,7 @@ struct pvr_cccb {
 	/** @wrap_mask: CCCB wrap mask. */
 	u32 wrap_mask;
 
-	/** @laguna: True when targeting Laguna DDK 25.3 cCCB command encoding. */
+	/** @laguna: True when targeting the Laguna client CCB command encoding. */
 	bool laguna;
 };
 
@@ -60,19 +60,20 @@ int pvr_cccb_init(struct pvr_device *pvr_dev, struct pvr_cccb *cccb,
 		  u32 size_log2, const char *name);
 void pvr_cccb_fini(struct pvr_cccb *cccb);
 
+void pvr_cccb_begin_cmdseq(struct pvr_cccb *cccb, u32 bytes);
 void pvr_cccb_write_command_with_header(struct pvr_cccb *pvr_cccb,
 					u32 cmd_type, u32 cmd_size, void *cmd_data,
 					u32 ext_job_ref, u32 int_job_ref);
-void pvr_cccb_send_kccb_kick(struct pvr_device *pvr_dev,
+int pvr_cccb_send_kccb_kick(struct pvr_device *pvr_dev,
 			     struct pvr_cccb *pvr_cccb, u32 cctx_fw_addr,
-			     struct pvr_hwrt_data *hwrt);
-void pvr_cccb_send_kccb_combined_kick(struct pvr_device *pvr_dev,
+			     struct pvr_hwrt_data *hwrt, u64 *kick_epoch);
+int pvr_cccb_send_kccb_combined_kick(struct pvr_device *pvr_dev,
 				      struct pvr_cccb *geom_cccb,
 				      struct pvr_cccb *frag_cccb,
 				      u32 geom_ctx_fw_addr,
 				      u32 frag_ctx_fw_addr,
 				      struct pvr_hwrt_data *hwrt,
-				      bool frag_is_pr);
+				      bool frag_is_pr, u64 *kick_epoch);
 bool pvr_cccb_cmdseq_fits(struct pvr_cccb *pvr_cccb, size_t size);
 
 static __always_inline u32

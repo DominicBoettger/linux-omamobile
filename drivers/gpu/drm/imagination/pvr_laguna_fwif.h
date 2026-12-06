@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
- * Clean-room DDK 25.3 Volcanic FWIF ABI definitions for Tensor G5 (Laguna).
+ * Laguna DDK 25.3 and 26.1 Volcanic FWIF ABI definitions for Tensor G5 (Laguna).
  *
  * All structure sizes and field offsets are verified against the GPL-2.0
  * Tensor G5 (lga/production, BVNC 71.2.2448.1212) kernel interface and locked
@@ -14,6 +14,94 @@
 #include <linux/build_bug.h>
 #include <linux/stddef.h>
 #include <linux/types.h>
+
+#include "pvr_rogue_fwif_shared.h"
+
+/* CP4A production FW and libsrv_um agree on the 176-byte TA payload.
+ * Unnamed words are kept at their stock offsets pending producer evidence.
+ */
+struct pvr_laguna_cmd_ta {
+	struct rogue_fwif_cmd_geom_frag_shared shared;
+	u64 rgn_header;
+	u64 ctrl_stream;
+	u64 word_20;
+	u64 rtc;
+	u64 rtc_slice;
+	u64 border_table;
+	u64 yuv_csc;
+	u64 scissor;
+	u64 depth_bias;
+	u64 vertex_shared;
+	u64 other_shared;
+	u64 sample_positions;
+	u32 word_70;
+	u32 ppp_ctrl;
+	u32 word_78;
+	u32 view[2];
+	u32 screen_pixel_max;
+	u32 region_tpc_strides;
+	u32 teaa;
+	u32 flags;
+	u32 words_94[3];
+	struct rogue_fwif_ufo pr_fence;
+	u64 xfb_spu_info;
+};
+
+static_assert(sizeof(struct pvr_laguna_cmd_ta) == 176);
+static_assert(offsetof(struct pvr_laguna_cmd_ta, rgn_header) == 0x10);
+static_assert(offsetof(struct pvr_laguna_cmd_ta, vertex_shared) == 0x58);
+static_assert(offsetof(struct pvr_laguna_cmd_ta, word_78) == 0x78);
+static_assert(offsetof(struct pvr_laguna_cmd_ta, flags) == 0x90);
+static_assert(offsetof(struct pvr_laguna_cmd_ta, pr_fence) == 0xa0);
+
+/* CP4A production CMD3D and CMD3DPR use the same layout. Both contain
+ * the complete PBE bank and separate load and SPM background triples.
+ */
+struct pvr_laguna_cmd_3d {
+	struct rogue_fwif_cmd_geom_frag_shared shared;
+	u32 pipe_width;
+	u32 words_14[8];
+	u32 depth_clear;
+	u32 background_control;
+	u32 isp_view[2];
+	u32 isp_control[2];
+	u32 tiles_control[2];
+	u32 event_data;
+	u32 view;
+	u32 words_5c[3];
+	u32 screen_pixel_max[2];
+	u32 region_stride_bytes;
+	u32 merge_lower_x, merge_lower_y;
+	u32 merge_upper_x, merge_upper_y;
+	u32 merge_scale_x, merge_scale_y;
+	u32 word_8c;
+	u64 rgn_header;
+	u64 scissor;
+	u64 depth_bias[2];
+	u64 words_b0[9];
+	u64 pbe[8][3];
+	u64 border_table;
+	u64 yuv_csc;
+	u64 background[3];
+	u64 spm_background[3];
+	u64 words_1f8[3];
+	u64 sample_positions;
+	u64 word_218;
+	u32 flags;
+	u32 words_224[9];
+};
+
+static_assert(sizeof(struct pvr_laguna_cmd_3d) == 584);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, pipe_width) == 0x10);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, isp_view) == 0x3c);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, event_data) == 0x54);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, screen_pixel_max) == 0x68);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, rgn_header) == 0x90);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, scissor) == 0x98);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, pbe) == 0xf8);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, spm_background) == 0x1e0);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, sample_positions) == 0x210);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, flags) == 0x220);
 
 /* Laguna FW heap offsets inside the 32 MiB pre-mapped FW address space. */
 #define PVR_LAGUNA_FW_HEAP_SHIFT		25U
@@ -36,7 +124,10 @@
 #define PVR_LAGUNA_KCCB_CMD_KICK		(101U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_KCCB_CMD_MMUCACHE		(102U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_KCCB_CMD_CLEANUP		(105U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
+#define PVR_LAGUNA_KCCB_CMD_FREELIST_GROW_UPDATE	(108U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
+#define PVR_LAGUNA_KCCB_CMD_FREELISTS_RECONSTRUCTION_UPDATE (109U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_KCCB_CMD_HEALTH_CHECK	(111U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
+#define PVR_LAGUNA_KCCB_CMD_COMBINED_TA_3D_KICK	(113U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_KCCB_CMD_POW			(200U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 
 #define PVR_LAGUNA_KCCB_RTN_NO_RESPONSE		0U
@@ -190,6 +281,7 @@ static_assert(offsetof(struct pvr_laguna_fwif_cmd_cdm, wgp_checksum) == 0x58);
 #define PVR_LAGUNA_MMUCACHE_FLAGS_PT		0x1U
 #define PVR_LAGUNA_MMUCACHE_FLAGS_PD		0x2U
 #define PVR_LAGUNA_MMUCACHE_FLAGS_PC		0x4U
+#define PVR_LAGUNA_MMUCACHE_FLAGS_CTX_ALL	0x800U
 #define PVR_LAGUNA_MMUCACHE_FLAGS_INTERRUPT	0x4000000U
 
 /* DDK 25.3 Volcanic Data Master IDs (matches RGXFWIF_DM). */
@@ -207,9 +299,15 @@ static_assert(offsetof(struct pvr_laguna_fwif_cmd_cdm, wgp_checksum) == 0x58);
 /* DDK 25.3 RGXFWIF_CLEANUP_TYPE (verified against RGXFWRequest*CleanUp). */
 #define PVR_LAGUNA_CLEANUP_FWCOMMONCONTEXT	0U
 #define PVR_LAGUNA_CLEANUP_HWRTDATA		1U
+#ifdef CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41
+#define PVR_LAGUNA_CLEANUP_HWRTDATA_AND_FL	2U
+#define PVR_LAGUNA_CLEANUP_FREELIST		3U
+#define PVR_LAGUNA_CLEANUP_ZSBUFFER		4U
+#else
 #define PVR_LAGUNA_CLEANUP_FREELIST		2U
 #define PVR_LAGUNA_CLEANUP_ZSBUFFER		3U
 #define PVR_LAGUNA_CLEANUP_HWRTDATA_AND_FL	4U
+#endif
 
 /* DDK 25.3 Volcanic 40-bit GPU execution heap bases passed in SYSINIT. */
 #define PVR_LAGUNA_PDS_EXEC_BASE		0xDA00000000ULL
@@ -233,7 +331,7 @@ static_assert(offsetof(struct pvr_laguna_fwif_cmd_cdm, wgp_checksum) == 0x58);
 #define PVR_LAGUNA_FWIF_HWRINFOBUF_SIZE		2464U
 #define PVR_LAGUNA_FWIF_GPU_UTIL_FW_SIZE	10256U
 #define PVR_LAGUNA_FWIF_HWPERFDATA_SIZE		40U
-#define PVR_LAGUNA_FWIF_RUNTIME_HWPERFCFG_SIZE	40U
+#define PVR_LAGUNA_FWIF_RUNTIME_HWPERFCFG_SIZE	(8 + 2 * sizeof(struct pvr_laguna_fwif_dma_addr))
 #define PVR_LAGUNA_FWIF_HWPERF_CTL_SIZE		4096U
 #define PVR_LAGUNA_FWIF_TRACE_BUF_DWORDS	4096U
 
@@ -289,11 +387,17 @@ static_assert(offsetof(struct pvr_laguna_fwif_osinit, hwperf_ctl) == 0x7c);
 
 struct pvr_laguna_fwif_dma_addr {
 	u64 dev_addr;
+#ifndef CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41
 	u32 fw_addr;
 	u32 pad_0c;
+#endif
 } __aligned(8);
+#ifdef CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41
+static_assert(sizeof(struct pvr_laguna_fwif_dma_addr) == 8);
+#else
 static_assert(sizeof(struct pvr_laguna_fwif_dma_addr) == 16);
 static_assert(offsetof(struct pvr_laguna_fwif_dma_addr, fw_addr) == 8);
+#endif
 
 /* DDK 25.3 FW HWPerf data header (40 bytes, RGXSetupFirmware). */
 struct pvr_laguna_fwif_hwperf_data {
@@ -318,7 +422,24 @@ struct pvr_laguna_fwif_hwperf_rtcfg {
 static_assert(sizeof(struct pvr_laguna_fwif_hwperf_rtcfg) ==
 	      PVR_LAGUNA_FWIF_RUNTIME_HWPERFCFG_SIZE);
 static_assert(offsetof(struct pvr_laguna_fwif_hwperf_rtcfg, l1_buf_dma_addr) == 0x08);
-static_assert(offsetof(struct pvr_laguna_fwif_hwperf_rtcfg, hwperf_ctl_dma_addr) == 0x18);
+static_assert(offsetof(struct pvr_laguna_fwif_hwperf_rtcfg, hwperf_ctl_dma_addr) ==
+	      8 + sizeof(struct pvr_laguna_fwif_dma_addr));
+
+struct pvr_laguna_fwif_opp {
+	u32 voltage_uv;
+	u32 frequency_hz;
+	u32 level;
+	u32 fabric_votes[3];
+};
+
+struct pvr_laguna_fwif_opp_info {
+	struct pvr_laguna_fwif_opp opps[16];
+	u32 min_opp;
+	u32 max_opp;
+};
+
+static_assert(sizeof(struct pvr_laguna_fwif_opp) == 24);
+static_assert(sizeof(struct pvr_laguna_fwif_opp_info) == 392);
 
 struct pvr_laguna_fwif_sysinit {
 	u64 fault_phys_addr;
@@ -355,12 +476,14 @@ struct pvr_laguna_fwif_sysinit {
 	u32 firmware_started_timestamp;
 	struct pvr_laguna_fwif_dma_addr coremem_data_store;
 	u32 firmware_perf;
-	u32 pad_164;
-	u8 opp_info[384];
+	u32 pad_after_perf;
+	struct pvr_laguna_fwif_opp_info opp_info;
 	u32 opp_reserved;
 	u32 gpio_validation_mode;
-	u64 pad_2f0;
 	u8 bvnc_km_feature_flags[192];
+#ifdef CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41
+	u64 uvb_spill_mem_ctx_cat_base;
+#endif
 } __aligned(8);
 static_assert(sizeof(struct pvr_laguna_fwif_sysinit) == 952);
 static_assert(offsetof(struct pvr_laguna_fwif_sysinit, clk_ctrl0) == 0x80);
@@ -371,10 +494,18 @@ static_assert(offsetof(struct pvr_laguna_fwif_sysinit, align_checks) == 0xb0);
 static_assert(offsetof(struct pvr_laguna_fwif_sysinit, firmware_started) == 0xc0);
 static_assert(offsetof(struct pvr_laguna_fwif_sysinit, marker_val) == 0x148);
 static_assert(offsetof(struct pvr_laguna_fwif_sysinit, coremem_data_store) == 0x150);
+#ifdef CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41
+static_assert(offsetof(struct pvr_laguna_fwif_sysinit, firmware_perf) == 0x158);
+static_assert(offsetof(struct pvr_laguna_fwif_sysinit, opp_info) == 0x160);
+static_assert(offsetof(struct pvr_laguna_fwif_sysinit, gpio_validation_mode) == 0x2ec);
+static_assert(offsetof(struct pvr_laguna_fwif_sysinit, bvnc_km_feature_flags) == 0x2f0);
+static_assert(offsetof(struct pvr_laguna_fwif_sysinit, uvb_spill_mem_ctx_cat_base) == 0x3b0);
+#else
 static_assert(offsetof(struct pvr_laguna_fwif_sysinit, firmware_perf) == 0x160);
 static_assert(offsetof(struct pvr_laguna_fwif_sysinit, opp_info) == 0x168);
-static_assert(offsetof(struct pvr_laguna_fwif_sysinit, gpio_validation_mode) == 0x2ec);
+static_assert(offsetof(struct pvr_laguna_fwif_sysinit, gpio_validation_mode) == 0x2f4);
 static_assert(offsetof(struct pvr_laguna_fwif_sysinit, bvnc_km_feature_flags) == 0x2f8);
+#endif
 
 struct pvr_laguna_fwif_osdata {
 	u32 fw_os_config_flags;
@@ -382,9 +513,17 @@ struct pvr_laguna_fwif_osdata {
 	u32 interrupt_count;
 	u32 kccb_cmds_executed;
 	u32 power_sync;
-	u8 reserved_23c[0x20c];
+	u8 reserved_23c[0x204];
+#ifdef CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41
+	u64 uvb_spill_mem_ctx_cat_base;
+#endif
 } __aligned(8);
+#ifdef CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41
+static_assert(offsetof(struct pvr_laguna_fwif_osdata, uvb_spill_mem_ctx_cat_base) == 0x440);
 static_assert(sizeof(struct pvr_laguna_fwif_osdata) == 1096);
+#else
+static_assert(sizeof(struct pvr_laguna_fwif_osdata) == 1088);
+#endif
 static_assert(offsetof(struct pvr_laguna_fwif_osdata, interrupt_count) == 0x230);
 static_assert(offsetof(struct pvr_laguna_fwif_osdata, kccb_cmds_executed) == 0x234);
 static_assert(offsetof(struct pvr_laguna_fwif_osdata, power_sync) == 0x238);
@@ -509,30 +648,91 @@ static_assert(offsetof(struct pvr_laguna_fwif_hwrinfobuf, dm_overrun_cnt) ==
 static_assert(offsetof(struct pvr_laguna_fwif_hwrinfobuf, dm_rejected_cnt) ==
 	      PVR_LAGUNA_HWRINFOBUF_REJECTED_OFF);
 
-/* DDK 25.3 Volcanic RGXFWIF_FREELIST (72 bytes, verified against RGXCreateFreeList). */
+/* RGXFWIF_HWRTDATA, lga/production in DDK 25.3 and 26.1. */
+struct pvr_laguna_fwif_hwrtdata {
+	u64 catalogues[10];
+	u64 pm_render_state;
+	u32 freelists[2];
+	u32 freelist_hwr_snapshot[2];
+	u8 needs_reset;
+	u32 flags;
+	u32 state;
+	struct {
+		u32 render_target_index;
+		u32 current_render_target;
+		u32 valid_render_targets;
+		u32 partial_renders;
+		u32 active_render_targets;
+		u32 max_rts;
+		u32 flags;
+	} __aligned(8) rta;
+	u64 tail_ptrs;
+	u32 owner_geom;
+
+	/* Firmware cleanup counters occupy a dedicated cache line. */
+	u64 cleanup_state __aligned(64);
+} __aligned(64);
+
+#define PVR_LAGUNA_HWRT_DISCARD_DUE_TO_HWR BIT(11)
+#define PVR_LAGUNA_HWRT_UNUSED BIT(12)
+
+static_assert(sizeof(struct pvr_laguna_fwif_hwrtdata) == 256);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, pm_render_state) == 0x50);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, freelists) == 0x58);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, freelist_hwr_snapshot) == 0x60);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, flags) == 0x6c);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, state) == 0x70);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, rta) == 0x78);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, tail_ptrs) == 0x98);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, cleanup_state) == 0xc0);
+
+/* RGXFWIF_FREELIST in the non-interactive Laguna production firmware. */
 struct pvr_laguna_fwif_freelist {
 	u64 freelist_dev_addr;
-	u64 current_dev_addr;
-	u64 current_stack_top;
+	u64 state_dev_addr;
+	u64 last_grow_dev_addr;
 	u32 max_pages;
 	u32 grow_pages;
 	u32 current_pages;
-	u32 allocated_page_count;
-	u32 freelist_id;
-	u32 allocated_mmu_page_count;
+	u32 pad_24;
+	u64 freelist_id;
 	u8 grow_pending;
 	u8 pad_31[3];
 	u32 ready_pages;
 	u32 freelist_flags;
-	u8 pm_global_pb;
+	u8 update_pending;
 	u8 pad_3d[3];
-	u64 cleanup_state;
+	u32 update_new_pages;
+	u32 update_new_ready_pages;
 } __aligned(8);
 static_assert(sizeof(struct pvr_laguna_fwif_freelist) == 72);
+static_assert(offsetof(struct pvr_laguna_fwif_freelist, state_dev_addr) == 0x08);
+static_assert(offsetof(struct pvr_laguna_fwif_freelist, last_grow_dev_addr) == 0x10);
 static_assert(offsetof(struct pvr_laguna_fwif_freelist, max_pages) == 0x18);
 static_assert(offsetof(struct pvr_laguna_fwif_freelist, freelist_id) == 0x28);
 static_assert(offsetof(struct pvr_laguna_fwif_freelist, ready_pages) == 0x34);
-static_assert(offsetof(struct pvr_laguna_fwif_freelist, cleanup_state) == 0x40);
+static_assert(offsetof(struct pvr_laguna_fwif_freelist, update_new_pages) == 0x40);
+
+/* RGX_PM_RENDERSTATE_BUFFER on DXT-48-1536, placed at a 256-byte stride. */
+struct pvr_laguna_pm_render_state {
+	u32 reserved0[2];
+	u64 mlist_base;
+	u32 reserved1[2];
+	u64 vheap_base; /* Used by the 25.3 ABI. */
+	u32 reserved2[38];
+};
+static_assert(sizeof(struct pvr_laguna_pm_render_state) == 184);
+static_assert(offsetof(struct pvr_laguna_pm_render_state, mlist_base) == 8);
+static_assert(offsetof(struct pvr_laguna_pm_render_state, vheap_base) == 24);
+
+struct pvr_laguna_pm_freelist_state {
+	u64 base_and_flags;
+	u32 stack_top;
+	u32 page_status;
+	u32 mmu_page_status;
+	u32 reserved[3];
+};
+static_assert(sizeof(struct pvr_laguna_pm_freelist_state) == 32);
 
 struct pvr_laguna_fwif_tracebuf {
 	u32 log_type;
@@ -555,6 +755,15 @@ struct pvr_laguna_kccb_cmd_kick {
 
 static_assert(sizeof(struct pvr_laguna_kccb_cmd_kick) == 28);
 
+/* Production DDK 26.1 has no per-kick workload-estimation word. */
+struct pvr_laguna_kccb_cmd_combined_kick {
+	struct pvr_laguna_kccb_cmd_kick ta;
+	struct pvr_laguna_kccb_cmd_kick frag;
+};
+
+static_assert(offsetof(struct pvr_laguna_kccb_cmd_combined_kick, frag) == 28);
+static_assert(sizeof(struct pvr_laguna_kccb_cmd_combined_kick) == 56);
+
 struct pvr_laguna_kccb_cmd_mmucache {
 	u32 cache_flags;
 	u32 mmu_cache_sync_fw_addr;
@@ -568,6 +777,25 @@ struct pvr_laguna_kccb_cmd_cleanup {
 	u32 resource_fw_addr;
 };
 
+struct pvr_laguna_kccb_cmd_freelist_grow {
+	u32 freelist_fw_addr;
+	u32 delta_pages;
+	u32 new_pages;
+	u32 ready_pages;
+};
+static_assert(sizeof(struct pvr_laguna_kccb_cmd_freelist_grow) == 16);
+
+#define PVR_LAGUNA_RECONSTRUCT_MAX 12
+#define PVR_LAGUNA_RECONSTRUCT_FAILED BIT_ULL(63)
+
+struct pvr_laguna_kccb_cmd_fl_reconstruct {
+	u32 freelist_count;
+	u32 padding;
+	u64 freelist_ids[PVR_LAGUNA_RECONSTRUCT_MAX];
+};
+static_assert(sizeof(struct pvr_laguna_kccb_cmd_fl_reconstruct) == 104);
+static_assert(offsetof(struct pvr_laguna_kccb_cmd_fl_reconstruct, freelist_ids) == 8);
+
 struct pvr_laguna_kccb_cmd_pow {
 	u32 pow_type;
 	u32 arg0;
@@ -579,9 +807,12 @@ struct pvr_laguna_fwif_kccb_cmd {
 	u32 kccb_flags;
 	union {
 		struct pvr_laguna_kccb_cmd_kick kick;
+		struct pvr_laguna_kccb_cmd_combined_kick combined;
 		struct pvr_laguna_kccb_cmd_mmucache mmucache;
 		struct pvr_laguna_kccb_cmd_cleanup cleanup;
 		struct pvr_laguna_kccb_cmd_pow pow;
+		struct pvr_laguna_kccb_cmd_freelist_grow fl_grow;
+		struct pvr_laguna_kccb_cmd_fl_reconstruct fl_reconstruct;
 		u8 raw[104];
 	} data __aligned(8);
 } __aligned(8);
@@ -592,16 +823,20 @@ struct pvr_laguna_fwif_fwccb_zsbuf {
 	u32 zs_buffer_id;
 } __aligned(8);
 
+/* Production FW reports device-wide freelist IDs, including the HWR epoch
+ * in reconstruction requests. Each command carries at most 12 IDs.
+ */
 struct pvr_laguna_fwif_fwccb_fl_grow {
-	u32 freelist_id;
-	u32 pad_04;
+	u64 freelist_id;
 } __aligned(8);
 
 struct pvr_laguna_fwif_fwccb_fl_reconstruct {
 	u32 freelist_count;
-	u32 pad_04;
-	u32 freelist_ids[24];
+	u32 hwr_counter;
+	u64 freelist_ids[PVR_LAGUNA_RECONSTRUCT_MAX];
 } __aligned(8);
+static_assert(sizeof(struct pvr_laguna_fwif_fwccb_fl_reconstruct) == 104);
+static_assert(offsetof(struct pvr_laguna_fwif_fwccb_fl_reconstruct, freelist_ids) == 8);
 
 struct pvr_laguna_fwif_fwccb_ctx_reset {
 	u32 server_common_context_id;
@@ -664,6 +899,27 @@ static_assert(offsetof(struct pvr_laguna_fwif_fwmemcontext, page_cat_base_reg_se
 static_assert(offsetof(struct pvr_laguna_fwif_fwmemcontext, fbc_state_id_mask) == 0x18);
 static_assert(offsetof(struct pvr_laguna_fwif_fwmemcontext, fw_mem_ctx_flags) == 0x28);
 static_assert(offsetof(struct pvr_laguna_fwif_fwmemcontext, pc_pm_dev_paddr) == 0x38);
+
+/* DDK 25.3/26.1 suspend state for the single geometry core on Laguna. */
+struct pvr_laguna_fwif_geomctx_state {
+	u64 dce_cmd0;
+	u32 dce_cmd1;
+	u32 dce_write;
+	u64 dce_draw[2];
+	u64 enabled_units_mask;
+	u32 gta_so_prim[4];
+	u16 current_idx;
+} __aligned(8);
+static_assert(sizeof(struct pvr_laguna_fwif_geomctx_state) == 64);
+static_assert(offsetof(struct pvr_laguna_fwif_geomctx_state, current_idx) == 56);
+
+struct pvr_laguna_fwif_fragctx_state {
+	u32 flags;
+	/* One IPP resume register and two pipes per ISP, three ISPs on each of two SPUs. */
+	u64 isp_store[1 + 2 * 3 * 2];
+} __aligned(8);
+static_assert(offsetof(struct pvr_laguna_fwif_fragctx_state, isp_store) == 8);
+static_assert(sizeof(struct pvr_laguna_fwif_fragctx_state) == 112);
 
 /* DDK 25.3 Volcanic RGXFWIF_COMPUTECTX_STATE. */
 struct pvr_laguna_fwif_computectx_state {
@@ -728,46 +984,82 @@ struct pvr_laguna_fwif_fwcommoncontext {
 	u32 unpause_dm;
 	union {
 		struct {
+			s32 oom_count;
+			u8 oom_disabled;
+			u64 dce_state_base;
+			u64 ta_state_base;
+		} geom;
+		struct {
+			s32 partial_render_count;
+			u8 ipp_needs_reset;
+			u8 secure_ipp_needs_reset;
+			u64 ipp_context_addr;
+			u64 secure_ipp_context_addr;
+		} frag;
+		struct {
 			struct pvr_laguna_fwif_cdm_regs_cswitch ctxswitch_regs;
 			u32 wgp_checksum[8];
 		} comp;
 		u8 raw[248];
 	} dm_specific __aligned(8);
 } __aligned(8);
-static_assert(sizeof(struct pvr_laguna_fwif_fwcommoncontext) == 488);
+/* Fixed bytes in the context plus the ABI-specific DMA descriptor. */
+#define PVR_LAGUNA_CTX_OFFSET(n)	((n) + sizeof(struct pvr_laguna_fwif_dma_addr))
+#define PVR_LAGUNA_FWCOMMONCONTEXT_SIZE	PVR_LAGUNA_CTX_OFFSET(472)
+static_assert(sizeof(struct pvr_laguna_fwif_fwcommoncontext) == PVR_LAGUNA_FWCOMMONCONTEXT_SIZE);
 static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, cccb_fw_addr) == 0x04);
-static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, context_state_fw_addr) == 0x18);
-static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, priority) == 0x20);
-static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, rf_cmd_fw_addr) == 0x28);
-static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, compat_flags) == 0x2c);
-static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, robustness_address) == 0x48);
-static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, max_deadline_ms) == 0x50);
-static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, run_node) == 0x60);
-static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, fw_mem_context_fw_addr) == 0x70);
-static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, server_common_context_id) == 0x74);
-static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, pid) == 0x78);
-static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, proc_name) == 0x80);
-static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, uid) == 0xd8);
-static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, dm) == 0xe8);
+static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, context_state_fw_addr) ==
+	      PVR_LAGUNA_CTX_OFFSET(0x8));
+static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, priority) ==
+	      PVR_LAGUNA_CTX_OFFSET(0x10));
+static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, rf_cmd_fw_addr) ==
+	      PVR_LAGUNA_CTX_OFFSET(0x18));
+static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, compat_flags) ==
+	      PVR_LAGUNA_CTX_OFFSET(0x1c));
+static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, robustness_address) ==
+	      PVR_LAGUNA_CTX_OFFSET(0x38));
+static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, max_deadline_ms) ==
+	      PVR_LAGUNA_CTX_OFFSET(0x40));
+static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, run_node) ==
+	      PVR_LAGUNA_CTX_OFFSET(0x50));
+static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, fw_mem_context_fw_addr) ==
+	      PVR_LAGUNA_CTX_OFFSET(0x60));
+static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, server_common_context_id) ==
+	      PVR_LAGUNA_CTX_OFFSET(0x64));
+static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, pid) ==
+	      PVR_LAGUNA_CTX_OFFSET(0x68));
+static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, proc_name) ==
+	      PVR_LAGUNA_CTX_OFFSET(0x70));
+static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, uid) ==
+	      PVR_LAGUNA_CTX_OFFSET(0xc8));
+static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, dm) ==
+	      PVR_LAGUNA_CTX_OFFSET(0xd8));
 static_assert(offsetof(struct pvr_laguna_fwif_fwcommoncontext, dm_specific.comp.ctxswitch_regs) ==
-	      0xf0);
+	      PVR_LAGUNA_CTX_OFFSET(0xe0));
 
 struct pvr_laguna_fwif_fwcomputecontext {
 	struct pvr_laguna_fwif_fwcommoncontext cdm_context;
 } __aligned(8);
-static_assert(sizeof(struct pvr_laguna_fwif_fwcomputecontext) == 488);
+static_assert(sizeof(struct pvr_laguna_fwif_fwcomputecontext) == PVR_LAGUNA_FWCOMMONCONTEXT_SIZE);
 
 struct pvr_laguna_fwif_fwrendercontext {
 	struct pvr_laguna_fwif_fwcommoncontext geom_context;
 	struct pvr_laguna_fwif_fwcommoncontext frag_context;
 } __aligned(8);
-static_assert(sizeof(struct pvr_laguna_fwif_fwrendercontext) == 976);
-static_assert(offsetof(struct pvr_laguna_fwif_fwrendercontext, frag_context) == 488);
+static_assert(offsetof(struct pvr_laguna_fwif_fwrendercontext,
+		       geom_context.dm_specific.geom.dce_state_base) == PVR_LAGUNA_CTX_OFFSET(232));
+static_assert(offsetof(struct pvr_laguna_fwif_fwrendercontext,
+		       frag_context.dm_specific.frag.ipp_context_addr) ==
+	      PVR_LAGUNA_FWCOMMONCONTEXT_SIZE + PVR_LAGUNA_CTX_OFFSET(232));
+static_assert(sizeof(struct pvr_laguna_fwif_fwrendercontext) ==
+	      2 * PVR_LAGUNA_FWCOMMONCONTEXT_SIZE);
+static_assert(offsetof(struct pvr_laguna_fwif_fwrendercontext, frag_context) ==
+	      PVR_LAGUNA_FWCOMMONCONTEXT_SIZE);
 
 struct pvr_laguna_fwif_fwtransfercontext {
 	struct pvr_laguna_fwif_fwcommoncontext tdm_context;
 } __aligned(8);
-static_assert(sizeof(struct pvr_laguna_fwif_fwtransfercontext) == 488);
+static_assert(sizeof(struct pvr_laguna_fwif_fwtransfercontext) == PVR_LAGUNA_FWCOMMONCONTEXT_SIZE);
 
 /* DDK 25.3 KM alignment check table (28 KM values + UM placeholder). */
 #define PVR_LAGUNA_ALIGN_CHECKS_KM_COUNT	28U

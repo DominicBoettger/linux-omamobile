@@ -13,15 +13,29 @@
 #ifndef PVR_LAGUNA_H
 #define PVR_LAGUNA_H
 
+#include <soc/google/lga_gpu_pf_state.h>
+
 #include "pvr_laguna_fwif.h"
 
 #include <drm/drm_mm.h>
 
 #include <linux/completion.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
+
+/* Private kernel/Mesa stream contract for Laguna ABI 41 ("LGA1"). */
+#define PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS 0x4c474131U
+
+/* A mapping or a page catalogue whose backing must survive an invalidate. */
+struct pvr_laguna_mmu_retirement {
+	struct list_head node;
+	struct work_struct work;
+	struct drm_device *drm;
+	void (*release)(struct pvr_laguna_mmu_retirement *);
+};
 
 struct clk;
 struct firmware;
@@ -31,16 +45,31 @@ struct pvr_job;
 struct pvr_power_sequence_ops;
 struct pvr_queue;
 struct rogue_fwif_cdm_registers_cswitch;
+struct rogue_fwif_geom_registers_caswitch;
 struct rogue_fwif_kccb_cmd;
 struct tipc_chan;
 
 /* Laguna PowerVR firmware carveout layout (gpu_fw@b9f00000, 33 MiB no-map). */
 #define PVR_LAGUNA_FW_CARVEOUT_MIN_SIZE		0x02100000ULL /* 33 MiB */
 #define PVR_LAGUNA_SECURE_FW_MEM_SIZE		0x00200000ULL /* 2 MiB (Trusty isolated) */
+#define PVR_LAGUNA_RISCV_PRIVATE_BASE		0xa0000000U
 #define PVR_LAGUNA_FW_CODE_HEAP_OFFSET		0x00000000ULL
+#ifdef CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41
+#define PVR_LAGUNA_FW_ABI			41U
+#define PVR_LAGUNA_DDK_MAJOR			26U
+#define PVR_LAGUNA_DDK_MINOR			1U
+#define PVR_LAGUNA_DDK_BUILD			6967606U
+#define PVR_LAGUNA_FW_CODE_HEAP_SIZE		0x00130000ULL
+#define PVR_LAGUNA_FW_PRIV_DATA_HEAP_SIZE	0x000B0000ULL
+#else
+#define PVR_LAGUNA_FW_ABI			33U
+#define PVR_LAGUNA_DDK_MAJOR			25U
+#define PVR_LAGUNA_DDK_MINOR			3U
+#define PVR_LAGUNA_DDK_BUILD			6908880U
 #define PVR_LAGUNA_FW_CODE_HEAP_SIZE		0x00120000ULL
-#define PVR_LAGUNA_FW_PRIV_DATA_HEAP_OFFSET	0x00120000ULL
 #define PVR_LAGUNA_FW_PRIV_DATA_HEAP_SIZE	0x000C0000ULL
+#endif
+#define PVR_LAGUNA_FW_PRIV_DATA_HEAP_OFFSET	PVR_LAGUNA_FW_CODE_HEAP_SIZE
 #define PVR_LAGUNA_FW_RODATA_HEAP_OFFSET	0x001E0000ULL
 #define PVR_LAGUNA_FW_RODATA_HEAP_SIZE		0x00020000ULL
 #define PVR_LAGUNA_FW_SHARED_HEAP_OFFSET	0x00200000ULL
@@ -158,6 +187,8 @@ struct pvr_laguna_data {
 	u32 fw_body_file_off;
 	u32 fw_body_size;
 	u32 fw_abi_version;
+	struct pvr_laguna_fwif_opp_info opp_info;
+	struct lga_gpu_fw_voltages fw_voltages;
 	u32 fw_code_alloc_size;
 	u32 fw_data_alloc_size;
 	u32 fw_rodata_alloc_size;
@@ -170,7 +201,22 @@ struct pvr_laguna_data {
 	bool fw_authenticated;
 	bool fw_running;
 	bool fw_kccb_ready;
+
+	/* Protected by kccb.ccb.lock. Control commands remain available
+	 * while admission of client kicks is closed for POW_OFF.
+	 */
+	bool client_kicks_closed;
+	u64 quiesce_epoch;
+	struct list_head unretired_jobs;
 	bool fw_wedged;
+	struct completion bind_done;
+	bool bind_admitted;
+	bool bind_retained;
+	struct task_struct *remove_task;
+	bool opps_available;
+	struct device *bind_pd;
+	struct notifier_block bind_pd_nb;
+	struct notifier_block bind_sleep_nb;
 
 	/* Shared FW heap (gpu_fw@b9f00000 + 2 MiB, 30 MiB pre-mapped by Trusty). */
 	void *fw_shared_cpu;
@@ -216,13 +262,27 @@ struct pvr_laguna_data {
 	struct pvr_laguna_fwif_fwccb_cmd *fwccb;
 	u32 *power_sync;
 	u32 *mmucache_sync;
+	/* Serializes MMUCACHE publishers through acknowledgement, including
+	 * discovery of pending flush flags and the initial IRQ proof.
+	 */
+	struct mutex mmucache_lock;
+	spinlock_t mmu_retire_lock;
+	struct list_head mmu_retired;
+	struct delayed_work mmu_flush_work;
+	bool mmu_final_stop;
+	bool mmu_retire_failed;
 	u32 mmucache_sync_seq;
+	u32 irq_probe_target; /* Nonzero only during the probe's MMUCACHE check. */
+	u32 irq_probe_seen; /* Matching sync value observed by the OS0 IRQ thread. */
 	u64 last_cdm_cs_base;
 	u64 last_cdm_ctx_state_base;
 	u64 last_cdm_stack_base;
 	u32 last_cdm_flags;
 
+	atomic_long_t last_freelist_id;
+	struct delayed_work freelist_work;
 	struct work_struct restart_work;
+	struct work_struct unplug_work;
 	spinlock_t restart_lock; /* protects restart burst tracking */
 	unsigned long restart_window_jiffies;
 	u32 restart_burst_count;
@@ -234,12 +294,18 @@ extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_laguna;
 
 int pvr_laguna_request_signed_firmware(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_init(struct pvr_device *pvr_dev);
+bool pvr_laguna_probe_blocked(struct device *dev);
+void pvr_laguna_bind_complete(struct pvr_device *pvr_dev);
+int pvr_laguna_bind_stop(struct pvr_device *pvr_dev);
 void pvr_laguna_fw_fini(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_start(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_stop(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_wait_boot(struct pvr_device *pvr_dev);
-void pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev);
-int pvr_laguna_wait_pow_off(struct pvr_device *pvr_dev);
+void pvr_laguna_note_fw_irq(struct pvr_device *pvr_dev);
+void pvr_laguna_mmu_retire(struct pvr_device *dev, struct pvr_laguna_mmu_retirement *item,
+			   void (*release)(struct pvr_laguna_mmu_retirement *));
+int pvr_laguna_mmu_flush(struct pvr_device *dev);
+int pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev);
 void pvr_laguna_slc_program_lut(struct pvr_device *pvr_dev);
 int pvr_laguna_mba_send_msg(struct pvr_device *pvr_dev, u32 client_idx, u32 msg);
 unsigned long pvr_laguna_get_core_clk_rate(const struct pvr_device *pvr_dev);
@@ -248,6 +314,7 @@ void *pvr_laguna_fw_shared_vaddr(struct pvr_device *pvr_dev, u32 fw_offset);
 phys_addr_t pvr_laguna_fw_shared_paddr(struct pvr_device *pvr_dev, u32 fw_offset);
 bool pvr_laguna_fw_ready(const struct pvr_device *pvr_dev);
 bool pvr_laguna_kccb_ready(const struct pvr_device *pvr_dev);
+void pvr_laguna_suspend_for_remove(struct pvr_device *dev);
 bool pvr_laguna_is_wedged(const struct pvr_device *pvr_dev);
 bool pvr_laguna_power_is_idle(struct pvr_device *pvr_dev);
 bool pvr_laguna_needs_reset(const struct pvr_device *pvr_dev);
@@ -256,12 +323,14 @@ void pvr_laguna_schedule_restart(struct pvr_device *pvr_dev);
 void pvr_laguna_dump_fw_state(struct pvr_device *pvr_dev, const char *reason);
 u32 pvr_laguna_translate_cccb_cmd_type(u32 rogue_cmd_type);
 u32 pvr_laguna_kccb_used_slot_count_locked(struct pvr_device *pvr_dev);
-void pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
+int pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 					       struct rogue_fwif_kccb_cmd *cmd,
-					       u32 *kccb_slot);
+					       u32 *kccb_slot, u64 *kick_epoch);
 bool pvr_laguna_kccb_is_idle(struct pvr_device *pvr_dev);
 void pvr_laguna_fwccb_process(struct pvr_device *pvr_dev);
 void pvr_laguna_init_fw_common_context(struct pvr_queue *queue, void *fw_ctx_map);
+int pvr_laguna_set_render_cswitch_regs(struct pvr_device *pvr_dev, void *fw_ctx_map,
+				       const struct rogue_fwif_geom_registers_caswitch *src);
 void pvr_laguna_copy_cdm_cswitch_regs(void *fw_ctx_map,
 				      const struct rogue_fwif_cdm_registers_cswitch *src);
 int pvr_laguna_translate_cmd_compute(struct pvr_job *job);

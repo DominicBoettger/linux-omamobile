@@ -3,6 +3,7 @@
 
 #include "pvr_free_list.h"
 #include "pvr_hwrt.h"
+#include "pvr_laguna_fwif.h"
 #include "pvr_gem.h"
 #include "pvr_rogue_cr_defs_client.h"
 #include "pvr_rogue_fwif.h"
@@ -74,9 +75,69 @@ err_put_free_lists:
 	return err;
 }
 
+/* RGXCalcMListSize for 71.2.2448.1212: three PM address spaces, two pipes. */
+static u32 laguna_mlist_size(u64 pages)
+{
+	u32 pte, pde, pce;
+
+	if (pages > SZ_16G / SZ_4K)
+		return 0;
+	pte = max_t(u32, pages / 512, 1);
+	pde = max(pte / 512, 1U);
+	pce = max(pde / 1024, 1U);
+	return ALIGN((pte + pde + pce) * 3 * 2 * sizeof(u32), SZ_4K);
+}
+
+static int laguna_hwrt_acquire_pm(struct pvr_hwrt_dataset *hwrt,
+				  const struct drm_pvr_ioctl_create_hwrt_dataset_args *args)
+{
+	const struct pvr_free_list *local = hwrt->free_lists[ROGUE_FW_LOCAL_FREELIST];
+	const struct pvr_free_list *global = hwrt->free_lists[ROGUE_FW_GLOBAL_FREELIST];
+	struct pvr_vm_context *vm = local->pm_range.vm_ctx;
+	u32 mlist_size = laguna_mlist_size((u64)local->max_pages + global->max_pages);
+
+	if (!mlist_size || vm != global->pm_range.vm_ctx ||
+	    !IS_ALIGNED(args->geom_data_args.vheap_table_dev_addr, 32))
+		return -EINVAL;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(hwrt->data); i++) {
+		const struct drm_pvr_create_hwrt_rt_data_args *rt = &args->rt_data_args[i];
+		struct pvr_hwrt_data *data = &hwrt->data[i];
+		void *map;
+		int err;
+
+		if (!IS_ALIGNED(rt->macrotile_array_dev_addr, 128) ||
+		    !IS_ALIGNED(rt->pm_mlist_dev_addr, 32))
+			return -EINVAL;
+
+		err = pvr_vm_acquire_pm_range(vm, rt->macrotile_array_dev_addr, 256,
+					      &data->pm_state);
+		if (err)
+			return err;
+		err = pvr_vm_acquire_pm_range(vm, rt->pm_mlist_dev_addr, mlist_size,
+					      &data->mlist);
+		if (err)
+			return err;
+
+		map = pvr_gem_object_vmap(data->pm_state.obj);
+		if (IS_ERR(map))
+			return PTR_ERR(map);
+		data->pm_state_cpu = map + data->pm_state.offset;
+	}
+	return 0;
+}
+
 static void
 hwrt_fini_kernel_structure(struct pvr_hwrt_dataset *hwrt)
 {
+	for (unsigned int i = 0; i < ARRAY_SIZE(hwrt->data); i++) {
+		struct pvr_hwrt_data *data = &hwrt->data[i];
+
+		if (data->pm_state_cpu)
+			pvr_gem_object_vunmap(data->pm_state.obj);
+		pvr_vm_release_pm_range(&data->mlist);
+		pvr_vm_release_pm_range(&data->pm_state);
+	}
 	for (int i = 0; i < ARRAY_SIZE(hwrt->free_lists); i++) {
 		pvr_free_list_put(hwrt->free_lists[i]);
 		hwrt->free_lists[i] = NULL;
@@ -86,7 +147,8 @@ hwrt_fini_kernel_structure(struct pvr_hwrt_dataset *hwrt)
 static void
 hwrt_fini_common_fw_structure(struct pvr_hwrt_dataset *hwrt)
 {
-	pvr_fw_object_destroy(hwrt->common_fw_obj);
+	if (hwrt->common_fw_obj)
+		pvr_fw_object_destroy(hwrt->common_fw_obj);
 }
 
 static int
@@ -217,6 +279,70 @@ get_cr_te_aa_val(struct pvr_device *pvr_dev, u32 samples, u32 *value_out)
 	return 0;
 }
 
+/* The DXT-48-1536 stores these registers in the TA and 3D commands. */
+static int laguna_hwrt_init_registers(struct pvr_hwrt_dataset *hwrt,
+				      const struct drm_pvr_ioctl_create_hwrt_dataset_args *args)
+{
+	u32 samples = args->samples;
+	u32 samples_x, samples_y;
+	u64 tiles_x, tiles_y, tpc_axis, tpc_bytes, region_bytes;
+	u32 region_pages, tpc_pages;
+
+	if (!args->width || args->width - 1 > U16_MAX ||
+	    !args->height || args->height - 1 > U16_MAX ||
+	    !args->layers || args->layers > 256 ||
+	    !is_power_of_2(samples) || samples > 8)
+		return -EINVAL;
+
+	samples_x = samples >= 4 ? 2 : 1;
+	samples_y = samples / samples_x;
+	tiles_x = ALIGN(DIV_ROUND_UP(args->width, 32), 4) * samples_x;
+	tiles_y = ALIGN(DIV_ROUND_UP(args->height, 32), 4) * samples_y;
+	region_bytes = tiles_x * tiles_y * sizeof(u32);
+	/* Mesa's GEOM stream carries the layer size rounded down to whole pages for
+	 * a single layer. Stock TA+0x88 instead has zero strides in that case.
+	 */
+	hwrt->laguna_te_psg = BIT(17) | (args->layers > 1 ?
+		DIV_ROUND_UP_ULL(region_bytes, SZ_4K) : region_bytes / SZ_4K);
+	tpc_axis = roundup_pow_of_two(max(tiles_x, tiles_y));
+	tpc_bytes = tpc_axis * tpc_axis * 16;
+	if (args->layers > 1) {
+		u64 rtc = args->geom_data_args.rtc_dev_addr;
+		u64 rtc_size = 64 + ARRAY_SIZE(hwrt->data) * ALIGN(args->layers * sizeof(u16), 64);
+
+		if (!IS_ALIGNED(rtc, 64) || !pvr_find_heap_containing(hwrt->pvr_dev, rtc, rtc_size))
+			return -EINVAL;
+
+		region_pages = DIV_ROUND_UP_ULL(region_bytes, SZ_4K);
+		tpc_pages = args->geom_data_args.tpc_stride;
+		if (region_pages > U16_MAX || tpc_pages > U16_MAX ||
+		    tpc_pages < DIV_ROUND_UP_ULL(tpc_bytes, SZ_4K))
+			return -EINVAL;
+
+		/* A caller may pad the TPC layer stride if the allocation covers it. */
+		tpc_bytes = (u64)tpc_pages * SZ_4K * args->layers;
+		region_bytes = (u64)region_pages * SZ_4K * args->layers;
+		hwrt->laguna_region_stride = region_pages;
+		hwrt->common.tpc_stride = tpc_pages;
+	}
+	if (tpc_bytes > args->geom_data_args.tpc_size ||
+	    !pvr_find_heap_containing(hwrt->pvr_dev, args->geom_data_args.tpc_dev_addr, tpc_bytes))
+		return -EINVAL;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(hwrt->data); i++) {
+		u64 addr = args->rt_data_args[i].region_header_dev_addr;
+
+		if (!IS_ALIGNED(addr, 64) ||
+		    !pvr_find_heap_containing(hwrt->pvr_dev, addr, region_bytes))
+			return -EINVAL;
+	}
+
+	hwrt->common.screen_pixel_max = ((args->height - 1) << 16) | (args->width - 1);
+	/* Sample-grid modes for 1x1, 1x2, 2x2 and 2x4 respectively. */
+	hwrt->common.teaa = ((samples_x - 1) << 2) | (samples_y - 1);
+	return get_cr_multisamplectl_val(samples, false, &hwrt->common.multi_sample_ctl);
+}
+
 static void
 hwrtdata_common_init(void *cpu_ptr, void *priv)
 {
@@ -234,6 +360,21 @@ hwrt_init_common_fw_structure(struct pvr_file *pvr_file,
 	struct pvr_device *pvr_dev = pvr_file->pvr_dev;
 	struct pvr_rt_mtile_info info;
 	int err;
+
+	hwrt->common.isp_merge_lower_x = args->isp_merge_lower_x;
+	hwrt->common.isp_merge_lower_y = args->isp_merge_lower_y;
+	hwrt->common.isp_merge_upper_x = args->isp_merge_upper_x;
+	hwrt->common.isp_merge_upper_y = args->isp_merge_upper_y;
+	hwrt->common.isp_merge_scale_x = args->isp_merge_scale_x;
+	hwrt->common.isp_merge_scale_y = args->isp_merge_scale_y;
+
+	/* Laguna sends render registers in the job and has no shared HWRT object. */
+	if (pvr_dev->laguna) {
+		if (IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
+			return laguna_hwrt_init_registers(hwrt, args);
+
+		return 0;
+	}
 
 	err = PVR_FEATURE_VALUE(pvr_dev, tile_size_x, &info.tile_size_x);
 	if (WARN_ON(err))
@@ -281,13 +422,6 @@ hwrt_init_common_fw_structure(struct pvr_file *pvr_file,
 	}
 
 	hwrt->common.geom_caches_need_zeroing = false;
-
-	hwrt->common.isp_merge_lower_x = args->isp_merge_lower_x;
-	hwrt->common.isp_merge_lower_y = args->isp_merge_lower_y;
-	hwrt->common.isp_merge_upper_x = args->isp_merge_upper_x;
-	hwrt->common.isp_merge_upper_y = args->isp_merge_upper_y;
-	hwrt->common.isp_merge_scale_x = args->isp_merge_scale_x;
-	hwrt->common.isp_merge_scale_y = args->isp_merge_scale_y;
 
 	err = get_cr_multisamplectl_val(args->samples, false,
 					&hwrt->common.multi_sample_ctl);
@@ -350,6 +484,32 @@ hwrt_fw_data_init(void *cpu_ptr, void *priv)
 	memcpy(cpu_ptr, &hwrt_data->data, sizeof(hwrt_data->data));
 }
 
+/* The DRM arguments carry the PM render-state slice in macrotile_array_dev_addr. */
+static void
+laguna_hwrt_fw_data_init(void *cpu_ptr, void *priv)
+{
+	const struct pvr_hwrt_data *hwrt = priv;
+	const struct rogue_fwif_hwrtdata *data = &hwrt->data;
+	struct pvr_laguna_fwif_hwrtdata *fw = cpu_ptr;
+
+	/* PM reads this buffer using the render context's GPU address space. */
+	memset(hwrt->pm_state_cpu, 0, sizeof(*hwrt->pm_state_cpu));
+	hwrt->pm_state_cpu->mlist_base = data->pm_mlist_dev_addr;
+	if (!IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
+		hwrt->pm_state_cpu->vheap_base = data->vheap_table_dev_addr;
+	/* Publish the seed before its GPU address in the firmware descriptor. */
+	wmb();
+
+	memset(fw, 0, sizeof(*fw));
+	fw->pm_render_state = data->macrotile_array_dev_addr;
+	fw->tail_ptrs = data->tail_ptrs_dev_addr;
+	fw->flags = PVR_LAGUNA_HWRT_UNUSED;
+	memcpy(fw->freelists, data->freelists_fw_addr, sizeof(fw->freelists));
+	fw->rta.max_rts = data->rta_ctl.max_rts;
+	fw->rta.valid_render_targets = data->rta_ctl.valid_render_targets_fw_addr;
+	fw->rta.partial_renders = data->rta_ctl.rta_num_partial_renders_fw_addr;
+}
+
 static int
 hwrt_data_init_fw_structure(struct pvr_file *pvr_file,
 			    struct pvr_hwrt_dataset *hwrt,
@@ -362,8 +522,9 @@ hwrt_data_init_fw_structure(struct pvr_file *pvr_file,
 	struct rogue_fwif_rta_ctl *rta_ctl;
 	int err;
 
-	pvr_fw_object_get_fw_addr(hwrt->common_fw_obj,
-				  &hwrt_data->data.hwrt_data_common_fw_addr);
+	if (hwrt->common_fw_obj)
+		pvr_fw_object_get_fw_addr(hwrt->common_fw_obj,
+					  &hwrt_data->data.hwrt_data_common_fw_addr);
 
 	for (int free_list_i = 0; free_list_i < ARRAY_SIZE(hwrt->free_lists); free_list_i++) {
 		pvr_fw_object_get_fw_addr(hwrt->free_lists[free_list_i]->fw_obj,
@@ -404,9 +565,14 @@ hwrt_data_init_fw_structure(struct pvr_file *pvr_file,
 					  &rta_ctl->rta_num_partial_renders_fw_addr);
 	}
 
-	err = pvr_fw_object_create(pvr_dev, sizeof(struct rogue_fwif_hwrtdata),
-				   PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
-				   hwrt_fw_data_init, hwrt_data, &hwrt_data->fw_obj);
+	if (pvr_dev->laguna)
+		err = pvr_fw_object_create(pvr_dev, sizeof(struct pvr_laguna_fwif_hwrtdata),
+					   PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
+					   laguna_hwrt_fw_data_init, hwrt_data, &hwrt_data->fw_obj);
+	else
+		err = pvr_fw_object_create(pvr_dev, sizeof(struct rogue_fwif_hwrtdata),
+					   PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
+					   hwrt_fw_data_init, hwrt_data, &hwrt_data->fw_obj);
 	if (err)
 		goto err_put_raa_obj;
 
@@ -466,6 +632,12 @@ pvr_hwrt_dataset_create(struct pvr_file *pvr_file,
 	if (err < 0)
 		goto err_free;
 
+	if (pvr_file->pvr_dev->laguna) {
+		err = laguna_hwrt_acquire_pm(hwrt, args);
+		if (err)
+			goto err_fini_kernel_structure;
+	}
+
 	err = hwrt_init_common_fw_structure(pvr_file, args, hwrt);
 	if (err < 0)
 		goto err_fini_kernel_structure;
@@ -486,6 +658,7 @@ pvr_hwrt_dataset_create(struct pvr_file *pvr_file,
 err_fini_data_structures:
 	while (--i >= 0)
 		hwrt_data_fini_fw_structure(hwrt, i);
+	hwrt_fini_common_fw_structure(hwrt);
 
 err_fini_kernel_structure:
 	hwrt_fini_kernel_structure(hwrt);

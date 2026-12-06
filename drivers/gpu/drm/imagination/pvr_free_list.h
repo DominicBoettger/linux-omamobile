@@ -13,6 +13,7 @@
 #include <uapi/drm/pvr_drm.h>
 
 #include "pvr_device.h"
+#include "pvr_vm.h"
 
 /* Forward declaration from pvr_gem.h. */
 struct pvr_fw_object;
@@ -31,8 +32,8 @@ struct pvr_free_list_node {
 	/** @node: List node for &pvr_free_list.mem_block_list. */
 	struct list_head node;
 
-	/** @free_list: Pointer to owning free list. */
-	struct pvr_free_list *free_list;
+	/** @start_page: First PFN table entry owned by this allocation. */
+	u32 start_page;
 
 	/** @num_pages: Number of pages in this node. */
 	u32 num_pages;
@@ -51,8 +52,26 @@ struct pvr_free_list {
 	/** @pvr_dev: Pointer to device that owns this object. */
 	struct pvr_device *pvr_dev;
 
+	/** @owner: Creator's thread group for Laguna firmware reconstruction. */
+	struct pid *owner;
+
+	/** @worker_node: Reference held by the Laguna freelist worker until after reset_sem. */
+	struct list_head worker_node;
+
 	/** @obj: GEM object representing the free list. */
 	struct pvr_gem_object *obj;
+
+	/** @obj_offset: Offset in @obj corresponding to free_list_gpu_addr. */
+	u64 obj_offset;
+
+	/** @pfn_offset: Offset of the PFN array relative to @obj_offset. */
+	u32 pfn_offset;
+
+	/** @pm_range: Reserved descriptor and PFN-table range on Laguna. */
+	struct pvr_pm_range pm_range;
+
+	/** @laguna_state: CPU mapping of the protected Laguna PM state header. */
+	struct pvr_laguna_pm_freelist_state *laguna_state;
 
 	/** @fw_obj: FW object representing the FW-side structure. */
 	struct pvr_fw_object *fw_obj;
@@ -67,7 +86,7 @@ struct pvr_free_list {
 	struct mutex lock;
 
 	/** @fw_id: Firmware ID for this object. */
-	u32 fw_id;
+	unsigned long fw_id;
 
 	/** @current_pages: Current number of pages in free list. */
 	u32 current_pages;
@@ -158,9 +177,12 @@ pvr_free_list_lookup(struct pvr_file *pvr_file, u32 handle)
  *  * %NULL on failure (object does not exist in list, or is not a free list)
  */
 static __always_inline struct pvr_free_list *
-pvr_free_list_lookup_id(struct pvr_device *pvr_dev, u32 id)
+pvr_free_list_lookup_id(struct pvr_device *pvr_dev, u64 id)
 {
 	struct pvr_free_list *free_list;
+
+	if (id > ULONG_MAX)
+		return NULL;
 
 	xa_lock(&pvr_dev->free_list_ids);
 
@@ -185,8 +207,18 @@ pvr_free_list_add_hwrt(struct pvr_free_list *free_list, struct pvr_hwrt_data *hw
 void
 pvr_free_list_remove_hwrt(struct pvr_free_list *free_list, struct pvr_hwrt_data *hwrt_data);
 
+struct rogue_fwif_freelist_gs_data;
+void pvr_free_list_grow_for_fw(struct pvr_free_list *free_list,
+			       struct rogue_fwif_freelist_gs_data *resp);
 void pvr_free_list_process_grow_req(struct pvr_device *pvr_dev,
 				    struct rogue_fwif_fwccb_cmd_freelist_gs_data *req);
+
+struct pvr_laguna_fwif_fwccb_fl_reconstruct;
+struct pvr_laguna_kccb_cmd_fl_reconstruct;
+void pvr_free_list_laguna_reconstruct(struct pvr_device *dev,
+				      const struct pvr_laguna_fwif_fwccb_fl_reconstruct *req,
+				      struct pvr_laguna_kccb_cmd_fl_reconstruct *reply,
+				      struct list_head *worker_refs);
 
 void
 pvr_free_list_process_reconstruct_req(struct pvr_device *pvr_dev,

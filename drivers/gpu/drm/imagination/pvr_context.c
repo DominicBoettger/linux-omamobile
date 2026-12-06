@@ -109,12 +109,15 @@ static int init_render_fw_objs(struct pvr_context *ctx,
 
 	if (ctx->pvr_dev->laguna) {
 		struct rogue_fwif_geom_registers_caswitch regs = { 0 };
+		int err;
 
-		return process_static_context_state(ctx->pvr_dev,
-						    &pvr_static_render_context_state_stream,
-						    args->static_context_state,
-						    args->static_context_state_len,
-						    &regs);
+		err = process_static_context_state(ctx->pvr_dev, &pvr_static_render_context_state_stream,
+						   args->static_context_state,
+						   args->static_context_state_len, &regs);
+		if (err)
+			return err;
+
+		return pvr_laguna_set_render_cswitch_regs(ctx->pvr_dev, fw_ctx_map, &regs);
 	}
 
 	static_rendercontext_state = &fw_render_context->static_render_context_state;
@@ -285,6 +288,57 @@ err_destroy_queues:
 	return err;
 }
 
+/* Once every submitted companion has passed job_begin, the remaining
+ * fragment FIFO entries have no firmware work. Cancel these even from a
+ * worker, where entity_flush could otherwise wait on a client fence.
+ */
+static void pvr_laguna_close_frag_queue(struct pvr_context *ctx)
+{
+	drm_sched_entity_kill(&ctx->queues.fragment->entity);
+	pvr_queue_kill(ctx->queues.fragment);
+	dma_fence_put(ctx->last_group_scheduled);
+	ctx->last_group_scheduled = NULL;
+}
+
+static void pvr_laguna_frag_close_work(struct work_struct *work)
+{
+	struct pvr_context *ctx = container_of(work, struct pvr_context, frag_close_work);
+
+	pvr_laguna_close_frag_queue(ctx);
+	pvr_context_put_deferred(ctx);
+}
+
+static void pvr_laguna_frag_scheduled(struct dma_fence *f, struct dma_fence_cb *cb)
+{
+	struct pvr_context *ctx = container_of(cb, struct pvr_context, frag_close_cb);
+
+	queue_work(ctx->pvr_dev->sched_wq, &ctx->frag_close_work);
+}
+
+static void pvr_laguna_close_render_queues(struct pvr_context *ctx)
+{
+	struct dma_fence *scheduled;
+
+	/* entity_kill waits until run_job returns. No further combined kick
+	 * can replace last_group_scheduled after closing the geometry entity.
+	 */
+	pvr_queue_kill(ctx->queues.geometry);
+	scheduled = ctx->last_group_scheduled;
+	if (scheduled && dma_fence_wait_timeout(scheduled, false, HZ) <= 0) {
+		/* A stopped scheduler may still own submitted work. Keep the
+		 * entity and context alive until the FIFO actually catches up.
+		 */
+		INIT_WORK(&ctx->frag_close_work, pvr_laguna_frag_close_work);
+		pvr_context_get(ctx);
+		if (!dma_fence_add_callback(scheduled, &ctx->frag_close_cb,
+					    pvr_laguna_frag_scheduled))
+			return;
+		/* Signaled between timeout and callback registration. */
+		pvr_context_put(ctx);
+	}
+	pvr_laguna_close_frag_queue(ctx);
+}
+
 /**
  * pvr_context_kill_queues() - Kill queues attached to context.
  * @ctx: Context to kill queues on.
@@ -297,6 +351,10 @@ static void pvr_context_kill_queues(struct pvr_context *ctx)
 {
 	switch (ctx->type) {
 	case DRM_PVR_CTX_TYPE_RENDER:
+		if (ctx->pvr_dev->laguna && IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41)) {
+			pvr_laguna_close_render_queues(ctx);
+			break;
+		}
 		pvr_queue_kill(ctx->queues.fragment);
 		pvr_queue_kill(ctx->queues.geometry);
 		break;
@@ -308,6 +366,8 @@ static void pvr_context_kill_queues(struct pvr_context *ctx)
 		break;
 	}
 }
+
+static void pvr_context_release_worker(struct work_struct *work);
 
 /**
  * pvr_context_create() - Create a context.
@@ -342,6 +402,7 @@ int pvr_context_create(struct pvr_file *pvr_file, struct drm_pvr_ioctl_create_co
 	ctx->flags = args->flags;
 	ctx->pvr_dev = pvr_dev;
 	kref_init(&ctx->ref_count);
+	INIT_WORK(&ctx->release_work, pvr_context_release_worker);
 
 	err = remap_priority(pvr_file, args->priority, &ctx->priority);
 	if (err)
@@ -421,6 +482,7 @@ pvr_context_release(struct kref *ref_count)
 	struct pvr_device *pvr_dev = ctx->pvr_dev;
 
 	WARN_ON(in_interrupt());
+	WARN_ON(ctx->last_group_scheduled);
 	spin_lock(&pvr_dev->ctx_list_lock);
 	list_del(&ctx->file_link);
 	spin_unlock(&pvr_dev->ctx_list_lock);
@@ -431,6 +493,25 @@ pvr_context_release(struct kref *ref_count)
 	kfree(ctx->data);
 	pvr_vm_context_put(ctx->vm_ctx);
 	kfree(ctx);
+}
+
+static void pvr_context_release_worker(struct work_struct *work)
+{
+	struct pvr_context *ctx = container_of(work, struct pvr_context, release_work);
+
+	pvr_context_release(&ctx->ref_count);
+}
+
+static void pvr_context_queue_release(struct kref *ref)
+{
+	struct pvr_context *ctx = container_of(ref, struct pvr_context, ref_count);
+
+	queue_work(ctx->pvr_dev->sched_wq, &ctx->release_work);
+}
+
+void pvr_context_put_deferred(struct pvr_context *ctx)
+{
+	kref_put(&ctx->ref_count, pvr_context_queue_release);
 }
 
 /**
@@ -498,7 +579,7 @@ void pvr_destroy_contexts_for_file(struct pvr_file *pvr_file)
 		if (pvr_context_get_if_referenced(ctx)) {
 			spin_unlock(&pvr_dev->ctx_list_lock);
 
-			pvr_vm_unmap_all(ctx->vm_ctx);
+			pvr_vm_file_close(ctx->vm_ctx);
 
 			pvr_context_put(ctx);
 			spin_lock(&pvr_dev->ctx_list_lock);

@@ -39,10 +39,17 @@
 void
 pvr_device_lost(struct pvr_device *pvr_dev)
 {
-	if (!pvr_dev->lost) {
-		pvr_dev->lost = true;
-		drm_dev_unplug(from_pvr_device(pvr_dev));
+	if (xchg(&pvr_dev->lost, true))
+		return;
+
+	if (pvr_dev->laguna) {
+		/* A flush or reset may still hold drm_dev_enter()'s SRCU read lock. */
+		if (READ_ONCE(pvr_dev->laguna->bind_admitted))
+			queue_work(system_unbound_wq, &pvr_dev->laguna->unplug_work);
+		return;
 	}
+
+	drm_dev_unplug(from_pvr_device(pvr_dev));
 }
 
 static int
@@ -77,7 +84,7 @@ pvr_power_request_idle(struct pvr_device *pvr_dev)
 	return pvr_power_send_command(pvr_dev, &pow_cmd);
 }
 
-static int
+int
 pvr_power_request_pwr_off(struct pvr_device *pvr_dev)
 {
 	struct rogue_fwif_kccb_cmd pow_cmd = { 0 };
@@ -98,30 +105,14 @@ pvr_power_fw_disable(struct pvr_device *pvr_dev, bool hard_reset, bool rpm_suspe
 	if (!hard_reset) {
 		cancel_delayed_work_sync(&pvr_dev->watchdog.work);
 
-		if (pvr_dev->fw_dev.power_sync &&
-		    (!pvr_dev->laguna || pvr_laguna_kccb_ready(pvr_dev))) {
-			if (pvr_dev->laguna) {
-				err = pvr_power_request_pwr_off(pvr_dev);
-				if (err) {
-					drm_warn(from_pvr_device(pvr_dev),
-						 "Laguna FW pow-off ack timed out (%d); proceeding with STOP\n",
-						 err);
-				} else {
-					err = pvr_laguna_wait_pow_off(pvr_dev);
-					if (err)
-						drm_warn(from_pvr_device(pvr_dev),
-							 "Laguna FW did not reach POW_OFF (%d); proceeding with STOP\n",
-							 err);
-				}
-			} else {
-				err = pvr_power_request_idle(pvr_dev);
-				if (err)
-					return err;
+		if (!pvr_dev->laguna && pvr_dev->fw_dev.power_sync) {
+			err = pvr_power_request_idle(pvr_dev);
+			if (err)
+				return err;
 
-				err = pvr_power_request_pwr_off(pvr_dev);
-				if (err)
-					return err;
-			}
+			err = pvr_power_request_pwr_off(pvr_dev);
+			if (err)
+				return err;
 		}
 	}
 
@@ -142,7 +133,12 @@ pvr_power_fw_enable(struct pvr_device *pvr_dev, bool rpm_resume)
 {
 	int err;
 
-	if (rpm_resume)
+	/*
+	 * On Laguna the boot acknowledgement is polled in shared memory.
+	 * Keep the level IRQ masked until firmware is ready for register
+	 * access. Any event it raises in the meantime remains pending.
+	 */
+	if (rpm_resume && !pvr_dev->laguna)
 		enable_irq(pvr_dev->irq);
 
 	err = pvr_fw_start(pvr_dev);
@@ -156,6 +152,8 @@ pvr_power_fw_enable(struct pvr_device *pvr_dev, bool rpm_resume)
 			pvr_fw_stop(pvr_dev);
 			goto out;
 		}
+		if (rpm_resume)
+			enable_irq(pvr_dev->irq);
 	} else if (pvr_dev->fw_dev.fwif_sysinit) {
 		err = pvr_wait_for_fw_boot(pvr_dev);
 		if (err) {
@@ -173,7 +171,7 @@ pvr_power_fw_enable(struct pvr_device *pvr_dev, bool rpm_resume)
 	return 0;
 
 out:
-	if (rpm_resume)
+	if (rpm_resume && !pvr_dev->laguna)
 		disable_irq(pvr_dev->irq);
 
 	return err;
@@ -410,9 +408,19 @@ pvr_power_device_suspend(struct device *dev)
 	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
 	int err = 0;
 	int idx;
+	bool entered = drm_dev_enter(drm_dev, &idx);
 
-	if (!drm_dev_enter(drm_dev, &idx))
-		return -EIO;
+	if (!entered) {
+		if (!pvr_dev->laguna)
+			return -EIO;
+		if (READ_ONCE(pvr_dev->laguna->remove_task) != current)
+			return -EBUSY;
+	}
+
+	if (pvr_laguna_is_wedged(pvr_dev)) {
+		err = -EIO;
+		goto err_drm_dev_exit;
+	}
 
 	if (READ_ONCE(pvr_dev->fw_dev.initialised)) {
 		err = pvr_power_fw_disable(pvr_dev, false, true);
@@ -423,7 +431,8 @@ pvr_power_device_suspend(struct device *dev)
 	err = pvr_dev->device_data->pwr_ops->power_off(pvr_dev);
 
 err_drm_dev_exit:
-	drm_dev_exit(idx);
+	if (entered)
+		drm_dev_exit(idx);
 
 	return err;
 }
@@ -470,8 +479,15 @@ pvr_power_device_idle(struct device *dev)
 	struct platform_device *plat_dev = to_platform_device(dev);
 	struct drm_device *drm_dev = platform_get_drvdata(plat_dev);
 	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
+	int idx, ret;
 
-	return pvr_power_is_idle(pvr_dev) ? 0 : -EBUSY;
+	if (!pvr_dev->laguna)
+		return pvr_power_is_idle(pvr_dev) ? 0 : -EBUSY;
+	if (!drm_dev_enter(drm_dev, &idx))
+		return -ENODEV;
+	ret = pvr_power_is_idle(pvr_dev) ? 0 : -EBUSY;
+	drm_dev_exit(idx);
+	return ret;
 }
 
 static int
@@ -634,7 +650,7 @@ pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
 			}
 		}
 
-		if (err && hard_reset)
+		if (err && (hard_reset || pvr_laguna_is_wedged(pvr_dev)))
 			goto err_device_lost;
 
 		if (err && !hard_reset) {
@@ -678,7 +694,7 @@ err_up_write:
 void
 pvr_watchdog_fini(struct pvr_device *pvr_dev)
 {
-	cancel_delayed_work_sync(&pvr_dev->watchdog.work);
+	disable_delayed_work_sync(&pvr_dev->watchdog.work);
 }
 
 int pvr_power_domains_init(struct pvr_device *pvr_dev)

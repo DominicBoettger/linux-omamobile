@@ -100,6 +100,14 @@ pvr_cccb_fini(struct pvr_cccb *pvr_cccb)
 	pvr_fw_object_unmap_and_destroy(pvr_cccb->ctrl_obj);
 }
 
+/* Keep room for the header that consumes the tail on the next wrap. */
+static u32 pvr_cccb_padding_for(const struct pvr_cccb *cccb, size_t bytes)
+{
+	u32 tail = cccb->size - cccb->write_offset;
+
+	return bytes + pvr_cccb_hdr_size(cccb) > tail ? tail : 0;
+}
+
 /**
  * pvr_cccb_cmdseq_fits() - Check if a command sequence fits in the CCCB
  * @pvr_cccb: Target Client CCB.
@@ -114,23 +122,50 @@ pvr_cccb_fini(struct pvr_cccb *pvr_cccb)
 bool pvr_cccb_cmdseq_fits(struct pvr_cccb *pvr_cccb, size_t size)
 {
 	struct rogue_fwif_cccb_ctl *ctrl = pvr_cccb->ctrl;
-	u32 read_offset, remaining;
-	bool fits = false;
+	u32 read_offset;
 
 	read_offset = READ_ONCE(ctrl->read_offset);
-	remaining = pvr_cccb->size - pvr_cccb->write_offset;
 
 	/* Always ensure we have enough room for a padding command at the end of the CCCB.
 	 * If our command sequence does not fit, reserve the remaining space for a padding
 	 * command.
 	 */
-	if (size + pvr_cccb_hdr_size(pvr_cccb) > remaining)
-		size += remaining;
+	size += pvr_cccb_padding_for(pvr_cccb, size);
+	return get_ccb_space(pvr_cccb->write_offset, read_offset, pvr_cccb->size) >= size;
+}
 
-	if (get_ccb_space(pvr_cccb->write_offset, read_offset, pvr_cccb->size) >= size)
-		fits = true;
+static void pvr_cccb_write_padding(struct pvr_cccb *cccb, u32 bytes)
+{
+	u8 *dst = cccb->cccb + cccb->write_offset;
 
-	return fits;
+	if (cccb->laguna) {
+		struct pvr_laguna_fwif_ccb_cmd_header pad = {
+			.cmd_type = PVR_LAGUNA_CCB_CMD_TYPE_PADDING,
+			.cmd_size = bytes - sizeof(pad),
+		};
+
+		memcpy(dst, &pad, sizeof(pad));
+	} else {
+		struct rogue_fwif_ccb_cmd_header pad = {
+			.cmd_type = ROGUE_FWIF_CCB_CMD_TYPE_PADDING,
+			.cmd_size = bytes - sizeof(pad),
+		};
+
+		memcpy(dst, &pad, sizeof(pad));
+	}
+	cccb->write_offset = 0;
+}
+
+/* The scheduler has acquired room for the whole command sequence. The
+ * Volcanic client CCB keeps a kick's waits, DM payload and updates together.
+ * Place padding before the first command even if it would fit by itself.
+ */
+void pvr_cccb_begin_cmdseq(struct pvr_cccb *cccb, u32 bytes)
+{
+	u32 padding = pvr_cccb_padding_for(cccb, bytes);
+
+	if (padding)
+		pvr_cccb_write_padding(cccb, padding);
 }
 
 /**
@@ -158,49 +193,15 @@ pvr_cccb_write_command_with_header(struct pvr_cccb *pvr_cccb, u32 cmd_type, u32 
 	u32 sz_with_hdr = pvr_cccb_get_size_of_cmd_with_hdr_for(pvr_cccb, cmd_size);
 	u32 aligned_size = ALIGN(cmd_size, 8);
 	struct rogue_fwif_cccb_ctl *ctrl = pvr_cccb->ctrl;
-	u32 remaining = pvr_cccb->size - pvr_cccb->write_offset;
-	u32 required_size, cccb_space, read_offset;
+	u32 padding = pvr_cccb_padding_for(pvr_cccb, sz_with_hdr);
+	u32 read_offset = READ_ONCE(ctrl->read_offset);
+	u32 space = get_ccb_space(pvr_cccb->write_offset, read_offset, pvr_cccb->size);
 
-	/*
-	 * Always ensure we have enough room for a padding command at the end of
-	 * the CCCB.
-	 */
-	if (remaining < sz_with_hdr + hdr_sz) {
-		/*
-		 * Command would need to wrap, so we need to pad the remainder
-		 * of the CCCB.
-		 */
-		required_size = sz_with_hdr + remaining;
-	} else {
-		required_size = sz_with_hdr;
-	}
-
-	read_offset = READ_ONCE(ctrl->read_offset);
-	cccb_space = get_ccb_space(pvr_cccb->write_offset, read_offset, pvr_cccb->size);
-	if (WARN_ON(cccb_space < required_size))
+	if (WARN_ON(space < sz_with_hdr + padding))
 		return;
 
-	if (required_size != sz_with_hdr) {
-		/* Add padding command */
-		if (pvr_cccb->laguna) {
-			struct pvr_laguna_fwif_ccb_cmd_header pad_cmd = {
-				.cmd_type = PVR_LAGUNA_CCB_CMD_TYPE_PADDING,
-				.cmd_size = remaining - sizeof(pad_cmd),
-			};
-
-			memcpy(&pvr_cccb->cccb[pvr_cccb->write_offset],
-			       &pad_cmd, sizeof(pad_cmd));
-		} else {
-			struct rogue_fwif_ccb_cmd_header pad_cmd = {
-				.cmd_type = ROGUE_FWIF_CCB_CMD_TYPE_PADDING,
-				.cmd_size = remaining - sizeof(pad_cmd),
-			};
-
-			memcpy(&pvr_cccb->cccb[pvr_cccb->write_offset],
-			       &pad_cmd, sizeof(pad_cmd));
-		}
-		pvr_cccb->write_offset = 0;
-	}
+	if (padding)
+		pvr_cccb_write_padding(pvr_cccb, padding);
 
 	if (pvr_cccb->laguna) {
 		struct pvr_laguna_fwif_ccb_cmd_header cmd_header = {
@@ -236,7 +237,9 @@ static void fill_cmd_kick_data(struct pvr_cccb *cccb, u32 ctx_fw_addr,
 	k->client_wrap_mask_update = cccb->wrap_mask;
 
 	if (hwrt) {
-		u32 cleanup_state_offset = offsetof(struct rogue_fwif_hwrtdata, cleanup_state);
+		u32 cleanup_state_offset = cccb->laguna ?
+			offsetof(struct pvr_laguna_fwif_hwrtdata, cleanup_state) :
+			offsetof(struct rogue_fwif_hwrtdata, cleanup_state);
 
 		pvr_fw_object_get_fw_addr_offset(hwrt->fw_obj, cleanup_state_offset,
 						 &k->cleanup_ctl_fw_addr[k->num_cleanup_ctl++]);
@@ -249,15 +252,16 @@ static void fill_cmd_kick_data(struct pvr_cccb *cccb, u32 ctx_fw_addr,
  * @pvr_cccb: Pointer to CCCB to process.
  * @cctx_fw_addr: FW virtual address for context owning this Client CCB.
  * @hwrt: HWRT data set associated with this kick. May be %NULL.
+ * @kick_epoch: Destination for the Laguna client kick generation.
  *
  * You must call pvr_kccb_reserve_slot() and wait for the returned fence to
  * signal (if this function didn't return NULL) before calling
  * pvr_cccb_send_kccb_kick().
  */
-void
+int
 pvr_cccb_send_kccb_kick(struct pvr_device *pvr_dev,
 			struct pvr_cccb *pvr_cccb, u32 cctx_fw_addr,
-			struct pvr_hwrt_data *hwrt)
+			struct pvr_hwrt_data *hwrt, u64 *kick_epoch)
 {
 	struct rogue_fwif_kccb_cmd cmd_kick = {
 		.cmd_type = ROGUE_FWIF_KCCB_CMD_KICK,
@@ -268,17 +272,17 @@ pvr_cccb_send_kccb_kick(struct pvr_device *pvr_dev,
 	/* Make sure the writes to the CCCB are flushed before sending the KICK. */
 	wmb();
 
-	pvr_kccb_send_cmd_reserved_powered(pvr_dev, &cmd_kick, NULL);
+	return pvr_kccb_send_cmd_reserved_powered(pvr_dev, &cmd_kick, NULL, kick_epoch);
 }
 
-void
+int
 pvr_cccb_send_kccb_combined_kick(struct pvr_device *pvr_dev,
 				 struct pvr_cccb *geom_cccb,
 				 struct pvr_cccb *frag_cccb,
 				 u32 geom_ctx_fw_addr,
 				 u32 frag_ctx_fw_addr,
 				 struct pvr_hwrt_data *hwrt,
-				 bool frag_is_pr)
+				 bool frag_is_pr, u64 *kick_epoch)
 {
 	struct rogue_fwif_kccb_cmd cmd_kick = {
 		.cmd_type = ROGUE_FWIF_KCCB_CMD_COMBINED_GEOM_FRAG_KICK,
@@ -296,5 +300,5 @@ pvr_cccb_send_kccb_combined_kick(struct pvr_device *pvr_dev,
 	/* Make sure the writes to the CCCB are flushed before sending the KICK. */
 	wmb();
 
-	pvr_kccb_send_cmd_reserved_powered(pvr_dev, &cmd_kick, NULL);
+	return pvr_kccb_send_cmd_reserved_powered(pvr_dev, &cmd_kick, NULL, kick_epoch);
 }

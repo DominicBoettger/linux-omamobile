@@ -137,14 +137,14 @@ int pvr_mmu_flush_exec(struct pvr_device *pvr_dev, bool wait)
 	if (!drm_dev_enter(from_pvr_device(pvr_dev), &idx))
 		return -EIO;
 
+	if (pvr_dev->laguna) {
+		err = pvr_laguna_mmu_flush(pvr_dev);
+		goto err_drm_dev_exit;
+	}
+
 	/* Can't flush MMU if the firmware hasn't been initialised yet. */
 	if (!READ_ONCE(pvr_dev->fw_dev.initialised))
 		goto err_drm_dev_exit;
-
-	if (pvr_dev->laguna && !pvr_laguna_fw_ready(pvr_dev)) {
-		atomic_set(&pvr_dev->mmu_flush_cache_flags, 0);
-		goto err_drm_dev_exit;
-	}
 
 	cmd_mmu_cache_data->cache_flags =
 		atomic_xchg(&pvr_dev->mmu_flush_cache_flags, 0);
@@ -1432,6 +1432,8 @@ struct pvr_page_table_ptr {
  * device-virtual mapping operations. Intended for use with a VM bind operation.
  */
 struct pvr_mmu_op_context {
+	bool removed_pages;
+
 	/** @mmu_ctx: The MMU context associated with the owning VM context. */
 	struct pvr_mmu_context *mmu_ctx;
 
@@ -1444,7 +1446,7 @@ struct pvr_mmu_op_context {
 		 */
 		struct sg_table *sgt;
 
-		/** @sgt_offset: Start address of the device-virtual mapping. */
+		/** @sgt_offset: Byte offset in the backing scatter-gather table. */
 		u64 sgt_offset;
 
 		/**
@@ -1883,6 +1885,37 @@ void pvr_mmu_context_destroy(struct pvr_mmu_context *ctx)
 {
 	pvr_page_table_l2_fini(&ctx->page_table_l2);
 	kfree(ctx);
+}
+
+/* Final client VM release has exclusive ownership. Disconnect all children
+ * from the device-visible catalogue without allocating another unmap op.
+ * Keep its host-side tree intact until the full invalidate is acknowledged.
+ */
+void pvr_mmu_clear_root(struct pvr_mmu_context *ctx)
+{
+	struct pvr_page_table_l2 *root = &ctx->page_table_l2;
+	struct pvr_page_table_l2_raw *raw = pvr_page_table_l2_get_raw(root);
+
+	memset(raw, 0, sizeof(*raw));
+	pvr_page_table_l2_sync(root);
+}
+
+void pvr_mmu_free_detached_tree(struct pvr_mmu_context *ctx)
+{
+	struct pvr_page_table_l2 *root = &ctx->page_table_l2;
+
+	for (size_t i = 0; i < ARRAY_SIZE(root->entries); i++) {
+		struct pvr_page_table_l1 *l1 = root->entries[i];
+
+		if (!l1)
+			continue;
+		for (size_t j = 0; j < ARRAY_SIZE(l1->entries); j++) {
+			if (l1->entries[j])
+				pvr_page_table_l0_free(l1->entries[j]);
+		}
+		pvr_page_table_l1_free(l1);
+	}
+	pvr_mmu_context_destroy(ctx);
 }
 
 /**
@@ -2356,9 +2389,21 @@ pvr_page_destroy(struct pvr_mmu_op_context *op_ctx)
 	}
 
 	/* Clear the parent L0 page table entry. */
+	op_ctx->removed_pages = true;
 	pvr_page_table_l0_remove(op_ctx);
 
 	pvr_mmu_op_context_require_sync(op_ctx, PVR_MMU_SYNC_LEVEL_0);
+}
+
+/* Publish the last table edits while the VM mutex still protects curr_page.
+ * A replacement MAP may have removed PTEs even if the operation also has an
+ * input SG table, or an earlier partial sync reset sync_level_required.
+ */
+bool pvr_mmu_finish_laguna_edit(struct pvr_mmu_op_context *op_ctx)
+{
+	pvr_mmu_op_context_sync(op_ctx);
+	return op_ctx->removed_pages || op_ctx->unmap.l0_free_tables ||
+	       op_ctx->unmap.l1_free_tables;
 }
 
 /**
@@ -2376,6 +2421,12 @@ void pvr_mmu_op_context_destroy(struct pvr_mmu_op_context *op_ctx)
 	if (flush_caches && !op_ctx->map.sgt)
 		pvr_mmu_flush_exec(op_ctx->mmu_ctx->pvr_dev, true);
 
+	pvr_mmu_free_finished_op(op_ctx);
+}
+
+/* No access to mmu_ctx: its owner may already have released the VM. */
+void pvr_mmu_free_finished_op(struct pvr_mmu_op_context *op_ctx)
+{
 	while (op_ctx->map.l0_prealloc_tables) {
 		struct pvr_page_table_l0 *tmp = op_ctx->map.l0_prealloc_tables;
 
@@ -2416,7 +2467,7 @@ void pvr_mmu_op_context_destroy(struct pvr_mmu_op_context *op_ctx)
  * @ctx: MMU context associated with owning VM context.
  * @sgt: Scatter gather table containing pages pinned for use by this context.
  * @device_addr: Virtual device address at the start of the requested mapping.
- * @sgt_offset: Start offset of the requested device-virtual memory mapping.
+ * @sgt_offset: Byte offset in the backing scatter-gather table.
  * @size: Size in bytes of the requested device-virtual memory mapping. For an
  * unmapping, this should be zero so that no page tables are allocated.
  *
@@ -2429,7 +2480,6 @@ struct pvr_mmu_op_context *
 pvr_mmu_op_context_create(struct pvr_mmu_context *ctx, struct sg_table *sgt,
 			  u64 device_addr, u64 sgt_offset, u64 size)
 {
-	u64 start_addr = device_addr + sgt_offset;
 	int err;
 
 	struct pvr_mmu_op_context *op_ctx = kzalloc_obj(*op_ctx);
@@ -2443,19 +2493,15 @@ pvr_mmu_op_context_create(struct pvr_mmu_context *ctx, struct sg_table *sgt,
 	op_ctx->sync_level_required = PVR_MMU_SYNC_LEVEL_NONE;
 
 	if (size) {
-		/*
-		 * The number of page table objects we need to prealloc is
-		 * indicated by the mapping size, start address and the sizes
-		 * of the areas mapped per PT or PD. The range calculation is
-		 * identical to that for the index into a table for a device
-		 * address, so we reuse those functions here.
+		/* Count the table-sized regions touched by the virtual range.
+		 * A table index wraps in the next parent, so use full VA prefixes.
+		 * sgt_offset selects the backing pages only.
 		 */
-		const u32 l1_start_idx = pvr_page_table_l2_idx(start_addr);
-		const u32 l1_end_idx = pvr_page_table_l2_idx(start_addr + size);
-		const u32 l1_count = l1_end_idx - l1_start_idx + 1;
-		const u32 l0_start_idx = pvr_page_table_l1_idx(start_addr);
-		const u32 l0_end_idx = pvr_page_table_l1_idx(start_addr + size);
-		const u32 l0_count = l0_end_idx - l0_start_idx + 1;
+		const u64 last_addr = device_addr + size - 1;
+		const u32 l1_count = (last_addr >> ROGUE_MMUCTRL_VADDR_PC_INDEX_SHIFT) -
+				     (device_addr >> ROGUE_MMUCTRL_VADDR_PC_INDEX_SHIFT) + 1;
+		const u32 l0_count = (last_addr >> ROGUE_MMUCTRL_VADDR_PD_INDEX_SHIFT) -
+				     (device_addr >> ROGUE_MMUCTRL_VADDR_PD_INDEX_SHIFT) + 1;
 
 		/*
 		 * Alloc and push page table entries until we have enough of
