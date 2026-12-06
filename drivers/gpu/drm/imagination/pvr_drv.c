@@ -1348,6 +1348,18 @@ pvr_drm_driver_open(struct drm_device *drm_dev, struct drm_file *file)
 {
 	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
 	struct pvr_file *pvr_file;
+	int err;
+
+	/* DRM publishes its render minor before registration of the primary
+	 * minor can fail. Don't allow a Laguna job into this rollback window.
+	 */
+	if (pvr_dev->laguna) {
+		err = wait_for_completion_killable(&pvr_dev->laguna->bind_done);
+		if (err)
+			return err;
+		if (!pvr_dev->laguna->bind_admitted)
+			return -ENODEV;
+	}
 
 	pvr_file = kzalloc_obj(*pvr_file);
 	if (!pvr_file)
@@ -1440,6 +1452,9 @@ pvr_probe(struct platform_device *plat_dev)
 	struct drm_device *drm_dev;
 	int err;
 
+	if (pvr_laguna_probe_blocked(&plat_dev->dev))
+		return -EBUSY;
+
 	pvr_dev = devm_drm_dev_alloc(&plat_dev->dev, &pvr_drm_driver,
 				     struct pvr_device, base);
 	if (IS_ERR(pvr_dev))
@@ -1471,17 +1486,35 @@ pvr_probe(struct platform_device *plat_dev)
 	pvr_watchdog_init(pvr_dev);
 
 	err = pvr_device_init(pvr_dev);
+	if (pvr_dev->laguna && pvr_dev->laguna->bind_retained)
+		return 0;
 	if (err)
 		goto err_watchdog_fini;
 
 	err = drm_dev_register(drm_dev, 0);
-	if (err)
-		goto err_device_fini;
+	if (err) {
+		if (pvr_dev->laguna) {
+			complete_all(&pvr_dev->laguna->bind_done);
+			pvr_device_abort_laguna_bind(pvr_dev);
+			if (pvr_dev->laguna->bind_retained)
+				return 0;
+			pm_runtime_put_sync_suspend(&plat_dev->dev);
+		} else {
+			pvr_device_fini(pvr_dev);
+		}
+		goto err_watchdog_fini;
+	}
 
+	if (pvr_dev->laguna) {
+		pvr_laguna_bind_complete(pvr_dev);
+		WRITE_ONCE(pvr_dev->fw_dev.initialised, true);
+		/* Service FW events latched while only the IRQ test was armed. */
+		pvr_laguna_fwccb_process(pvr_dev);
+		pvr_dev->laguna->bind_admitted = true;
+		complete_all(&pvr_dev->laguna->bind_done);
+		pm_runtime_put(&plat_dev->dev);
+	}
 	return 0;
-
-err_device_fini:
-	pvr_device_fini(pvr_dev);
 
 err_watchdog_fini:
 	pvr_watchdog_fini(pvr_dev);
@@ -1500,6 +1533,14 @@ static void pvr_remove(struct platform_device *plat_dev)
 {
 	struct drm_device *drm_dev = platform_get_drvdata(plat_dev);
 	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
+
+	if (pvr_dev->laguna && pvr_dev->laguna->bind_retained) {
+		/* No DRM registration, IRQ, governor, or submitted jobs. */
+		pvr_watchdog_fini(pvr_dev);
+		pvr_queue_device_fini(pvr_dev);
+		pvr_context_device_fini(pvr_dev);
+		return;
+	}
 
 	pm_runtime_suspend(drm_dev->dev);
 	pvr_device_fini(pvr_dev);
@@ -1556,7 +1597,20 @@ static const struct of_device_id dt_match[] = {
 };
 MODULE_DEVICE_TABLE(of, dt_match);
 
+static int pvr_pm_prepare(struct device *dev)
+{
+	/* A sleep transaction may already have passed its notifier chain
+	 * when the cold probe started. The PM core drains probes before
+	 * invoking device prepare callbacks.
+	 */
+	struct drm_device *drm_dev = dev_get_drvdata(dev);
+	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
+
+	return pvr_dev->laguna && pvr_dev->laguna->bind_retained ? -EBUSY : 0;
+}
+
 static const struct dev_pm_ops pvr_pm_ops = {
+	.prepare = pvr_pm_prepare,
 	RUNTIME_PM_OPS(pvr_power_device_suspend, pvr_power_device_resume, pvr_power_device_idle)
 };
 
