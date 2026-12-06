@@ -870,11 +870,14 @@ struct pvr_laguna_fwif_fwccb_ctx_reset {
 	u64 mmu_status[2];
 } __aligned(8);
 
+#define PVR_LAGUNA_FWCCB_STAT_PARTIAL_RENDERS 1U
 struct pvr_laguna_fwif_fwccb_update_stats {
 	u32 element_to_update;
-	s32 adjustment_value;
 	u32 pid_owner;
+	s32 adjustment_value;
 } __aligned(8);
+static_assert(offsetof(struct pvr_laguna_fwif_fwccb_update_stats, pid_owner) == 4);
+static_assert(offsetof(struct pvr_laguna_fwif_fwccb_update_stats, adjustment_value) == 8);
 
 struct pvr_laguna_fwif_fwccb_coreclk {
 	u32 core_clk_rate;
