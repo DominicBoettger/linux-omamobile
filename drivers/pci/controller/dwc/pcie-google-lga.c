@@ -1013,12 +1013,14 @@ int google_pcie_rc_poweron(int num)
 
 	if (!lga->enumeration_done) {
 		/*
-		 * The root port was enumerated once with the on-demand link down,
-		 * so its bridge windows may already be assigned too small for the
-		 * endpoint. Resize/reassign below this port before binding drivers;
-		 * pci_rescan_bus() only assigns currently unassigned resources.
+		 * The root port was enumerated with the on-demand link down. Resize
+		 * its bridge windows for the newly present endpoint before adding
+		 * devices; pci_rescan_bus() does not retry failed bridge assignment.
 		 */
-		pci_rescan_bus_bridge_resize(rc_dev);
+		if (rc_dev->subordinate)
+			pci_rescan_bus_bridge_resize(rc_dev);
+		else
+			pci_rescan_bus(bus);
 		WRITE_ONCE(lga->enumeration_done, true);
 	}
 
