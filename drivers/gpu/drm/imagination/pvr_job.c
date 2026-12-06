@@ -306,7 +306,64 @@ struct pvr_job_data {
 
 	/** @sync_op_count: Number of members of @sync_ops. */
 	u32 sync_op_count;
+
+	/* Previous users of this HWRT slice in the current submission. */
+	struct pvr_job *previous_geom;
+	struct pvr_job *previous_frag;
+
+	/* The last user reserves space for all fences published on this HWRT. */
+	u32 hwrt_fences;
 };
+
+static int index_job_hwrts(struct pvr_job_data *jobs, u32 count)
+{
+	DEFINE_XARRAY(last_user);
+	int err = 0;
+
+	for (u32 i = 0; i < count; i++) {
+		struct pvr_job_data *cur = &jobs[i], *prev;
+
+		if (!cur->job->hwrt)
+			continue;
+
+		prev = xa_store(&last_user, (unsigned long)cur->job->hwrt, cur, GFP_KERNEL);
+		err = xa_err(prev);
+		if (err)
+			break;
+
+		cur->hwrt_fences = 1;
+		if (!prev)
+			continue;
+
+		cur->hwrt_fences += prev->hwrt_fences;
+		prev->hwrt_fences = 0;
+		cur->previous_geom = prev->previous_geom;
+		cur->previous_frag = prev->previous_frag;
+		if (prev->job->type == DRM_PVR_JOB_TYPE_GEOMETRY)
+			cur->previous_geom = prev->job;
+		else
+			cur->previous_frag = prev->job;
+	}
+
+	xa_destroy(&last_user);
+	return err;
+}
+
+static int add_slice_dependency(struct pvr_job *job, struct pvr_job *prev)
+{
+	if (!prev)
+		return 0;
+
+	/* pvr_sync_add_deps_to_job() records explicit native waits against
+	 * the scheduled fence. The queue translates these into UFO waits,
+	 * including FENCE_PR when a TA and PR are scheduled together.
+	 */
+	if (drm_sched_job_has_dependency(&job->base, &prev->base.s_fence->scheduled))
+		return 0;
+
+	return drm_sched_job_add_dependency(&job->base,
+					    dma_fence_get(&prev->base.s_fence->finished));
+}
 
 /**
  * prepare_job_syncs() - Prepare all sync objects for a single job.
@@ -341,21 +398,28 @@ prepare_job_syncs(struct pvr_file *pvr_file,
 		return err;
 
 	if (job_data->job->hwrt) {
-		/* The geometry job writes the HWRT region headers, which are
-		 * then read by the fragment job.
-		 */
-		struct drm_gem_object *obj =
-			gem_from_pvr_gem(job_data->job->hwrt->fw_obj->gem);
+		struct pvr_job *job = job_data->job;
+		struct drm_gem_object *obj = gem_from_pvr_gem(job->hwrt->fw_obj->gem);
+		bool slice_sync = job->pvr_dev->laguna &&
+				  IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41);
 		enum dma_resv_usage usage =
-			dma_resv_usage_rw(job_data->job->type ==
-					  DRM_PVR_JOB_TYPE_GEOMETRY);
+			dma_resv_usage_rw(slice_sync || job->type == DRM_PVR_JOB_TYPE_GEOMETRY);
 
-		dma_resv_lock(obj->resv, NULL);
-		err = drm_sched_job_add_resv_dependencies(&job_data->job->base,
-							  obj->resv, usage);
-		dma_resv_unlock(obj->resv);
+		/* Hold the slice reservation from snapshot through publication. On
+		 * ABI 41 a fragment also updates per-slice state, so even two
+		 * fragment queues must respect each other's completion fences.
+		 */
+		err = drm_sched_job_add_resv_dependencies(&job->base, obj->resv, usage);
 		if (err)
 			return err;
+
+		if (slice_sync) {
+			err = add_slice_dependency(job, job_data->previous_geom);
+			if (!err)
+				err = add_slice_dependency(job, job_data->previous_frag);
+			if (err)
+				return err;
+		}
 	}
 
 	/* We need to arm the job to get the job finished fence. */
@@ -529,12 +593,6 @@ push_jobs(struct pvr_job_data *job_data, u32 job_count)
 }
 
 static int
-prepare_fw_obj_resv(struct drm_exec *exec, struct pvr_fw_object *fw_obj)
-{
-	return drm_exec_prepare_obj(exec, gem_from_pvr_gem(fw_obj->gem), 1);
-}
-
-static int
 jobs_lock_all_objs(struct drm_exec *exec, struct pvr_job_data *job_data,
 		   u32 job_count)
 {
@@ -550,9 +608,10 @@ jobs_lock_all_objs(struct drm_exec *exec, struct pvr_job_data *job_data,
 		if (err)
 			return err;
 
-		if (job->hwrt) {
-			err = prepare_fw_obj_resv(exec,
-						  job->hwrt->fw_obj);
+		if (job_data[i].hwrt_fences) {
+			struct drm_gem_object *obj = gem_from_pvr_gem(job->hwrt->fw_obj->gem);
+
+			err = drm_exec_prepare_obj(exec, obj, job_data[i].hwrt_fences);
 			if (err)
 				return err;
 		}
@@ -637,13 +696,27 @@ get_last_queued_job_scheduled_fence(struct pvr_queue *queue,
 static int
 pvr_jobs_link_geom_frag(struct pvr_job_data *job_data, u32 *job_count)
 {
-	for (u32 i = 0; i < *job_count - 1; i++) {
+	for (u32 i = 0; i < *job_count; i++) {
 		struct pvr_job *geom_job = job_data[i].job;
-		struct pvr_job *frag_job = job_data[i + 1].job;
+		struct pvr_job *frag_job;
 		struct pvr_queue *frag_queue;
 		struct dma_fence *f;
 
-		if (!can_combine_jobs(job_data[i].job, job_data[i + 1].job))
+		/* A paired PR was consumed with its TA on the previous iteration.
+		 * A standalone ABI-41 PR has no FENCE_PR UFO and cannot release
+		 * a TA that is stalled waiting for a partial render.
+		 */
+		if (IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) &&
+		    geom_job->pvr_dev->laguna &&
+		    geom_job->fw_ccb_cmd_type == ROGUE_FWIF_CCB_CMD_TYPE_FRAG_PR) {
+			*job_count = i;
+			return -EINVAL;
+		}
+
+		if (i == *job_count - 1)
+			break;
+		frag_job = job_data[i + 1].job;
+		if (!can_combine_jobs(geom_job, frag_job))
 			continue;
 
 		/* The fragment job will be submitted by the geometry queue. We
@@ -662,6 +735,19 @@ pvr_jobs_link_geom_frag(struct pvr_job_data *job_data, u32 *job_count)
 				return err;
 			}
 		}
+
+		i++;
+	}
+
+	/* Install pair references only after all fallible dependency additions.
+	 * An aborted batch never reaches the scheduler's paired-job cleanup.
+	 */
+	for (u32 i = 0; i < *job_count - 1; i++) {
+		struct pvr_job *geom_job = job_data[i].job;
+		struct pvr_job *frag_job = job_data[i + 1].job;
+
+		if (!can_combine_jobs(geom_job, frag_job))
+			continue;
 
 		/* The KCCB slot will be reserved by the geometry job, so we can
 		 * drop the KCCB fence on the fragment job.
@@ -748,12 +834,16 @@ pvr_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
 
 	xa_init_flags(&signal_array, XA_FLAGS_ALLOC);
 
-	err = prepare_job_syncs_for_each(pvr_file, job_data, &args->jobs.count,
-					 &signal_array);
+	err = index_job_hwrts(job_data, args->jobs.count);
 	if (err)
 		goto out_exec_fini;
 
 	err = prepare_job_resvs_for_each(&exec, job_data, args->jobs.count);
+	if (err)
+		goto out_exec_fini;
+
+	err = prepare_job_syncs_for_each(pvr_file, job_data, &args->jobs.count,
+					 &signal_array);
 	if (err)
 		goto out_exec_fini;
 
