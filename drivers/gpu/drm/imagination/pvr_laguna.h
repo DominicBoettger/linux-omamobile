@@ -291,7 +291,7 @@ void pvr_laguna_schedule_restart(struct pvr_device *pvr_dev);
 void pvr_laguna_dump_fw_state(struct pvr_device *pvr_dev, const char *reason);
 u32 pvr_laguna_translate_cccb_cmd_type(u32 rogue_cmd_type);
 u32 pvr_laguna_kccb_used_slot_count_locked(struct pvr_device *pvr_dev);
-void pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
+int pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 					       struct rogue_fwif_kccb_cmd *cmd,
 					       u32 *kccb_slot);
 bool pvr_laguna_kccb_is_idle(struct pvr_device *pvr_dev);

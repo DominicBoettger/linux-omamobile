@@ -647,7 +647,7 @@ pvr_queue_prepare_job(struct drm_sched_job *sched_job,
  * pvr_queue_update_active_state_locked() - Update the queue active state.
  * @queue: Queue to update the state on.
  *
- * Locked version of pvr_queue_update_active_state(). Must be called with
+ * Must be called with
  * pvr_device::queue::lock held.
  */
 static void pvr_queue_update_active_state_locked(struct pvr_queue *queue)
@@ -667,28 +667,6 @@ static void pvr_queue_update_active_state_locked(struct pvr_queue *queue)
 		list_move_tail(&queue->node, &pvr_dev->queues.idle);
 	else
 		list_move_tail(&queue->node, &pvr_dev->queues.active);
-}
-
-/**
- * pvr_queue_update_active_state() - Update the queue active state.
- * @queue: Queue to update the state on.
- *
- * Active state is based on the in_flight_job_count value.
- *
- * Updating the active state implies moving the queue in or out of the
- * active queue list, which also defines whether the queue is checked
- * or not when a FW event is received.
- *
- * This function should be called any time a job is submitted or it done
- * fence is signaled.
- */
-static void pvr_queue_update_active_state(struct pvr_queue *queue)
-{
-	struct pvr_device *pvr_dev = queue->ctx->pvr_dev;
-
-	mutex_lock(&pvr_dev->queues.lock);
-	pvr_queue_update_active_state_locked(queue);
-	mutex_unlock(&pvr_dev->queues.lock);
 }
 
 static void pvr_queue_write_job_update(struct pvr_queue *queue, struct pvr_job *job)
@@ -715,13 +693,6 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 	struct dma_fence *fence;
 	unsigned long index;
 	u32 ufo_count = 0;
-
-	/* We need to add the queue to the active list before updating the CCCB,
-	 * otherwise we might miss the FW event informing us that something
-	 * happened on this queue.
-	 */
-	atomic_add(job->group_full ? 2 : 1, &queue->in_flight_job_count);
-	pvr_queue_update_active_state(queue);
 
 	if (cccb->laguna)
 		pvr_cccb_begin_cmdseq(cccb, job->cccb_bytes);
@@ -806,7 +777,7 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
  */
 static bool pvr_queue_complete_job(struct pvr_queue *queue, struct pvr_job *job, u32 seqno)
 {
-	if ((s32)(seqno - lower_32_bits(job->done_fence->seqno)) < 0)
+	if (!job->fw_published || (s32)(seqno - lower_32_bits(job->done_fence->seqno)) < 0)
 		return false;
 
 	if (!dma_fence_is_signaled(job->done_fence)) {
@@ -832,6 +803,62 @@ static void pvr_laguna_check_paired_completion(struct pvr_job *job)
 		pvr_queue_update_active_state_locked(queue);
 	}
 	mutex_unlock(&dev->queues.lock);
+}
+
+/*
+ * The client woff is private to the queue writer until the KCCB kick
+ * publishes it. A rejected kick can therefore discard the entire group,
+ * including wrap padding. G waits for the preceding fragment's scheduled
+ * fence (signaled after run_job returns). The paired fragment in turn waits
+ * for G.scheduled and blocks later writes from its entity until then.
+ */
+static int pvr_queue_publish_jobs(struct pvr_job *job)
+{
+	struct pvr_device *dev = job->pvr_dev;
+	struct pvr_queue *queue = container_of(job->base.sched, struct pvr_queue, scheduler);
+	struct pvr_job *frag = job->paired_job;
+	struct pvr_queue *frag_queue = frag ? job->ctx->queues.fragment : NULL;
+	u32 saved_woff = queue->cccb.write_offset;
+	u32 saved_frag_woff = frag ? frag_queue->cccb.write_offset : 0;
+	u32 ctx_addr = pvr_context_get_fw_addr(job->ctx);
+	int err;
+
+	pvr_queue_submit_job_to_cccb(job);
+	if (frag)
+		pvr_queue_submit_job_to_cccb(frag);
+
+	/* An IRQ may arrive as soon as the doorbell is written. Pair the
+	 * publication with active-list insertion before it can inspect jobs.
+	 */
+	mutex_lock(&dev->queues.lock);
+	if (frag)
+		err = pvr_cccb_send_kccb_combined_kick(dev, &queue->cccb, &frag_queue->cccb,
+						       ctx_addr + queue->ctx_offset,
+						       ctx_addr + frag_queue->ctx_offset,
+						       job->hwrt, !frag->group_full &&
+						       frag->fw_ccb_cmd_type ==
+						       ROGUE_FWIF_CCB_CMD_TYPE_FRAG_PR);
+	else
+		err = pvr_cccb_send_kccb_kick(dev, &queue->cccb, ctx_addr + queue->ctx_offset,
+					      job->hwrt);
+	if (err) {
+		queue->cccb.write_offset = saved_woff;
+		if (frag)
+			frag_queue->cccb.write_offset = saved_frag_woff;
+	} else {
+		job->fw_published = true;
+		atomic_inc(&queue->in_flight_job_count);
+		pvr_queue_update_active_state_locked(queue);
+		if (frag) {
+			frag->fw_published = true;
+			if (frag->group_full)
+				frag->group_full->fw_published = true;
+			atomic_add(frag->group_full ? 2 : 1, &frag_queue->in_flight_job_count);
+			pvr_queue_update_active_state_locked(frag_queue);
+		}
+	}
+	mutex_unlock(&dev->queues.lock);
+	return err;
 }
 
 /**
@@ -897,47 +924,30 @@ static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
 	pvr_kccb_fence_put(job->kccb_fence);
 	job->kccb_fence = NULL;
 
-	/* Submit our job to the CCCB */
-	pvr_queue_submit_job_to_cccb(job);
+	err = pvr_queue_publish_jobs(job);
+	if (err) {
+		pvr_job_release_pm_ref(job);
+		if (job->paired_job) {
+			pvr_job_release_pm_ref(job->paired_job);
+			if (job->paired_job->group_full)
+				pvr_job_release_pm_ref(job->paired_job->group_full);
+		}
+		goto err_companions;
+	}
 
+	trace_pvr_job_submit_fw(job);
 	if (job->paired_job) {
-		struct pvr_job *geom_job = job;
-		struct pvr_job *frag_job = job->paired_job;
-		struct pvr_queue *geom_queue = job->ctx->queues.geometry;
-		struct pvr_queue *frag_queue = job->ctx->queues.fragment;
+		struct pvr_job *full = job->paired_job->group_full;
 
-		/* Submit the fragment job along the geometry job and send a combined kick. */
-		pvr_queue_submit_job_to_cccb(frag_job);
-		pvr_cccb_send_kccb_combined_kick(pvr_dev,
-						 &geom_queue->cccb, &frag_queue->cccb,
-						 pvr_context_get_fw_addr(geom_job->ctx) +
-						 geom_queue->ctx_offset,
-						 pvr_context_get_fw_addr(frag_job->ctx) +
-						 frag_queue->ctx_offset,
-						 job->hwrt,
-						 !frag_job->group_full && frag_job->fw_ccb_cmd_type ==
-						 ROGUE_FWIF_CCB_CMD_TYPE_FRAG_PR);
-
-		trace_pvr_job_submit_fw(geom_job);
-		trace_pvr_job_submit_fw(frag_job);
-		if (frag_job->group_full) {
+		trace_pvr_job_submit_fw(job->paired_job);
+		if (full) {
 			struct pvr_context *ctx = job->ctx;
-			struct dma_fence *scheduled = &frag_job->group_full->base.s_fence->scheduled;
 
 			dma_fence_put(ctx->last_group_scheduled);
-			ctx->last_group_scheduled = dma_fence_get(scheduled);
+			ctx->last_group_scheduled = dma_fence_get(&full->base.s_fence->scheduled);
 			WRITE_ONCE(job->group_submitted, true);
-			trace_pvr_job_submit_fw(frag_job->group_full);
+			trace_pvr_job_submit_fw(full);
 		}
-	} else {
-		struct pvr_queue *queue = container_of(job->base.sched,
-						       struct pvr_queue, scheduler);
-
-		pvr_cccb_send_kccb_kick(pvr_dev, &queue->cccb,
-					pvr_context_get_fw_addr(job->ctx) + queue->ctx_offset,
-					job->hwrt);
-
-		trace_pvr_job_submit_fw(job);
 	}
 
 	return dma_fence_get(job->done_fence);
@@ -945,6 +955,7 @@ static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
 err_cancel_slot:
 	pvr_kccb_cancel_job_slot(pvr_dev, job->kccb_fence);
 	job->kccb_fence = NULL;
+err_companions:
 	if (job->paired_job) {
 		/* The paired scheduler takes this fence as its parent. There
 		 * will be no fragment interrupt for an unsubmitted kick.
@@ -1147,6 +1158,8 @@ pvr_queue_signal_done_fences(struct pvr_queue *queue)
 	spin_lock(&queue->scheduler.job_list_lock);
 	cur_seqno = READ_ONCE(*queue->timeline_ufo.value);
 	list_for_each_entry_safe(job, tmp_job, &queue->scheduler.pending_list, base.list) {
+		if (!job->fw_published)
+			continue;
 		if (!pvr_queue_complete_job(queue, job, cur_seqno))
 			break;
 	}

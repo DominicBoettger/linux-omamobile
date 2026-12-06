@@ -1812,9 +1812,6 @@ static int pvr_laguna_translate_kccb_cmd(const struct rogue_fwif_kccb_cmd *in,
 	}
 }
 
-/* A NULL payload completes an unsupported command locally for legacy
- * callers waiting on a return slot.
- */
 static bool pvr_laguna_send_reserved(struct pvr_device *pvr_dev,
 				     const struct pvr_laguna_fwif_kccb_cmd *fw_cmd,
 				     u32 *kccb_slot)
@@ -1824,16 +1821,14 @@ static bool pvr_laguna_send_reserved(struct pvr_device *pvr_dev,
 	u32 old_woff, new_woff, rd_offset;
 	bool sent = false;
 
-	WARN_ON(pvr_dev->lost);
-
 	mutex_lock(&pvr_dev->kccb.ccb.lock);
 
 	if (WARN_ON(!pvr_dev->kccb.reserved_count))
 		goto out_unlock;
 
-	if (!laguna || READ_ONCE(laguna->fw_wedged) ||
+	if (!pvr_laguna_kccb_ready(pvr_dev) ||
 	    !laguna->kccb_ctl || !laguna->kccb || !laguna->kccb_rtn) {
-		pvr_dev->kccb.reserved_count--;
+		pvr_kccb_release_slot_locked(pvr_dev);
 		goto out_unlock;
 	}
 
@@ -1845,26 +1840,14 @@ static bool pvr_laguna_send_reserved(struct pvr_device *pvr_dev,
 		drm_err_once(from_pvr_device(pvr_dev),
 			     "Corrupt Laguna KCCB indices on send (rd=%u, wr=%u)\n",
 			     rd_offset, old_woff);
-		if (kccb_slot)
-			*kccb_slot = 0;
-		pvr_dev->kccb.reserved_count--;
+		pvr_kccb_release_slot_locked(pvr_dev);
 		goto out_unlock;
 	}
 
 	new_woff = (old_woff + 1U) & (PVR_LAGUNA_KCCB_NUMCMDS - 1U);
 
 	if (WARN_ON(rd_offset == new_woff)) {
-		pvr_dev->kccb.reserved_count--;
-		goto out_unlock;
-	}
-
-	if (!fw_cmd) {
-		if (kccb_slot) {
-			*kccb_slot = old_woff;
-			WRITE_ONCE(laguna->kccb_rtn[old_woff],
-				   PVR_LAGUNA_KCCB_RTN_CMD_EXECUTED);
-		}
-		pvr_dev->kccb.reserved_count--;
+		pvr_kccb_release_slot_locked(pvr_dev);
 		goto out_unlock;
 	}
 
@@ -1890,18 +1873,22 @@ out_unlock:
 	return sent;
 }
 
-void pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
+int pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 					       struct rogue_fwif_kccb_cmd *cmd,
 					       u32 *kccb_slot)
 {
 	struct pvr_laguna_fwif_kccb_cmd fw_cmd;
 	int err = pvr_laguna_translate_kccb_cmd(cmd, &fw_cmd);
 
-	if (err)
+	if (err) {
 		drm_warn_once(from_pvr_device(pvr_dev),
 			      "Unsupported Laguna KCCB cmd_type=%#x (err=%d)\n",
 			      cmd->cmd_type, err);
-	pvr_laguna_send_reserved(pvr_dev, err ? NULL : &fw_cmd, kccb_slot);
+		pvr_kccb_release_slot(pvr_dev);
+		return err;
+	}
+
+	return pvr_laguna_send_reserved(pvr_dev, &fw_cmd, kccb_slot) ? 0 : -EIO;
 }
 
 static bool pvr_laguna_reset_reason_is_guilty(u32 reason)
