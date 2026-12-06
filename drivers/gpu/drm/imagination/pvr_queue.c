@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright (c) 2023 Imagination Technologies Ltd. */
 
+#include <drm/drm_drv.h>
 #include <drm/drm_managed.h>
 #include <drm/gpu_scheduler.h>
 #include <linux/overflow.h>
@@ -609,6 +610,7 @@ pvr_queue_prepare_job(struct drm_sched_job *sched_job,
 	struct pvr_job *job = container_of(sched_job, struct pvr_job, base);
 	struct pvr_queue *queue = container_of(s_entity, struct pvr_queue, entity);
 	struct dma_fence *internal_dep = NULL;
+	int idx;
 
 	if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT && job->paired_job) {
 		if (uses_laguna_abi41(&queue->cccb)) {
@@ -629,6 +631,11 @@ pvr_queue_prepare_job(struct drm_sched_job *sched_job,
 	/* CCCB fence is used to make sure we have enough space in the CCCB to
 	 * submit our commands.
 	 */
+	/* Unplug drains prepare as well as run_job: no new waiter can be
+	 * installed after the disconnect sweep, and no ring is read after fini.
+	 */
+	if (job->pvr_dev->laguna && !drm_dev_enter(from_pvr_device(job->pvr_dev), &idx))
+		return NULL;
 	internal_dep = pvr_queue_get_job_cccb_fence(queue, job);
 
 	if (!internal_dep)
@@ -640,6 +647,8 @@ pvr_queue_prepare_job(struct drm_sched_job *sched_job,
 	if (!internal_dep && job->kccb_fence)
 		internal_dep = pvr_kccb_reserve_slot(job->pvr_dev, job->kccb_fence);
 
+	if (job->pvr_dev->laguna)
+		drm_dev_exit(idx);
 	return internal_dep;
 }
 
@@ -871,13 +880,13 @@ static int pvr_queue_publish_jobs(struct pvr_job *job)
 }
 
 /**
- * pvr_queue_run_job() - Submit a job to the FW.
+ * pvr_queue_submit_job() - Submit a job to the FW.
  * @sched_job: The job to submit.
  *
  * This function is called when all non-native dependencies have been met and
  * when the commands resulting from this job are guaranteed to fit in the CCCB.
  */
-static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
+static struct dma_fence *pvr_queue_submit_job(struct drm_sched_job *sched_job)
 {
 	struct pvr_job *job = container_of(sched_job, struct pvr_job, base);
 	struct pvr_device *pvr_dev = job->pvr_dev;
@@ -981,6 +990,81 @@ err_companions:
 	return ERR_PTR(err);
 }
 
+static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
+{
+	struct pvr_job *job = container_of(sched_job, struct pvr_job, base);
+	struct pvr_device *dev = job->pvr_dev;
+	struct dma_fence *f;
+	int idx;
+
+	if (!dev->laguna)
+		return pvr_queue_submit_job(sched_job);
+	if (drm_dev_enter(from_pvr_device(dev), &idx)) {
+		f = pvr_queue_submit_job(sched_job);
+		drm_dev_exit(idx);
+		return f;
+	}
+
+	/* A combined kick may already own the companion's PM reference
+	 * and in-flight count. Its IRQ or timeout still owns completion.
+	 */
+	if (job->fw_published)
+		return dma_fence_get(job->done_fence);
+	pvr_kccb_cancel_job_slot(dev, job->kccb_fence);
+	job->kccb_fence = NULL;
+	return ERR_PTR(-ENODEV);
+}
+
+/* Return the CCCB waiter's reference to be put outside queues.lock. */
+static struct pvr_job *pvr_queue_disconnect_waiter(struct pvr_queue *queue)
+{
+	struct pvr_job *job;
+
+	mutex_lock(&queue->cccb_fence_ctx.job_lock);
+	job = queue->cccb_fence_ctx.job;
+	if (job) {
+		queue->cccb_fence_ctx.job = NULL;
+		dma_fence_set_error(job->cccb_fence, -ENODEV);
+		dma_fence_signal(job->cccb_fence);
+		pvr_queue_fence_put(job->cccb_fence);
+		job->cccb_fence = NULL;
+	}
+	mutex_unlock(&queue->cccb_fence_ctx.job_lock);
+	return job;
+}
+
+static void pvr_queue_disconnect_list(struct list_head *queues, struct list_head *cancelled)
+{
+	struct pvr_queue *queue;
+
+	list_for_each_entry(queue, queues, node) {
+		struct pvr_job *job = pvr_queue_disconnect_waiter(queue);
+
+		/* The waiter reference prevents final put from using retire_node. */
+		if (job)
+			list_add_tail(&job->retire_node, cancelled);
+	}
+}
+
+void pvr_queue_device_unplug(struct pvr_device *dev)
+{
+	struct pvr_job *job, *next;
+	LIST_HEAD(cancelled);
+
+	drm_dev_unplug(from_pvr_device(dev));
+	pvr_kccb_disconnect_waiters(dev);
+
+	mutex_lock(&dev->queues.lock);
+	pvr_queue_disconnect_list(&dev->queues.active, &cancelled);
+	pvr_queue_disconnect_list(&dev->queues.idle, &cancelled);
+	mutex_unlock(&dev->queues.lock);
+
+	list_for_each_entry_safe(job, next, &cancelled, retire_node) {
+		list_del_init(&job->retire_node);
+		pvr_job_put(job);
+	}
+}
+
 static void pvr_queue_stop(struct pvr_queue *queue, struct pvr_job *bad_job)
 {
 	drm_sched_stop(&queue->scheduler, bad_job ? &bad_job->base : NULL);
@@ -1068,7 +1152,12 @@ pvr_queue_timedout_job(struct drm_sched_job *s_job)
 	drm_sched_stop(sched, s_job);
 
 	if (pvr_dev->laguna) {
-		pvr_laguna_dump_fw_state(pvr_dev, "job-timeout");
+		int idx;
+
+		if (drm_dev_enter(from_pvr_device(pvr_dev), &idx)) {
+			pvr_laguna_dump_fw_state(pvr_dev, "job-timeout");
+			drm_dev_exit(idx);
+		}
 		atomic_set(&queue->ctx->faulty, 1);
 		mutex_lock(&pvr_dev->queues.lock);
 		pvr_queue_force_timeline_locked(queue);
@@ -1078,19 +1167,28 @@ pvr_queue_timedout_job(struct drm_sched_job *s_job)
 			if (!dma_fence_is_signaled(job->done_fence)) {
 				dma_fence_set_error(job->done_fence, -ETIMEDOUT);
 				dma_fence_signal(job->done_fence);
-				pvr_job_release_pm_ref(job);
-				atomic_dec(&queue->in_flight_job_count);
+				if (job->fw_published) {
+					pvr_job_release_pm_ref(job);
+					atomic_dec(&queue->in_flight_job_count);
+				}
 			}
 			job->base.s_fence->parent = dma_fence_get(job->done_fence);
 		}
 
 		mutex_lock(&pvr_dev->queues.lock);
 		list_move_tail(&queue->node, &pvr_dev->queues.idle);
+		/* The queue was invisible to the unplug sweep during TDR. */
+		job = drm_dev_is_unplugged(from_pvr_device(pvr_dev)) ?
+			pvr_queue_disconnect_waiter(queue) : NULL;
 		mutex_unlock(&pvr_dev->queues.lock);
+		pvr_job_put(job);
 
 		drm_sched_start(sched, 0);
-		if (pvr_laguna_needs_reset(pvr_dev))
-			pvr_laguna_schedule_restart(pvr_dev);
+		if (drm_dev_enter(from_pvr_device(pvr_dev), &idx)) {
+			if (pvr_laguna_needs_reset(pvr_dev))
+				pvr_laguna_schedule_restart(pvr_dev);
+			drm_dev_exit(idx);
+		}
 		return DRM_GPU_SCHED_STAT_RESET;
 	}
 
