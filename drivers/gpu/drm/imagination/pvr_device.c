@@ -910,6 +910,10 @@ bool
 pvr_device_has_uapi_quirk(struct pvr_device *pvr_dev, u32 quirk)
 {
 	switch (quirk) {
+	case PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS:
+		return IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) &&
+		       pvr_dev->laguna &&
+		       pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id) == PVR_VOLCANIC_DXT_48_1536_BVNC;
 	case 47217:
 		return PVR_HAS_QUIRK(pvr_dev, 47217);
 	case 48545:
