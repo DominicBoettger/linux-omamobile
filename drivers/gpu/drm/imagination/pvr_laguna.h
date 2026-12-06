@@ -28,7 +28,7 @@
 
 /* Private kernel/Mesa stream contracts for Laguna ABI 41. */
 #define PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS 0x4c474131U
-/* LGA2 remains unadvertised pending verification of partial renders. */
+/* Optional linear D24S8 stream for testing stencil preservation across PR. */
 #define PVR_LAGUNA_QUIRK_D24S8 0x4c474132U
 
 /* A mapping or a page catalogue whose backing must survive an invalidate. */

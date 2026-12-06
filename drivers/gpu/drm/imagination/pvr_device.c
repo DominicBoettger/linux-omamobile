@@ -527,6 +527,11 @@ module_param(laguna_color_render, bool, 0444);
 MODULE_PARM_DESC(laguna_color_render,
 		 "Enable experimental single-kick color rendering on Rango FW ABI 41");
 
+static bool laguna_test_d24s8;
+module_param(laguna_test_d24s8, bool, 0444);
+MODULE_PARM_DESC(laguna_test_d24s8,
+		 "Allow the linear D24S8 fragment extension during Rango stencil diagnostics");
+
 static bool pvr_exp_hw_support;
 module_param_named(exp_hw_support, pvr_exp_hw_support, bool, 0600);
 MODULE_PARM_DESC(exp_hw_support, "Bypass runtime checks for fully supported GPU cores. WARNING: enabling this option may result in a buggy, insecure, or otherwise unusable driver.");
@@ -915,6 +920,10 @@ bool
 pvr_device_has_uapi_quirk(struct pvr_device *pvr_dev, u32 quirk)
 {
 	switch (quirk) {
+	case PVR_LAGUNA_QUIRK_D24S8:
+		if (!laguna_test_d24s8)
+			return false;
+		fallthrough;
 	case PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS:
 		return IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) &&
 		       laguna_color_render && pvr_dev->laguna &&
