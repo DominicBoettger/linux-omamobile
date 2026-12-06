@@ -469,6 +469,7 @@ pvr_dev_query_quirks_get(struct pvr_device *pvr_dev,
 		62269,
 	};
 	static const u32 umd_quirks[] = {
+		PVR_LAGUNA_QUIRK_D24S8,
 		48545,
 		51764,
 		65104,
