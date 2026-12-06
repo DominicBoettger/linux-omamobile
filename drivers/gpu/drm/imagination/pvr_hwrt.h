@@ -12,6 +12,7 @@
 #include <uapi/drm/pvr_drm.h>
 
 #include "pvr_device.h"
+#include "pvr_vm.h"
 #include "pvr_rogue_fwif_shared.h"
 
 /* Forward declaration from pvr_free_list.h. */
@@ -29,6 +30,13 @@ struct pvr_hwrt_data {
 
 	/** @data: Local copy of FW-side structure. */
 	struct rogue_fwif_hwrtdata data;
+
+	/** @pm_state: Protected Volcanic PM render-state slice. */
+	struct pvr_pm_range pm_state;
+	/** @mlist: PM translation tables used by this slice. */
+	struct pvr_pm_range mlist;
+	/** @pm_state_cpu: CPU view used to seed the state on create and hard reset. */
+	struct pvr_laguna_pm_render_state *pm_state_cpu;
 
 	/** @freelist_node: List node connecting this HWRT to the local freelist. */
 	struct list_head freelist_node;

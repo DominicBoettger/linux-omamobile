@@ -499,7 +499,8 @@ create_job(struct pvr_device *pvr_dev,
 	if (args->hwrt.set_handle) {
 		job->hwrt = pvr_hwrt_data_lookup(pvr_file, args->hwrt.set_handle,
 						 args->hwrt.data_index);
-		if (!job->hwrt) {
+		if (!job->hwrt || (pvr_dev->laguna &&
+				   job->ctx->vm_ctx != job->hwrt->pm_state.vm_ctx)) {
 			err = -EINVAL;
 			goto err_put_job;
 		}
