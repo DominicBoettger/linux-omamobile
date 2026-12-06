@@ -60,6 +60,7 @@ int pvr_cccb_init(struct pvr_device *pvr_dev, struct pvr_cccb *cccb,
 		  u32 size_log2, const char *name);
 void pvr_cccb_fini(struct pvr_cccb *cccb);
 
+void pvr_cccb_begin_cmdseq(struct pvr_cccb *cccb, u32 bytes);
 void pvr_cccb_write_command_with_header(struct pvr_cccb *pvr_cccb,
 					u32 cmd_type, u32 cmd_size, void *cmd_data,
 					u32 ext_job_ref, u32 int_job_ref);
