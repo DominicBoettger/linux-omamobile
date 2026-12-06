@@ -89,6 +89,7 @@ struct dc9x00_pipe {
 	s64 previous_te_ns; /* Protected by intr_lock. */
 	atomic64_t watchdog_fires;
 	atomic64_t watchdog_latched_starts;
+	atomic64_t failed_flip_events;
 	bool active;
 	bool frame_pending;
 	bool underrun_enabled;
@@ -244,8 +245,15 @@ static void dc9x00_complete_pending_event_locked(struct dc9x00_pipe *pipe, int e
 	pipe->pending_event = NULL;
 	if (ev) {
 		spin_lock(&priv->drm.event_lock);
-		if (error && ev->base.fence)
-			dma_fence_set_error(ev->base.fence, error);
+		if (error) {
+			/* DRM sends the page-flip event even on error. With no
+			 * out-fence, userspace sees an ordinary vblank sequence.
+			 */
+			if (ev->base.file_priv)
+				atomic64_inc(&pipe->failed_flip_events);
+			if (ev->base.fence)
+				dma_fence_set_error(ev->base.fence, error);
+		}
 		drm_crtc_send_vblank_event(&pipe->crtc, ev);
 		spin_unlock(&priv->drm.event_lock);
 	}
@@ -1721,8 +1729,25 @@ static ssize_t te_counts_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(te_counts);
 
+/* Failed page-flip notifications queued to userspace, in pipe order. */
+static ssize_t flip_error_counts_show(struct device *dev, struct device_attribute *attr,
+				      char *buf)
+{
+	struct dc9x00_drm *priv = dev_get_drvdata(dev);
+	ssize_t len = 0;
+	unsigned int i;
+
+	for (i = 0; i < priv->num_pipes; i++)
+		len += sysfs_emit_at(buf, len, "%s%lld", i ? " " : "",
+				     atomic64_read(&priv->pipes[i].failed_flip_events));
+
+	return len + sysfs_emit_at(buf, len, "\n");
+}
+static DEVICE_ATTR_RO(flip_error_counts);
+
 static struct attribute *dc9x00_attrs[] = {
 	&dev_attr_te_counts.attr,
+	&dev_attr_flip_error_counts.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(dc9x00);
