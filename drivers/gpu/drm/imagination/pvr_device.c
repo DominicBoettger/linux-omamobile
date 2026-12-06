@@ -780,10 +780,13 @@ err_vm_ctx_put:
 static void
 pvr_device_gpu_fini(struct pvr_device *pvr_dev)
 {
-	if (pvr_dev->laguna)
+	if (pvr_dev->laguna) {
 		pvr_laguna_fw_fini(pvr_dev);
-	else
+		if (pvr_laguna_is_wedged(pvr_dev))
+			return;
+	} else {
 		pvr_fw_fini(pvr_dev);
+	}
 
 	if (pvr_dev->fw_dev.processor_type != PVR_FW_PROCESSOR_TYPE_MIPS) {
 		WARN_ON(!pvr_vm_context_put(pvr_dev->kernel_vm_ctx));

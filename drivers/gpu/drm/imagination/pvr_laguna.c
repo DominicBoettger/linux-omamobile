@@ -539,7 +539,7 @@ static void pvr_laguna_tz_release(void *data)
 	/* The secure TA may still own the running firmware after an
 	 * unconfirmed STOP. Keep its channel and callback storage together.
 	 */
-	if (!laguna->bind_retained)
+	if (!READ_ONCE(laguna->fw_wedged))
 		pvr_laguna_tz_close(&laguna->tz);
 }
 
@@ -1106,6 +1106,22 @@ static int pvr_laguna_fw_auth(struct pvr_device *pvr_dev)
 	return pvr_laguna_trusty_send_fw(pvr_dev);
 }
 
+/*
+ * START and STOP errors both leave the secure processor's state unknown.
+ * The PM domain and system sleep callbacks outlive an explicit unbind in
+ * that case. Their storage and the Trusty channel belong to the DRM device.
+ */
+static void pvr_laguna_mark_wedged(struct pvr_device *pvr_dev)
+{
+	struct pvr_laguna_data *laguna = pvr_dev->laguna;
+
+	if (xchg(&laguna->fw_wedged, true))
+		return;
+
+	drm_dev_get(from_pvr_device(pvr_dev));
+	WRITE_ONCE(laguna->fw_kccb_ready, false);
+}
+
 int pvr_laguna_fw_start(struct pvr_device *pvr_dev)
 {
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
@@ -1123,8 +1139,12 @@ int pvr_laguna_fw_start(struct pvr_device *pvr_dev)
 
 	err = pvr_laguna_smc_gpu_control(pvr_dev,
 					 PVR_LAGUNA_OEM_GPU_CONTROL_START);
-	if (err)
+	if (err) {
+		pvr_laguna_mark_wedged(pvr_dev);
+		drm_err(from_pvr_device(pvr_dev),
+			"TF-A START unconfirmed (%d); retaining GPU power until reboot\n", err);
 		return err;
+	}
 
 	if (!READ_ONCE(laguna->fw_running))
 		drm_info(from_pvr_device(pvr_dev),
@@ -3079,13 +3099,13 @@ int pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev)
 	return 0;
 }
 
-int pvr_laguna_wait_pow_off(struct pvr_device *pvr_dev)
+static int pvr_laguna_wait_pow_off(struct pvr_device *pvr_dev)
 {
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
 	ktime_t deadline;
 
 	if (!laguna || !laguna->fwif_sysdata)
-		return 0;
+		return -ENODEV;
 
 	deadline = ktime_add_us(ktime_get(), PVR_LAGUNA_FW_POW_OFF_TIMEOUT_US);
 	while (ktime_before(ktime_get(), deadline)) {
@@ -3139,36 +3159,42 @@ int pvr_laguna_fw_wait_boot(struct pvr_device *pvr_dev)
 int pvr_laguna_fw_stop(struct pvr_device *pvr_dev)
 {
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
+	int quiesce = 0;
 	int err;
 
 	if (!laguna)
 		return 0;
-
 	if (READ_ONCE(laguna->fw_wedged))
 		return -EIO;
-
 	if (!READ_ONCE(laguna->fw_running))
 		return 0;
 
-	WRITE_ONCE(laguna->fw_kccb_ready, false);
+	/*
+	 * After admission, stopping the RISC-V alone does not establish
+	 * that the data masters have stopped using client memory. Obtain the
+	 * firmware power acknowledgement and the POW_OFF state first. Both
+	 * are polled in shared memory, including when reset masks the IRQ.
+	 * Cold rollback precedes all client commands.
+	 */
+	if (READ_ONCE(laguna->bind_admitted)) {
+		if (!pvr_laguna_kccb_ready(pvr_dev) || !pvr_dev->fw_dev.power_sync)
+			quiesce = -ENODEV;
+		else
+			quiesce = pvr_power_request_pwr_off(pvr_dev);
+		if (!quiesce)
+			quiesce = pvr_laguna_wait_pow_off(pvr_dev);
+	}
 
-	err = pvr_laguna_smc_gpu_control(pvr_dev,
-					 PVR_LAGUNA_OEM_GPU_CONTROL_STOP);
-	if (err) {
-		/*
-		 * Fail closed: never power-off sswrp_gpu or issue a subsequent
-		 * TF-A START when EL3 could not quiesce the RISC-V core, which
-		 * triggers a TZ/GDMC access_control (1:c004) warm reset. Defer
-		 * drm_dev_unplug() to restart_work to avoid SRCU deadlock when
-		 * called under drm_dev_enter() from pm_runtime suspend/resume.
-		 */
-		WRITE_ONCE(laguna->fw_wedged, true);
+	WRITE_ONCE(laguna->fw_kccb_ready, false);
+	err = pvr_laguna_smc_gpu_control(pvr_dev, PVR_LAGUNA_OEM_GPU_CONTROL_STOP);
+	if (err || quiesce) {
+		pvr_laguna_mark_wedged(pvr_dev);
 		drm_err(from_pvr_device(pvr_dev),
-			"TF-A STOP failed (%d); latching Laguna GPU wedged to prevent access_control reset\n",
-			err);
+			"Laguna shutdown unconfirmed (POW_OFF=%d STOP=%d); retaining GPU until reboot\n",
+			quiesce, err);
 		if (pvr_dev->sched_wq && READ_ONCE(pvr_dev->fw_dev.initialised))
 			queue_work(pvr_dev->sched_wq, &laguna->restart_work);
-		return err;
+		return err ?: quiesce;
 	}
 
 	WRITE_ONCE(laguna->fw_running, false);
@@ -3250,18 +3276,28 @@ static int pvr_laguna_read_opp_info(struct pvr_device *pvr_dev)
 
 /*
  * The platform bus can detach its primary domain after unbind. Keep a
- * separate genpd consumer through cold admission, including DRM registration.
+ * separate genpd consumer for the lifetime of the binding.
  * Its notifiers do not reference the platform device's devres.
  */
 static int pvr_laguna_bind_pd_notify(struct notifier_block *nb,
 				      unsigned long event, void *data)
 {
-	return event == GENPD_NOTIFY_PRE_OFF ? notifier_from_errno(-EBUSY) : NOTIFY_DONE;
+	struct pvr_laguna_data *laguna = container_of(nb, struct pvr_laguna_data, bind_pd_nb);
+
+	if (event == GENPD_NOTIFY_PRE_OFF &&
+	    (!READ_ONCE(laguna->bind_admitted) || READ_ONCE(laguna->fw_wedged)))
+		return notifier_from_errno(-EBUSY);
+	return NOTIFY_DONE;
 }
 
 static int pvr_laguna_bind_sleep_notify(struct notifier_block *nb,
 					 unsigned long event, void *data)
 {
+	struct pvr_laguna_data *laguna = container_of(nb, struct pvr_laguna_data, bind_sleep_nb);
+
+	if (READ_ONCE(laguna->bind_admitted) && !READ_ONCE(laguna->fw_wedged))
+		return NOTIFY_DONE;
+
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
@@ -3276,7 +3312,7 @@ static void pvr_laguna_bind_guard_put(void *data)
 {
 	struct pvr_laguna_data *laguna = data;
 
-	if (laguna->bind_retained)
+	if (READ_ONCE(laguna->fw_wedged))
 		return;
 
 	unregister_pm_notifier(&laguna->bind_sleep_nb);
@@ -3331,9 +3367,7 @@ static void pvr_laguna_bind_retain(struct pvr_device *pvr_dev)
 	/* The caller still owns the probe PM ref. The RISC-V may still
 	 * access the kernel VM and FWIF objects even after a manual unbind.
 	 */
-	drm_dev_get(drm_dev);
-	WRITE_ONCE(laguna->fw_kccb_ready, false);
-	WRITE_ONCE(laguna->fw_wedged, true);
+	pvr_laguna_mark_wedged(pvr_dev);
 	laguna->bind_retained = true;
 	drm_err(drm_dev, "Laguna boot quiescence unconfirmed; retaining GPU memory and power until reboot\n");
 }
@@ -3473,7 +3507,8 @@ void pvr_laguna_fw_fini(struct pvr_device *pvr_dev)
 
 	disable_delayed_work_sync(&laguna->freelist_work);
 	cancel_work_sync(&laguna->restart_work);
-	pvr_laguna_fw_stop(pvr_dev);
+	if (pvr_laguna_fw_stop(pvr_dev))
+		return;
 	pvr_laguna_fwif_destroy_structures(pvr_dev);
 
 	if (drm_mm_node_allocated(&laguna->fw_secure_rsvd))
@@ -3543,6 +3578,8 @@ static int pvr_laguna_devfreq_target(struct device *dev, unsigned long *freq,
 
 	if (!laguna || !laguna->pf_state_clk)
 		return -ENODEV;
+	if (READ_ONCE(laguna->fw_wedged))
+		return -EIO;
 
 	opp = devfreq_recommended_opp(dev, freq, flags);
 	if (IS_ERR(opp))
@@ -3644,7 +3681,6 @@ void pvr_laguna_bind_complete(struct pvr_device *pvr_dev)
 	struct thermal_cooling_device *cooling;
 	struct devfreq *df;
 
-	devm_release_action(dev, pvr_laguna_bind_guard_put, laguna);
 	if (!laguna->opps_available)
 		return;
 
