@@ -37,6 +37,7 @@
 #define PVR_LAGUNA_KCCB_CMD_MMUCACHE		(102U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_KCCB_CMD_CLEANUP		(105U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_KCCB_CMD_FREELIST_GROW_UPDATE	(108U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
+#define PVR_LAGUNA_KCCB_CMD_FREELISTS_RECONSTRUCTION_UPDATE (109U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_KCCB_CMD_HEALTH_CHECK	(111U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_KCCB_CMD_POW			(200U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 
@@ -675,6 +676,17 @@ struct pvr_laguna_kccb_cmd_freelist_grow {
 };
 static_assert(sizeof(struct pvr_laguna_kccb_cmd_freelist_grow) == 16);
 
+#define PVR_LAGUNA_RECONSTRUCT_MAX 12
+#define PVR_LAGUNA_RECONSTRUCT_FAILED BIT_ULL(63)
+
+struct pvr_laguna_kccb_cmd_fl_reconstruct {
+	u32 freelist_count;
+	u32 padding;
+	u64 freelist_ids[PVR_LAGUNA_RECONSTRUCT_MAX];
+};
+static_assert(sizeof(struct pvr_laguna_kccb_cmd_fl_reconstruct) == 104);
+static_assert(offsetof(struct pvr_laguna_kccb_cmd_fl_reconstruct, freelist_ids) == 8);
+
 struct pvr_laguna_kccb_cmd_pow {
 	u32 pow_type;
 	u32 arg0;
@@ -690,6 +702,7 @@ struct pvr_laguna_fwif_kccb_cmd {
 		struct pvr_laguna_kccb_cmd_cleanup cleanup;
 		struct pvr_laguna_kccb_cmd_pow pow;
 		struct pvr_laguna_kccb_cmd_freelist_grow fl_grow;
+		struct pvr_laguna_kccb_cmd_fl_reconstruct fl_reconstruct;
 		u8 raw[104];
 	} data __aligned(8);
 } __aligned(8);
@@ -710,7 +723,7 @@ struct pvr_laguna_fwif_fwccb_fl_grow {
 struct pvr_laguna_fwif_fwccb_fl_reconstruct {
 	u32 freelist_count;
 	u32 hwr_counter;
-	u64 freelist_ids[12];
+	u64 freelist_ids[PVR_LAGUNA_RECONSTRUCT_MAX];
 } __aligned(8);
 static_assert(sizeof(struct pvr_laguna_fwif_fwccb_fl_reconstruct) == 104);
 static_assert(offsetof(struct pvr_laguna_fwif_fwccb_fl_reconstruct, freelist_ids) == 8);
