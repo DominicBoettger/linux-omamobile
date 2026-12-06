@@ -17,4 +17,13 @@ config SND_SOC_GOOGLE_LGA_AOC
 	  To compile this driver as a module, choose M here: the module
 	  will be called snd-soc-lga-aoc.
 
+config SND_SOC_GOOGLE_LGA_AOC_VOICE
+	tristate "Google Tensor G5 (Laguna) AoC modem voice PCMs"
+	depends on SND_SOC_GOOGLE_LGA_AOC && GOOGLE_MODEMCTL
+	default n
+	help
+	  Add data-less ALSA voice PCMs for the Laguna modem endpoints and
+	  send the AoC telephony control commands through the existing audio
+	  control services. This does not add an amplifier or audio route.
+
 endmenu

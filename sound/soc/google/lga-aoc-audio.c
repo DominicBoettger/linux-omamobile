@@ -22,6 +22,7 @@
 #include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#include <soc/google/modem_notifier.h>
 
 #include <sound/control.h>
 #include <sound/core.h>
@@ -31,6 +32,8 @@
 
 #define LGA_AOC_AUDIO_DRV_NAME		"lga-aoc-audio"
 #define LGA_AOC_AUDIO_DAI_NAME		"lga-aoc-pcm-dai"
+#define LGA_AOC_VOICE_RX_DAI_NAME	"lga-aoc-voice-rx"
+#define LGA_AOC_VOICE_TX_DAI_NAME	"lga-aoc-voice-tx"
 
 #define LGA_AOC_AUDIO_OUT_CTRL_SVC	"audio_output_control"
 #define LGA_AOC_AUDIO_IN_CTRL_SVC	"audio_input_control"
@@ -54,6 +57,10 @@
 #define LGA_AOC_CMD_OUT_SINK2		270
 #define LGA_AOC_CMD_OUT_BIND2		271
 #define LGA_AOC_CMD_OUT_EP_SETUP2	298
+#define LGA_AOC_CMD_OUT_MODEM_START	256
+#define LGA_AOC_CMD_OUT_MODEM_STOP	257
+#define LGA_AOC_CMD_OUT_DSP_MODE_SET	277
+#define LGA_AOC_CMD_OUT_DSP_MODE_GET	278
 
 /* AoC audio_input_control command IDs */
 #define LGA_AOC_CMD_IN_MIC_PWR_ON	203
@@ -63,6 +70,8 @@
 #define LGA_AOC_CMD_IN_MIC_SET_PARAMS	224
 #define LGA_AOC_CMD_IN_MIC_START_DATA	293
 #define LGA_AOC_CMD_IN_MIC_SET_PARAMS2	359
+#define LGA_AOC_CMD_IN_MODEM_STOP	211
+#define LGA_AOC_CMD_IN_MODEM_START2	324
 
 /* AoC audio output sink identifiers */
 #define LGA_AOC_SINK_SPEAKER		0
@@ -198,6 +207,29 @@ struct lga_aoc_cmd_out_dsp_state {
 	u8 mode;
 } __packed;
 
+struct lga_aoc_cmd_in_modem_start2 {
+	struct lga_aoc_audio_hdr hdr;
+	u8 mic_input_source;
+	u8 ref_input_source;
+} __packed;
+
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+struct lga_aoc_voice {
+	struct mutex lock;
+	bool enabled;
+	bool faulted;
+	bool notified;
+	bool active;
+	bool mic_active;
+	bool sink_active;
+	bool sink_bound;
+	bool dsp_mode_changed;
+	u8 dsp_mode_before;
+	u8 mic_source;
+	u8 sink;
+};
+#endif
+
 struct lga_aoc_cmd_in_mic_pwr {
 	struct lga_aoc_audio_hdr hdr;
 	u8 mic_index;
@@ -272,9 +304,13 @@ struct lga_aoc_audio {
 	struct lga_aoc_stream pb;
 	struct lga_aoc_stream cap;
 
-	struct snd_soc_dai_link_component cpu_dlc;
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+	struct lga_aoc_voice voice;
+#endif
+
+	struct snd_soc_dai_link_component cpu_dlc[3];
 	struct snd_soc_dai_link_component plat_dlc;
-	struct snd_soc_dai_link dai_link;
+	struct snd_soc_dai_link dai_link[3];
 	struct snd_soc_card card;
 };
 
@@ -1020,6 +1056,272 @@ lga_aoc_substream_to_stream(struct lga_aoc_audio *audio,
 	return &audio->cap;
 }
 
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+static bool lga_aoc_voice_pcm(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+
+	return rtd->dai_link->id == 4 || rtd->dai_link->id == 11;
+}
+
+/* Stop the modem downlink before the HAL-style route teardown begins. */
+static int lga_aoc_voice_stop_call_locked(struct lga_aoc_audio *audio)
+{
+	struct lga_aoc_voice *voice = &audio->voice;
+	struct lga_aoc_audio_hdr stop = { };
+	int ret;
+
+	if (voice->active) {
+		ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_MODEM_STOP,
+					&stop, sizeof(stop), NULL, 0);
+		if (ret < 0) {
+			voice->faulted = true;
+			return ret;
+		}
+		voice->active = false;
+	}
+	if (voice->notified) {
+		modem_voice_call_notify_event(MODEM_VOICE_CALL_OFF, NULL);
+		voice->notified = false;
+	}
+
+	return 0;
+}
+
+/* Finish route teardown only after MODEM_STOP has been acknowledged. */
+static int lga_aoc_voice_close_route_locked(struct lga_aoc_audio *audio)
+{
+	struct lga_aoc_voice *voice = &audio->voice;
+	struct lga_aoc_audio_hdr stop = { };
+	int ret;
+
+	if (voice->active || voice->notified) {
+		voice->faulted = true;
+		return -EBUSY;
+	}
+
+	if (voice->sink_bound) {
+		struct lga_aoc_cmd_out_bind2 bind = {
+			.src = 8,
+			.dst = voice->sink,
+			.bind = 0,
+		};
+
+		ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_BIND2,
+					&bind, sizeof(bind), NULL, 0);
+		if (ret < 0)
+			goto fault;
+		voice->sink_bound = false;
+	}
+
+	if (voice->sink_active) {
+		struct lga_aoc_cmd_out_sink2 sink = {
+			.sink = voice->sink,
+			.mode = LGA_AOC_SINK_MODE_IDLE,
+		};
+
+		ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SINK2,
+					&sink, sizeof(sink), NULL, 0);
+		if (ret < 0)
+			goto fault;
+		voice->sink_active = false;
+	}
+
+	if (voice->mic_active) {
+		ret = lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_MODEM_STOP,
+					&stop, sizeof(stop), NULL, 0);
+		if (ret < 0)
+			goto fault;
+		voice->mic_active = false;
+	}
+
+	if (voice->dsp_mode_changed) {
+		struct lga_aoc_cmd_out_dsp_state dsp = {
+			.mode = voice->dsp_mode_before,
+		};
+
+		ret = lga_aoc_audio_cmd(audio, false,
+					LGA_AOC_CMD_OUT_DSP_MODE_SET,
+					&dsp, sizeof(dsp), NULL, 0);
+		if (ret < 0)
+			goto fault;
+		voice->dsp_mode_changed = false;
+	}
+
+	return 0;
+
+fault:
+	voice->faulted = true;
+	return ret;
+}
+
+/* Route activation starts the microphone before the DSP sink is bound. */
+static int lga_aoc_voice_open_route_locked(struct lga_aoc_audio *audio)
+{
+	struct lga_aoc_voice *voice = &audio->voice;
+	struct lga_aoc_cmd_out_dsp_state dsp = { };
+	struct lga_aoc_cmd_in_modem_start2 mic = { };
+	int ret, cleanup;
+
+	if (!voice->enabled)
+		return 0;
+	if (voice->faulted)
+		return -EIO;
+	if (voice->mic_active)
+		return 0;
+	if (voice->sink != LGA_AOC_SINK_BT && voice->sink != LGA_AOC_SINK_USB)
+		return -ENODEV;
+
+	/* Save and restore the previous DSP mode; a call must not leave the AoC
+	 * in Telephony mode after the modem and route have stopped.
+	 */
+	ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_DSP_MODE_GET,
+				&dsp, sizeof(dsp), &dsp, sizeof(dsp));
+	if (ret < 0)
+		return ret;
+	voice->dsp_mode_before = dsp.mode;
+	dsp.mode = 2; /* Stock HAL selects Telephony for active voice calls. */
+	voice->dsp_mode_changed = true;
+	ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_DSP_MODE_SET,
+				&dsp, sizeof(dsp), NULL, 0);
+	if (ret < 0)
+		goto unwind;
+
+	/* The stock Rango kernel defaults ft_aec_ref_source to DEFAULT (0),
+	 * which maps ref_input_source to the chosen mic_input_source.
+	 */
+	mic.mic_input_source = voice->mic_source;
+	mic.ref_input_source = voice->mic_source;
+	voice->mic_active = true; /* Treat a timed-out command as possibly applied. */
+	ret = lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_MODEM_START2,
+				&mic, sizeof(mic), NULL, 0);
+	if (ret < 0)
+		goto unwind;
+
+	return 0;
+
+unwind:
+	cleanup = lga_aoc_voice_close_route_locked(audio);
+	if (cleanup < 0)
+		return cleanup;
+	return ret;
+}
+
+static int lga_aoc_voice_start_call_locked(struct lga_aoc_audio *audio)
+{
+	struct lga_aoc_voice *voice = &audio->voice;
+	struct lga_aoc_cmd_out_sink2 sink = {
+		.sink = voice->sink,
+		.mode = LGA_AOC_SINK_MODE_ACTIVE,
+	};
+	struct lga_aoc_cmd_out_bind2 bind = {
+		.src = 8,
+		.dst = voice->sink,
+		.bind = 1,
+	};
+	struct lga_aoc_audio_hdr start = { };
+	int ret, cleanup;
+
+	if (!voice->enabled)
+		return 0;
+	if (voice->faulted)
+		return -EIO;
+	if (voice->active)
+		return 0;
+	if (!voice->mic_active || !voice->dsp_mode_changed)
+		return -EPIPE;
+
+	/* DSP requires mic source active before the sink is activated. */
+	voice->sink_active = true; /* A timeout may still mean the sink is active. */
+	ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SINK2,
+				&sink, sizeof(sink), NULL, 0);
+	if (ret < 0)
+		goto unwind;
+
+	voice->sink_bound = true;
+	ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_BIND2,
+				&bind, sizeof(bind), NULL, 0);
+	if (ret < 0)
+		goto unwind;
+
+	/* Stock notifies CPIF before issuing MODEM_START so PCIe remains awake. */
+	modem_voice_call_notify_event(MODEM_VOICE_CALL_ON, NULL);
+	voice->notified = true;
+	voice->active = true; /* Do not assume a timed-out START was rejected. */
+	ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_MODEM_START,
+				&start, sizeof(start), NULL, 0);
+	if (ret < 0)
+		goto unwind;
+
+	return 0;
+
+unwind:
+	cleanup = lga_aoc_voice_stop_call_locked(audio);
+	if (cleanup < 0)
+		return cleanup;
+	cleanup = lga_aoc_voice_close_route_locked(audio);
+	if (cleanup < 0)
+		return cleanup;
+	return ret;
+}
+
+static int lga_aoc_voice_prepare_route(struct lga_aoc_audio *audio)
+{
+	int ret;
+
+	mutex_lock(&audio->voice.lock);
+	ret = lga_aoc_voice_open_route_locked(audio);
+	mutex_unlock(&audio->voice.lock);
+	return ret;
+}
+
+static int lga_aoc_voice_start_call(struct lga_aoc_audio *audio)
+{
+	int ret;
+
+	mutex_lock(&audio->voice.lock);
+	ret = lga_aoc_voice_start_call_locked(audio);
+	mutex_unlock(&audio->voice.lock);
+	return ret;
+}
+
+static int lga_aoc_voice_stop_call(struct lga_aoc_audio *audio)
+{
+	int ret;
+
+	mutex_lock(&audio->voice.lock);
+	ret = lga_aoc_voice_stop_call_locked(audio);
+	mutex_unlock(&audio->voice.lock);
+	return ret;
+}
+
+static int lga_aoc_voice_close_route(struct lga_aoc_audio *audio)
+{
+	int ret;
+
+	mutex_lock(&audio->voice.lock);
+	ret = lga_aoc_voice_close_route_locked(audio);
+	mutex_unlock(&audio->voice.lock);
+	return ret;
+}
+
+static const struct snd_pcm_hardware lga_aoc_voice_pcm_hw = {
+	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |
+		 SNDRV_PCM_RATE_48000,
+	.rate_min = 8000,
+	.rate_max = 48000,
+	.channels_min = 1,
+	.channels_max = 2,
+	.buffer_bytes_max = 64 * 1024,
+	.period_bytes_min = 64,
+	.period_bytes_max = 16 * 1024,
+	.periods_min = 2,
+	.periods_max = 8,
+};
+#endif
+
 static int lga_aoc_pcm_new(struct snd_soc_component *component,
 			   struct snd_soc_pcm_runtime *rtd)
 {
@@ -1037,6 +1339,13 @@ static int lga_aoc_pcm_open(struct snd_soc_component *component,
 	struct snd_pcm_hardware hw = lga_aoc_pcm_hw;
 	int (*pump_fn)(void *data);
 	const char *tname;
+
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+	if (lga_aoc_voice_pcm(substream)) {
+		snd_soc_set_runtime_hwparams(substream, &lga_aoc_voice_pcm_hw);
+		return 0;
+	}
+#endif
 
 	if (!st->available || !lga_aoc_is_online(audio->aoc_dev))
 		return -ENODEV;
@@ -1077,6 +1386,14 @@ static int lga_aoc_pcm_close(struct snd_soc_component *component,
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(component);
 	struct lga_aoc_stream *st = lga_aoc_substream_to_stream(audio, substream);
 
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+	if (lga_aoc_voice_pcm(substream)) {
+		if (snd_soc_substream_to_rtd(substream)->dai_link->id == 4)
+			return lga_aoc_voice_stop_call(audio);
+		return lga_aoc_voice_close_route(audio);
+	}
+#endif
+
 	atomic_set(&st->running, 0);
 	wake_up(&st->pump_wq);
 
@@ -1100,6 +1417,11 @@ static int lga_aoc_pcm_hw_free(struct snd_soc_component *component,
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(component);
 	struct lga_aoc_stream *st = lga_aoc_substream_to_stream(audio, substream);
 
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+	if (lga_aoc_voice_pcm(substream))
+		return 0;
+#endif
+
 	atomic_set(&st->running, 0);
 	/* Pairs with smp_mb() in pump threads */
 	smp_mb();
@@ -1119,6 +1441,18 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 {
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(component);
 	struct lga_aoc_stream *st = lga_aoc_substream_to_stream(audio, substream);
+
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+	if (lga_aoc_voice_pcm(substream)) {
+		struct snd_pcm_runtime *runtime = substream->runtime;
+		int link_id = snd_soc_substream_to_rtd(substream)->dai_link->id;
+
+		runtime->stop_threshold = runtime->boundary;
+		if (link_id == 4)
+			return lga_aoc_voice_start_call(audio);
+		return lga_aoc_voice_prepare_route(audio);
+	}
+#endif
 
 	atomic_set(&st->running, 0);
 	/* Pairs with smp_mb() in pump threads */
@@ -1144,6 +1478,11 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(component);
 	struct lga_aoc_stream *st = lga_aoc_substream_to_stream(audio, substream);
 	int ret = 0;
+
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+	if (lga_aoc_voice_pcm(substream))
+		return 0;
+#endif
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -1232,6 +1571,11 @@ static snd_pcm_uframes_t lga_aoc_pcm_pointer(struct snd_soc_component *component
 {
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(component);
 	struct lga_aoc_stream *st = lga_aoc_substream_to_stream(audio, substream);
+
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+	if (lga_aoc_voice_pcm(substream))
+		return 0;
+#endif
 
 	return bytes_to_frames(substream->runtime, atomic_read(&st->xfer_pos));
 }
@@ -1410,6 +1754,138 @@ static int lga_aoc_mic_mask_put(struct snd_kcontrol *kcontrol,
 	return 1;
 }
 
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+static const char * const lga_aoc_voice_mic_texts[] = {
+	"Default", "Builtin_MIC", "USB_MIC", "BT_MIC", "IN_CALL_MUSIC",
+};
+static const struct soc_enum lga_aoc_voice_mic_enum =
+	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(lga_aoc_voice_mic_texts),
+			    lga_aoc_voice_mic_texts);
+
+static const char * const lga_aoc_voice_sink_texts[] = {
+	"Bluetooth", "USB", "Disabled",
+};
+static const struct soc_enum lga_aoc_voice_sink_enum =
+	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(lga_aoc_voice_sink_texts),
+			    lga_aoc_voice_sink_texts);
+
+static int lga_aoc_voice_enable_get(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
+
+	mutex_lock(&audio->voice.lock);
+	ucontrol->value.integer.value[0] = audio->voice.enabled;
+	mutex_unlock(&audio->voice.lock);
+	return 0;
+}
+
+static int lga_aoc_voice_enable_put(struct snd_kcontrol *kcontrol,
+				    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
+	bool value = !!ucontrol->value.integer.value[0];
+
+	mutex_lock(&audio->voice.lock);
+	if (audio->voice.faulted) {
+		mutex_unlock(&audio->voice.lock);
+		return -EIO;
+	}
+	if ((audio->voice.active || audio->voice.mic_active ||
+	     audio->voice.sink_active || audio->voice.sink_bound ||
+	     audio->voice.dsp_mode_changed) && !value) {
+		mutex_unlock(&audio->voice.lock);
+		return -EBUSY;
+	}
+	audio->voice.enabled = value;
+	mutex_unlock(&audio->voice.lock);
+	return 1;
+}
+
+static int lga_aoc_voice_mic_get(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
+
+	mutex_lock(&audio->voice.lock);
+	ucontrol->value.enumerated.item[0] = audio->voice.mic_source;
+	mutex_unlock(&audio->voice.lock);
+	return 0;
+}
+
+static int lga_aoc_voice_mic_put(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
+	unsigned int item = ucontrol->value.enumerated.item[0];
+	static const u8 source_map[] = { 0, 0, 2, 1, 3 };
+
+	if (item >= ARRAY_SIZE(source_map))
+		return -EINVAL;
+	mutex_lock(&audio->voice.lock);
+	if (audio->voice.faulted) {
+		mutex_unlock(&audio->voice.lock);
+		return -EIO;
+	}
+	if (audio->voice.active || audio->voice.mic_active ||
+	    audio->voice.sink_active || audio->voice.sink_bound ||
+	    audio->voice.dsp_mode_changed) {
+		mutex_unlock(&audio->voice.lock);
+		return -EBUSY;
+	}
+	audio->voice.mic_source = source_map[item];
+	mutex_unlock(&audio->voice.lock);
+	return 1;
+}
+
+static int lga_aoc_voice_sink_get(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
+	unsigned int item;
+
+	mutex_lock(&audio->voice.lock);
+	item = audio->voice.sink == LGA_AOC_SINK_BT ? 0 :
+	       audio->voice.sink == LGA_AOC_SINK_USB ? 1 : 2;
+	mutex_unlock(&audio->voice.lock);
+	ucontrol->value.enumerated.item[0] = item;
+	return 0;
+}
+
+static int lga_aoc_voice_sink_put(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
+	unsigned int item = ucontrol->value.enumerated.item[0];
+	u8 sink;
+
+	if (item >= ARRAY_SIZE(lga_aoc_voice_sink_texts))
+		return -EINVAL;
+	sink = item == 0 ? LGA_AOC_SINK_BT :
+	       item == 1 ? LGA_AOC_SINK_USB : LGA_AOC_SINK_NONE;
+	mutex_lock(&audio->voice.lock);
+	if (audio->voice.faulted) {
+		mutex_unlock(&audio->voice.lock);
+		return -EIO;
+	}
+	if (audio->voice.active || audio->voice.mic_active ||
+	    audio->voice.sink_active || audio->voice.sink_bound ||
+	    audio->voice.dsp_mode_changed) {
+		mutex_unlock(&audio->voice.lock);
+		return -EBUSY;
+	}
+	audio->voice.sink = sink;
+	mutex_unlock(&audio->voice.lock);
+	return 1;
+}
+#endif
+
 static int lga_aoc_dsp_state_get(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *ucontrol)
 {
@@ -1450,9 +1926,19 @@ static const struct snd_kcontrol_new lga_aoc_controls[] = {
 		.get = lga_aoc_dsp_state_get,
 		.private_value = (unsigned long)&lga_aoc_dsp_state_enum,
 	},
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+	SOC_SINGLE_BOOL_EXT("Voice Call Audio Enable", 0,
+			    lga_aoc_voice_enable_get,
+			    lga_aoc_voice_enable_put),
+	SOC_ENUM_EXT("Voice Call Mic Source", lga_aoc_voice_mic_enum,
+		     lga_aoc_voice_mic_get, lga_aoc_voice_mic_put),
+	SOC_ENUM_EXT("Voice Call Sink", lga_aoc_voice_sink_enum,
+		     lga_aoc_voice_sink_get, lga_aoc_voice_sink_put),
+#endif
 };
 
-static struct snd_soc_dai_driver lga_aoc_dai_drv = {
+static struct snd_soc_dai_driver lga_aoc_dai_drv[] = {
+	{
 	.name = LGA_AOC_AUDIO_DAI_NAME,
 	.playback = {
 		.stream_name = "AoC Playback",
@@ -1478,6 +1964,31 @@ static struct snd_soc_dai_driver lga_aoc_dai_drv = {
 			   SNDRV_PCM_FMTBIT_S24_LE |
 			   SNDRV_PCM_FMTBIT_S32_LE,
 	},
+	},
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+	{
+		.name = LGA_AOC_VOICE_RX_DAI_NAME,
+		.playback = {
+			.stream_name = "AoC Voice RX",
+			.channels_min = 1,
+			.channels_max = 2,
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |
+				 SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+	},
+	{
+		.name = LGA_AOC_VOICE_TX_DAI_NAME,
+		.capture = {
+			.stream_name = "AoC Voice TX",
+			.channels_min = 1,
+			.channels_max = 2,
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |
+				 SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+	},
+#endif
 };
 
 static const struct snd_soc_component_driver lga_aoc_component_drv = {
@@ -1492,6 +2003,7 @@ static const struct snd_soc_component_driver lga_aoc_component_drv = {
 	.trigger = lga_aoc_pcm_trigger,
 	.pointer = lga_aoc_pcm_pointer,
 	.module_get_upon_open = 1,
+	.use_dai_pcm_id = IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE),
 };
 
 SND_SOC_DAILINK_DEF(lga_aoc_dummy_codec,
@@ -1516,6 +2028,11 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 	mutex_init(&audio->in_cmd_lock);
 	mutex_init(&audio->mixer_lock);
 	atomic_set(&audio->cmd_seq, 0);
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+	mutex_init(&audio->voice.lock);
+	audio->voice.sink = LGA_AOC_SINK_NONE;
+	audio->voice.mic_source = 0;
+#endif
 
 	/* Default mixer policy: Speaker route, Internal Mic, unmuted, 80% */
 	audio->pb_route = LGA_AOC_SINK_SPEAKER;
@@ -1577,33 +2094,63 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 
 	ret = devm_snd_soc_register_component(&pdev->dev,
 					      &lga_aoc_component_drv,
-					      &lga_aoc_dai_drv, 1);
+					      lga_aoc_dai_drv,
+					      ARRAY_SIZE(lga_aoc_dai_drv));
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "failed to register ASoC component\n");
 
-	audio->cpu_dlc.dai_name = LGA_AOC_AUDIO_DAI_NAME;
+	audio->cpu_dlc[0].dai_name = LGA_AOC_AUDIO_DAI_NAME;
 	audio->plat_dlc.name = dev_name(&pdev->dev);
 
-	audio->dai_link.name = "AoC Primary PCM";
-	audio->dai_link.stream_name = "AoC Primary PCM";
-	audio->dai_link.cpus = &audio->cpu_dlc;
-	audio->dai_link.num_cpus = 1;
-	audio->dai_link.codecs = lga_aoc_dummy_codec;
-	audio->dai_link.num_codecs = ARRAY_SIZE(lga_aoc_dummy_codec);
-	audio->dai_link.platforms = &audio->plat_dlc;
-	audio->dai_link.num_platforms = 1;
-	audio->dai_link.nonatomic = true;
-	audio->dai_link.playback_only = audio->pb.available && !audio->cap.available;
-	audio->dai_link.capture_only = !audio->pb.available && audio->cap.available;
+	audio->dai_link[0].name = "AoC Primary PCM";
+	audio->dai_link[0].stream_name = "AoC Primary PCM";
+	audio->dai_link[0].id = 0;
+	audio->dai_link[0].cpus = &audio->cpu_dlc[0];
+	audio->dai_link[0].num_cpus = 1;
+	audio->dai_link[0].codecs = lga_aoc_dummy_codec;
+	audio->dai_link[0].num_codecs = ARRAY_SIZE(lga_aoc_dummy_codec);
+	audio->dai_link[0].platforms = &audio->plat_dlc;
+	audio->dai_link[0].num_platforms = 1;
+	audio->dai_link[0].nonatomic = true;
+	audio->dai_link[0].playback_only = audio->pb.available && !audio->cap.available;
+	audio->dai_link[0].capture_only = !audio->pb.available && audio->cap.available;
+
+#if IS_ENABLED(CONFIG_SND_SOC_GOOGLE_LGA_AOC_VOICE)
+	audio->cpu_dlc[1].dai_name = LGA_AOC_VOICE_RX_DAI_NAME;
+	audio->dai_link[1].name = "AoC Voice RX";
+	audio->dai_link[1].stream_name = "AoC Voice RX";
+	audio->dai_link[1].id = 4;
+	audio->dai_link[1].cpus = &audio->cpu_dlc[1];
+	audio->dai_link[1].num_cpus = 1;
+	audio->dai_link[1].codecs = lga_aoc_dummy_codec;
+	audio->dai_link[1].num_codecs = ARRAY_SIZE(lga_aoc_dummy_codec);
+	audio->dai_link[1].platforms = &audio->plat_dlc;
+	audio->dai_link[1].num_platforms = 1;
+	audio->dai_link[1].nonatomic = true;
+	audio->dai_link[1].playback_only = true;
+
+	audio->cpu_dlc[2].dai_name = LGA_AOC_VOICE_TX_DAI_NAME;
+	audio->dai_link[2].name = "AoC Voice TX";
+	audio->dai_link[2].stream_name = "AoC Voice TX";
+	audio->dai_link[2].id = 11;
+	audio->dai_link[2].cpus = &audio->cpu_dlc[2];
+	audio->dai_link[2].num_cpus = 1;
+	audio->dai_link[2].codecs = lga_aoc_dummy_codec;
+	audio->dai_link[2].num_codecs = ARRAY_SIZE(lga_aoc_dummy_codec);
+	audio->dai_link[2].platforms = &audio->plat_dlc;
+	audio->dai_link[2].num_platforms = 1;
+	audio->dai_link[2].nonatomic = true;
+	audio->dai_link[2].capture_only = true;
+#endif
 
 	audio->card.dev = &pdev->dev;
 	audio->card.owner = THIS_MODULE;
 	audio->card.name = LGA_AOC_AUDIO_DRV_NAME;
 	audio->card.long_name = "Google Laguna AoC Audio";
 	audio->card.driver_name = LGA_AOC_AUDIO_DRV_NAME;
-	audio->card.dai_link = &audio->dai_link;
-	audio->card.num_links = 1;
+	audio->card.dai_link = audio->dai_link;
+	audio->card.num_links = ARRAY_SIZE(lga_aoc_dai_drv);
 	snd_soc_card_set_drvdata(&audio->card, audio);
 
 	ret = devm_snd_soc_register_card(&pdev->dev, &audio->card);
