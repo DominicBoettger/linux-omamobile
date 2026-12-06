@@ -20,11 +20,15 @@
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_mipi_dsi.h>
+#include <drm/drm_modeset_helper.h>
 #include <drm/drm_modeset_helper_vtables.h>
+#include <drm/drm_modeset_lock.h>
 #include <drm/drm_of.h>
 #include <drm/drm_plane.h>
+#include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
+#include <linux/dma-fence.h>
 #include <linux/atomic.h>
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
@@ -40,13 +44,10 @@
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/timer.h>
+#include <linux/workqueue.h>
 
 #include "dc9x00_internal.h"
 #include "dc9x00_regs.h"
-
-static bool use_te_sync = true;
-module_param(use_te_sync, bool, 0644);
-MODULE_PARM_DESC(use_te_sync, "Synchronize DC9x00 Output0 command frames to panel TE (default: Y)");
 
 static int te_sel;
 module_param(te_sel, int, 0644);
@@ -57,8 +58,16 @@ module_param(cmd_opt, int, 0644);
 MODULE_PARM_DESC(cmd_opt, "DC9x00 OUTPUT0_CMD_OPT value (default: 0 trigger mode)");
 
 #define DC9X00_MAX_PIPES	2
+#define DC9X00_RECOVERY_LIMIT	2
 
 struct dc9x00_drm;
+
+struct dc9x00_refresh_counts {
+	u64 live_to_60;
+	u64 live_to_120;
+	u64 full_to_60;
+	u64 full_to_120;
+};
 
 struct dc9x00_pipe {
 	struct dc9x00_drm *priv;
@@ -69,15 +78,26 @@ struct dc9x00_pipe {
 	struct drm_connector *connector;
 	struct drm_bridge *bridge;
 
-	/* Protects pending_event completion against IRQ/watchdog races */
-	spinlock_t event_lock;
+	/* Published with the hardware trigger under priv->intr_lock. */
 	struct drm_pending_vblank_event *pending_event;
 	struct timer_list commit_watchdog;
+	/* Keep the last pair of submitted scanout buffers until the next
+	 * accepted flip, or a full reset if their latch timed out.
+	 */
+	struct drm_framebuffer *previous_fb, *submitted_fb;
+	bool needs_reset;
+	/* Consecutive automatic replays since a confirmed flip or fresh enable. */
+	unsigned int recovery_attempts;
 	atomic64_t irq_frm_start;
 	atomic64_t irq_frm_done;
 	atomic64_t irq_underrun;
+	struct dc9x00_refresh_counts refresh_counts; /* protected by hw_lock */
 	atomic64_t irq_te;
+	atomic64_t last_te_ns;
+	s64 previous_te_ns; /* Protected by intr_lock. */
 	atomic64_t watchdog_fires;
+	atomic64_t watchdog_latched_starts;
+	atomic64_t failed_flip_events;
 	bool active;
 	bool frame_pending;
 	bool underrun_enabled;
@@ -102,6 +122,7 @@ struct dc9x00_drm {
 
 	/* Serializes pipeline enable/disable and HW reset across pipes */
 	struct mutex hw_lock;
+	struct work_struct recovery_work;
 	/* Serializes display-active memory fabric PM QoS floor votes */
 	struct mutex qos_lock;
 	struct device *qos_devs[DC9X00_QOS_NUM_DEVS];
@@ -198,17 +219,15 @@ static inline struct dc9x00_pipe *pipe_from_crtc(struct drm_crtc *crtc)
 	return container_of(crtc, struct dc9x00_pipe, crtc);
 }
 
-static void dc9x00_set_underrun_irq(struct dc9x00_pipe *pipe, bool enable)
+static void dc9x00_set_underrun_irq_locked(struct dc9x00_pipe *pipe, bool enable)
 {
 	struct dc9x00_drm *priv = pipe->priv;
 	u32 bit = DC9X00_BE_OUTPATH_UNDERRUN(pipe->id);
-	unsigned long flags;
 	u32 intr_en;
 
-	spin_lock_irqsave(&priv->intr_lock, flags);
+	lockdep_assert_held(&priv->intr_lock);
 	if (!pipe->active) {
 		pipe->underrun_enabled = false;
-		spin_unlock_irqrestore(&priv->intr_lock, flags);
 		return;
 	}
 
@@ -222,54 +241,30 @@ static void dc9x00_set_underrun_irq(struct dc9x00_pipe *pipe, bool enable)
 		intr_en &= ~bit;
 	writel(intr_en, priv->base + DC9X00_BE_INTR_ENABLE);
 	pipe->underrun_enabled = enable;
-	spin_unlock_irqrestore(&priv->intr_lock, flags);
 }
 
-static void dc9x00_complete_pending_event(struct dc9x00_pipe *pipe)
+static void dc9x00_complete_pending_event_locked(struct dc9x00_pipe *pipe, int error)
 {
 	struct dc9x00_drm *priv = pipe->priv;
 	struct drm_pending_vblank_event *ev;
-	unsigned long flags;
 
-	spin_lock_irqsave(&pipe->event_lock, flags);
+	lockdep_assert_held(&priv->intr_lock);
 	ev = pipe->pending_event;
 	pipe->pending_event = NULL;
 	if (ev) {
 		spin_lock(&priv->drm.event_lock);
+		if (error) {
+			/* DRM sends the page-flip event even on error. With no
+			 * out-fence, userspace sees an ordinary vblank sequence.
+			 */
+			if (ev->base.file_priv)
+				atomic64_inc(&pipe->failed_flip_events);
+			if (ev->base.fence)
+				dma_fence_set_error(ev->base.fence, error);
+		}
 		drm_crtc_send_vblank_event(&pipe->crtc, ev);
 		spin_unlock(&priv->drm.event_lock);
 	}
-	spin_unlock_irqrestore(&pipe->event_lock, flags);
-}
-
-static void dc9x00_commit_watchdog_fn(struct timer_list *t)
-{
-	struct dc9x00_pipe *pipe = timer_container_of(pipe, t, commit_watchdog);
-	struct dc9x00_drm *priv = pipe->priv;
-
-	dc9x00_set_underrun_irq(pipe, false);
-	WRITE_ONCE(pipe->frame_pending, false);
-
-	if (pipe->pending_event) {
-		atomic64_inc(&pipe->watchdog_fires);
-		if (pipe->active) {
-			u32 coord = readl(priv->base +
-					  DC9X00_SH_OUTPUT_CURRENT_COORD(pipe->id));
-
-			dev_warn_ratelimited(priv->dev,
-					     "DC9x00 pipe%u watchdog (id=%#x fe0=%#x be0=%#x be1=%#x coord=%#x req=%#x rev=%#x te=%lld)\n",
-					     pipe->id,
-					     readl(priv->base + DC9X00_CHIP_ID),
-					     readl(priv->base + DC9X00_FE0_INTR_STATUS),
-					     readl(priv->base + DC9X00_BE_INTR_STATUS),
-					     readl(priv->base + DC9X00_BE_INTR_STATUS1),
-					     coord,
-					     readl(priv->base + DC9X00_BE_DEBUG_REQ_BURST_CNT),
-					     readl(priv->base + DC9X00_BE_DEBUG_REV_BURST_CNT),
-					     atomic64_read(&pipe->irq_te));
-		}
-	}
-	dc9x00_complete_pending_event(pipe);
 }
 
 static void dc9x00_handle_pipe_irq(struct dc9x00_pipe *pipe, u32 st0)
@@ -287,21 +282,15 @@ static void dc9x00_handle_pipe_irq(struct dc9x00_pipe *pipe, u32 st0)
 	    READ_ONCE(pipe->frame_pending)) {
 		atomic64_inc(&pipe->irq_underrun);
 		/* Report at most one underrun IRQ per frame; FRM_START re-arms. */
-		dc9x00_set_underrun_irq(pipe, false);
+		dc9x00_set_underrun_irq_locked(pipe, false);
 		dev_warn_ratelimited(pipe->priv->dev,
 				     "DC9x00 Outpath%u underrun (st0=%#x)\n",
 				     pipe->id, st0);
 	}
 
-	if (st0 & frm_start) {
-		atomic64_inc(&pipe->irq_frm_start);
-		if (!(st0 & frm_done) && READ_ONCE(pipe->frame_pending))
-			dc9x00_set_underrun_irq(pipe, true);
-	}
-
 	if (st0 & frm_done) {
 		atomic64_inc(&pipe->irq_frm_done);
-		dc9x00_set_underrun_irq(pipe, false);
+		dc9x00_set_underrun_irq_locked(pipe, false);
 		WRITE_ONCE(pipe->frame_pending, false);
 	}
 
@@ -310,20 +299,98 @@ static void dc9x00_handle_pipe_irq(struct dc9x00_pipe *pipe, u32 st0)
 		drm_crtc_handle_vblank(&pipe->crtc);
 	}
 
-	if ((st0 & frm_done) || (use_te_sync && (st0 & te_rising))) {
+	/* TE supplies the vblank clock. In command mode the flip latches
+	 * when the DPU starts transferring the programmed frame.
+	 */
+	if (st0 & frm_start) {
+		atomic64_inc(&pipe->irq_frm_start);
+		if (!(st0 & frm_done)) {
+			WRITE_ONCE(pipe->frame_pending, true);
+			dc9x00_set_underrun_irq_locked(pipe, true);
+		}
 		timer_delete(&pipe->commit_watchdog);
-		dc9x00_complete_pending_event(pipe);
+		if (pipe->pending_event)
+			pipe->recovery_attempts = 0;
+		dc9x00_complete_pending_event_locked(pipe, 0);
 	}
+}
+
+static void dc9x00_request_recovery_locked(struct dc9x00_pipe *pipe)
+{
+	lockdep_assert_held(&pipe->priv->intr_lock);
+	if (pipe->recovery_attempts < DC9X00_RECOVERY_LIMIT)
+		queue_work(system_long_wq, &pipe->priv->recovery_work);
+}
+
+static void dc9x00_commit_watchdog_fn(struct timer_list *t)
+{
+	struct dc9x00_pipe *pipe = timer_container_of(pipe, t, commit_watchdog);
+	struct dc9x00_drm *priv = pipe->priv;
+	unsigned long flags;
+	u32 status;
+
+	spin_lock_irqsave(&priv->intr_lock, flags);
+	if (!pipe->pending_event)
+		goto unlock;
+
+	/* The frame may have latched before its IRQ was serviced. Consume
+	 * just this pipe's frame status. Leave TE to the vblank IRQ path.
+	 */
+	if (pipe->active) {
+		status = readl(priv->base + DC9X00_BE_INTR_STATUS);
+		if (status & DC9X00_BE_OUTPATH_FRM_START(pipe->id)) {
+			status &= DC9X00_BE_OUTPATH_FRM_START(pipe->id) |
+				  DC9X00_BE_OUTPATH_FRM_DONE(pipe->id);
+			writel(status, priv->base + DC9X00_BE_INTR_STATUS);
+			readl(priv->base + DC9X00_BE_INTR_STATUS);
+			atomic64_inc(&pipe->watchdog_latched_starts);
+			dc9x00_handle_pipe_irq(pipe, status);
+			goto unlock;
+		}
+	}
+
+	dc9x00_set_underrun_irq_locked(pipe, false);
+	WRITE_ONCE(pipe->frame_pending, false);
+
+	atomic64_inc(&pipe->watchdog_fires);
+	if (pipe->active) {
+		u32 coord = readl(priv->base +
+				  DC9X00_SH_OUTPUT_CURRENT_COORD(pipe->id));
+
+		dev_warn_ratelimited(priv->dev,
+				     "DC9x00 pipe%u watchdog (id=%#x fe0=%#x be0=%#x be1=%#x coord=%#x req=%#x rev=%#x te=%lld)\n",
+				     pipe->id,
+				     readl(priv->base + DC9X00_CHIP_ID),
+				     readl(priv->base + DC9X00_FE0_INTR_STATUS),
+				     readl(priv->base + DC9X00_BE_INTR_STATUS),
+				     readl(priv->base + DC9X00_BE_INTR_STATUS1),
+				     coord,
+				     readl(priv->base + DC9X00_BE_DEBUG_REQ_BURST_CNT),
+				     readl(priv->base + DC9X00_BE_DEBUG_REV_BURST_CNT),
+				     atomic64_read(&pipe->irq_te));
+	}
+	WRITE_ONCE(pipe->needs_reset, true);
+	dc9x00_request_recovery_locked(pipe);
+	dc9x00_complete_pending_event_locked(pipe, -ETIMEDOUT);
+unlock:
+	spin_unlock_irqrestore(&priv->intr_lock, flags);
 }
 
 static irqreturn_t dc9x00_be_irq(int irq, void *data)
 {
 	struct dc9x00_drm *priv = data;
 	unsigned int i;
+	unsigned long flags;
 	u32 st0, ov0, st1, ov1;
 
-	if (!READ_ONCE(priv->active_mask))
+	/* All eight interrupt lines share these W1C registers. Claim a
+	 * snapshot once, even when two lines reach different CPUs together.
+	 */
+	spin_lock_irqsave(&priv->intr_lock, flags);
+	if (!priv->active_mask) {
+		spin_unlock_irqrestore(&priv->intr_lock, flags);
 		return IRQ_NONE;
+	}
 
 	st0 = readl(priv->base + DC9X00_BE_INTR_STATUS);
 	if (st0)
@@ -341,13 +408,26 @@ static irqreturn_t dc9x00_be_irq(int irq, void *data)
 	if (ov1)
 		writel(ov1, priv->base + DC9X00_BE_INTR_OVERFLOW1);
 
-	if (!st0 && !ov0 && !st1 && !ov1)
-		return IRQ_NONE;
+	if (st0 || ov0 || st1 || ov1) {
+		s64 now = ktime_get_ns();
 
-	for (i = 0; i < priv->num_pipes; i++)
-		dc9x00_handle_pipe_irq(&priv->pipes[i], st0);
+		readl(priv->base + DC9X00_BE_INTR_STATUS);
+		for (i = 0; i < priv->num_pipes; i++) {
+			struct dc9x00_pipe *pipe = &priv->pipes[i];
 
-	return IRQ_HANDLED;
+			if (!(st0 & DC9X00_BE_OUTPATH_TE_RISING(i)))
+				continue;
+			pipe->previous_te_ns = atomic64_read(&pipe->last_te_ns);
+			atomic64_set(&pipe->last_te_ns, now);
+		}
+	}
+	if (st0) {
+		for (i = 0; i < priv->num_pipes; i++)
+			dc9x00_handle_pipe_irq(&priv->pipes[i], st0);
+	}
+	spin_unlock_irqrestore(&priv->intr_lock, flags);
+
+	return st0 || ov0 || st1 || ov1 ? IRQ_HANDLED : IRQ_NONE;
 }
 
 /**
@@ -365,25 +445,142 @@ static void dc9x00_force_be_csr_read(struct dc9x00_drm *priv)
 		readl(priv->base + DC9X00_POST_PROCESS_OUT);
 }
 
-static void dc9x00_sw_reset(struct dc9x00_drm *priv)
+static bool dc9x00_sw_reset(struct dc9x00_drm *priv)
 {
+	bool completed = true;
 	u32 sts;
 
+	writel(DC9X00_FE0_INTR_SW_RST_DONE, priv->base + DC9X00_FE0_INTR_STATUS);
 	writel(DC9X00_FE0_INTR_SW_RST_DONE, priv->base + DC9X00_FE0_INTR_ENABLE);
 	writel(DC9X00_FE0_SW_RESET_RESET, priv->base + DC9X00_FE0_SW_RESET);
 	if (readl_poll_timeout(priv->base + DC9X00_FE0_INTR_STATUS, sts,
-			       sts & DC9X00_FE0_INTR_SW_RST_DONE, 100, 20000))
+			       sts & DC9X00_FE0_INTR_SW_RST_DONE, 100, 20000)) {
 		dev_warn(priv->dev, "FE0 SW reset poll timeout\n");
+		completed = false;
+	}
 	writel(DC9X00_FE0_INTR_SW_RST_DONE, priv->base + DC9X00_FE0_INTR_STATUS);
 	writel(0, priv->base + DC9X00_FE0_INTR_ENABLE);
 
+	writel(DC9X00_BE_INTR1_SW_RST_DONE, priv->base + DC9X00_BE_INTR_STATUS1);
 	writel(DC9X00_BE_INTR1_SW_RST_DONE, priv->base + DC9X00_BE_INTR_ENABLE1);
 	writel(DC9X00_BE_SW_RESET_RESET, priv->base + DC9X00_BE_SW_RESET);
 	if (readl_poll_timeout(priv->base + DC9X00_BE_INTR_STATUS1, sts,
-			       sts & DC9X00_BE_INTR1_SW_RST_DONE, 100, 20000))
+			       sts & DC9X00_BE_INTR1_SW_RST_DONE, 100, 20000)) {
 		dev_warn(priv->dev, "BE SW reset poll timeout\n");
+		completed = false;
+	}
 	writel(DC9X00_BE_INTR1_SW_RST_DONE, priv->base + DC9X00_BE_INTR_STATUS1);
 	writel(0, priv->base + DC9X00_BE_INTR_ENABLE1);
+
+	return completed;
+}
+
+static void dc9x00_put_scanout_buffers(struct dc9x00_pipe *pipe)
+{
+	drm_framebuffer_assign(&pipe->previous_fb, NULL);
+	drm_framebuffer_assign(&pipe->submitted_fb, NULL);
+}
+
+static void dc9x00_reset_outputs(struct dc9x00_drm *priv)
+{
+	bool reset_done;
+	unsigned int i;
+
+	lockdep_assert_held(&priv->hw_lock);
+	reset_done = dc9x00_sw_reset(priv);
+
+	dc9x00_force_be_csr_read(priv);
+	writel(readl(priv->base + DC9X00_BE_INTR_STATUS),
+	       priv->base + DC9X00_BE_INTR_STATUS);
+	writel(readl(priv->base + DC9X00_BE_INTR_STATUS1),
+	       priv->base + DC9X00_BE_INTR_STATUS1);
+	writel(readl(priv->base + DC9X00_BE_INTR_OVERFLOW),
+	       priv->base + DC9X00_BE_INTR_OVERFLOW);
+	writel(0, priv->base + DC9X00_BE_INTR_ENABLE);
+	/* All outputs are disabled here. Both fresh reset acknowledgements
+	 * and the W1C drain delimit the next frame-start epoch.
+	 */
+	readl(priv->base + DC9X00_BE_INTR_STATUS);
+	for (i = 0; i < priv->num_pipes; i++) {
+		if (reset_done)
+			dc9x00_put_scanout_buffers(&priv->pipes[i]);
+		WRITE_ONCE(priv->pipes[i].needs_reset, !reset_done);
+	}
+}
+
+/* devres detaches the DPU power domains before dropping the final pins,
+ * including when removal follows a failed reset.
+ */
+static void dc9x00_release_scanout_buffers(void *data)
+{
+	struct dc9x00_drm *priv = data;
+	unsigned int i;
+
+	for (i = 0; i < priv->num_pipes; i++)
+		dc9x00_put_scanout_buffers(&priv->pipes[i]);
+}
+
+/* Both CRTCs share the FE/BE reset. Replay the current active outputs as
+ * one blocking modeset, including commits swapped before the timeout.
+ */
+static int dc9x00_replay_active_outputs(struct dc9x00_drm *priv,
+				       struct drm_modeset_acquire_ctx *ctx)
+{
+	struct drm_atomic_commit *state;
+	bool requested = false;
+	unsigned long flags;
+	unsigned int i;
+	int ret = 0;
+
+	spin_lock_irqsave(&priv->intr_lock, flags);
+	for (i = 0; i < priv->num_pipes; i++) {
+		struct dc9x00_pipe *pipe = &priv->pipes[i];
+
+		if (pipe->crtc.state->active && pipe->needs_reset &&
+		    pipe->recovery_attempts < DC9X00_RECOVERY_LIMIT) {
+			pipe->recovery_attempts++;
+			requested = true;
+		}
+	}
+	spin_unlock_irqrestore(&priv->intr_lock, flags);
+	if (!requested)
+		return 0;
+
+	state = drm_atomic_commit_alloc(&priv->drm);
+	if (!state)
+		return -ENOMEM;
+	state->acquire_ctx = ctx;
+	for (i = 0; i < priv->num_pipes; i++) {
+		struct drm_crtc *crtc = &priv->pipes[i].crtc;
+		struct drm_crtc_state *cstate;
+
+		if (!crtc->state->active)
+			continue;
+		cstate = drm_atomic_get_crtc_state(state, crtc);
+		if (IS_ERR(cstate)) {
+			ret = PTR_ERR(cstate);
+			goto out;
+		}
+		cstate->connectors_changed = true;
+	}
+	ret = drm_atomic_commit(state);
+out:
+	drm_atomic_commit_put(state);
+	return ret;
+}
+
+static void dc9x00_recover_outputs(struct work_struct *work)
+{
+	struct dc9x00_drm *priv = container_of(work, struct dc9x00_drm, recovery_work);
+	struct drm_device *dev = &priv->drm;
+	struct drm_modeset_acquire_ctx ctx;
+	int ret;
+
+	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
+	ret = dc9x00_replay_active_outputs(priv, &ctx);
+	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
+	if (ret)
+		drm_err(&priv->drm, "Frame timeout recovery failed: %d\n", ret);
 }
 
 static int dc9x00_plane_atomic_check(struct drm_plane *plane,
@@ -416,6 +613,9 @@ static void dc9x00_plane_atomic_update(struct drm_plane *plane,
 	dma_addr_t paddr;
 	u8 id = pipe->id;
 	u32 fmt, cfg, w, h, roi_orig;
+
+	if (READ_ONCE(pipe->needs_reset))
+		return;
 
 	if (!pipe->active || !fb || !pstate->visible) {
 		if (pipe->active) {
@@ -471,7 +671,7 @@ static void dc9x00_plane_atomic_disable(struct drm_plane *plane,
 	struct dc9x00_drm *priv = pipe->priv;
 	u8 id = pipe->id;
 
-	if (!pipe->active)
+	if (!pipe->active || READ_ONCE(pipe->needs_reset))
 		return;
 
 	writel(0, priv->base + DC9X00_SH_LAYER_CONFIG(id));
@@ -492,6 +692,45 @@ static const struct drm_plane_funcs dc9x00_plane_funcs = {
 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
 };
+
+static void dc9x00_program_te_counters(struct dc9x00_pipe *pipe,
+				       const struct drm_display_mode *mode)
+{
+	struct dc9x00_drm *priv = pipe->priv;
+	u32 te_fps, te_usec, sys_us, active_us, line_cycles, sys_cycles;
+	u32 h = mode->vdisplay;
+	u8 id = pipe->id;
+
+	laguna_panel_get_te_info(mode, &te_fps, &te_usec);
+	sys_us = USEC_PER_SEC / max_t(u32, 1, te_fps);
+	active_us = sys_us > te_usec ? sys_us - te_usec : sys_us;
+	line_cycles = mult_frac(active_us, 100 * 99, 100 * max_t(u32, 1, h));
+	writel((line_cycles & 0xffff) | ((h & 0xffff) << 16),
+	       priv->base + DC9X00_SH_OUTPUT_SCANOUT_COUNTER(id));
+	writel(0, priv->base + DC9X00_OUTPUT_SCANOUT_DELAY_COUNTER(id));
+
+	sys_cycles = mult_frac(sys_us, 100 * 90, 100 * max_t(u32, 1, h));
+	writel((sys_cycles & 0xffff) | ((h & 0xffff) << 16),
+	       priv->base + DC9X00_SH_OUTPUT_SYSTEM_COUNTER(id));
+	writel(200 * 100, priv->base + DC9X00_OUTPUT_SYS_DELAY_COUNTER(id));
+}
+
+/* Both before panel prepare and after a BE reset, release isolation
+ * before accessing the output clock CSR. The readbacks flush posted writes.
+ */
+static void dc9x00_enable_output_clock(struct dc9x00_drm *priv, u8 id)
+{
+	u32 iso;
+
+	lockdep_assert_held(&priv->hw_lock);
+	lockdep_assert_held(&priv->intr_lock);
+	iso = readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
+	writel(iso & ~DC9X00_CLK_DOMAIN_ISO_DSI(id),
+	       priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
+	readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
+	writel(1, priv->base + DC9X00_SH_OUTPUT_CLK_EN(id));
+	readl(priv->base + DC9X00_SH_OUTPUT_CLK_EN(id));
+}
 
 static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 				      struct drm_atomic_commit *state)
@@ -520,49 +759,30 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 	u32 vfp = mode->vsync_start - mode->vdisplay;
 	u32 vsa = mode->vsync_end - mode->vsync_start;
 	u32 vbp = mode->vtotal - mode->vsync_end;
-	u32 te_fps, te_usec, sys_us, active_us, line_cycles, sys_cycles, urgent;
-	u32 intr_bits, intr_en, iso;
+	u32 urgent;
+	u32 intr_bits, intr_en;
 	unsigned long flags;
-	int ret;
 
-	ret = pm_runtime_resume_and_get(priv->dev);
-	if (ret < 0) {
-		dev_err(priv->dev, "failed to power on DPU domains: %d\n", ret);
-		return;
-	}
-
-	mutex_lock(&priv->hw_lock);
+	lockdep_assert_held(&priv->hw_lock);
+	/* Keep one reference per running pipe after the commit reference drops. */
+	pm_runtime_get_noresume(priv->dev);
 
 	dev_info(priv->dev, "DC9x00 pipe%u ID=%#x Rev=%#x Prod=%#x (%ux%u)\n",
 		 id, readl(priv->base + DC9X00_CHIP_ID),
 		 readl(priv->base + DC9X00_CHIP_REV),
 		 readl(priv->base + DC9X00_PRODUCT_ID), w, h);
 
-	if (!priv->active_mask) {
-		dc9x00_sw_reset(priv);
-		dc9x00_force_be_csr_read(priv);
-		writel(readl(priv->base + DC9X00_BE_INTR_STATUS),
-		       priv->base + DC9X00_BE_INTR_STATUS);
-		writel(readl(priv->base + DC9X00_BE_INTR_STATUS1),
-		       priv->base + DC9X00_BE_INTR_STATUS1);
-		writel(readl(priv->base + DC9X00_BE_INTR_OVERFLOW),
-		       priv->base + DC9X00_BE_INTR_OVERFLOW);
-		writel(0, priv->base + DC9X00_BE_INTR_ENABLE);
-	}
+	if (!priv->active_mask)
+		dc9x00_reset_outputs(priv);
 
 	intr_bits = DC9X00_BE_OUTPATH_FRM_START(id) |
 		    DC9X00_BE_OUTPATH_FRM_DONE(id) |
 		    DC9X00_BE_OUTPATH_TE_RISING(id);
 
 	spin_lock_irqsave(&priv->intr_lock, flags);
-	iso = readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
-	iso &= ~DC9X00_CLK_DOMAIN_ISO_DSI(id);
-	writel(iso, priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
-	readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
-
-	/* Output clock must be enabled before writing Output CSRs */
-	writel(1, priv->base + DC9X00_SH_OUTPUT_CLK_EN(id));
-	readl(priv->base + DC9X00_SH_OUTPUT_CLK_EN(id));
+	if (!drm_atomic_get_old_crtc_state(state, crtc)->active)
+		pipe->recovery_attempts = 0;
+	dc9x00_enable_output_clock(priv, id);
 
 	writel(intr_bits | DC9X00_BE_OUTPATH_UNDERRUN(id),
 	       priv->base + DC9X00_BE_INTR_STATUS);
@@ -617,18 +837,7 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 	       priv->base + DC9X00_SH_OUTPUT_IPI_FORMAT(id));
 	writel(DC9X00_IPI_DEPTH_BITS8, priv->base + DC9X00_SH_OUTPUT_IPI_DEPTH(id));
 
-	laguna_panel_get_te_info(mode, &te_fps, &te_usec);
-	sys_us = USEC_PER_SEC / max_t(u32, 1, te_fps);
-	active_us = sys_us > te_usec ? sys_us - te_usec : sys_us;
-	line_cycles = mult_frac(active_us, 100 * 99, 100 * max_t(u32, 1, h));
-	writel((line_cycles & 0xffff) | ((h & 0xffff) << 16),
-	       priv->base + DC9X00_SH_OUTPUT_SCANOUT_COUNTER(id));
-	writel(0, priv->base + DC9X00_OUTPUT_SCANOUT_DELAY_COUNTER(id));
-
-	sys_cycles = mult_frac(sys_us, 100 * 90, 100 * max_t(u32, 1, h));
-	writel((sys_cycles & 0xffff) | ((h & 0xffff) << 16),
-	       priv->base + DC9X00_SH_OUTPUT_SYSTEM_COUNTER(id));
-	writel(200 * 100, priv->base + DC9X00_OUTPUT_SYS_DELAY_COUNTER(id));
+	dc9x00_program_te_counters(pipe, mode);
 
 	urgent = readl(priv->base + DC9X00_SH_OUTPUT_URGENT_VALUE(id));
 	urgent = (urgent & ~DC9X00_URGENT_VALUE_MASK) |
@@ -638,7 +847,6 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	WRITE_ONCE(pipe->active, true);
 	WRITE_ONCE(priv->active_mask, priv->active_mask | BIT(id));
-	mutex_unlock(&priv->hw_lock);
 
 	dc9x00_update_fabric_qos(priv);
 
@@ -671,13 +879,15 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 	unsigned long flags;
 
 	timer_delete_sync(&pipe->commit_watchdog);
-	dc9x00_complete_pending_event(pipe);
+	spin_lock_irqsave(&priv->intr_lock, flags);
+	dc9x00_complete_pending_event_locked(pipe, -ECANCELED);
+	spin_unlock_irqrestore(&priv->intr_lock, flags);
 	drm_crtc_vblank_off(crtc);
 
-	mutex_lock(&priv->hw_lock);
+	lockdep_assert_held(&priv->hw_lock);
 	if (!pipe->active) {
-		mutex_unlock(&priv->hw_lock);
-		dc9x00_send_crtc_vblank_event(crtc, cstate);
+		if (!cstate->active)
+			dc9x00_send_crtc_vblank_event(crtc, cstate);
 		return;
 	}
 
@@ -714,12 +924,15 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 	}
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
 
+	if (!READ_ONCE(pipe->needs_reset))
+		dc9x00_put_scanout_buffers(pipe);
 	pm_runtime_put_sync(priv->dev);
-	mutex_unlock(&priv->hw_lock);
 
 	dc9x00_update_fabric_qos(priv);
 
-	dc9x00_send_crtc_vblank_event(crtc, cstate);
+	/* An active-to-active modeset presents its event on the new frame. */
+	if (!cstate->active)
+		dc9x00_send_crtc_vblank_event(crtc, cstate);
 }
 
 static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
@@ -728,6 +941,8 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct dc9x00_pipe *pipe = pipe_from_crtc(crtc);
 	struct dc9x00_drm *priv = pipe->priv;
 	struct drm_crtc_state *cstate = drm_atomic_get_new_crtc_state(state, crtc);
+	struct drm_framebuffer *retired_fb = NULL;
+	struct drm_plane_state *pstate;
 	u8 id = pipe->id;
 	u32 mux;
 	unsigned long flags;
@@ -737,20 +952,34 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 		return;
 	}
 
+	/* Join the old callback before arming another flip on this pipe. */
+	if (cstate->event)
+		timer_delete_sync(&pipe->commit_watchdog);
+	spin_lock_irqsave(&priv->intr_lock, flags);
+	if (pipe->needs_reset) {
+		dc9x00_request_recovery_locked(pipe);
+		pipe->pending_event = cstate->event;
+		cstate->event = NULL;
+		dc9x00_complete_pending_event_locked(pipe, -EIO);
+		spin_unlock_irqrestore(&priv->intr_lock, flags);
+		return;
+	}
+
+	pstate = drm_atomic_get_new_plane_state(state, &pipe->primary);
+	if (pstate) {
+		struct drm_framebuffer *fb = pstate->visible ? pstate->fb : NULL;
+
+		if (fb)
+			drm_framebuffer_get(fb);
+		retired_fb = pipe->previous_fb;
+		pipe->previous_fb = pipe->submitted_fb;
+		pipe->submitted_fb = fb;
+	}
+
 	writel(DC9X00_LAYER0_REG_SWITCH, priv->base + DC9X00_LAYER_CONFIG(id));
 	writel(DC9X00_PANEL0_REG_SWITCH, priv->base + DC9X00_PANEL_CONFIG(id));
 	writel(DC9X00_OUTPUT0_REG_SWITCH, priv->base + DC9X00_OUTPUT_CONFIG(id));
 
-	if (cstate->event) {
-		spin_lock_irqsave(&pipe->event_lock, flags);
-		WARN_ON(pipe->pending_event);
-		pipe->pending_event = cstate->event;
-		cstate->event = NULL;
-		spin_unlock_irqrestore(&pipe->event_lock, flags);
-		mod_timer(&pipe->commit_watchdog, jiffies + msecs_to_jiffies(50));
-	}
-
-	spin_lock_irqsave(&priv->intr_lock, flags);
 	mux = readl(priv->base + DC9X00_POST_PROCESS_OUT);
 	mux = (mux & ~DC9X00_POST_MUX_OUT_MASK(id)) | DC9X00_POST_MUX_OUT_VAL(id);
 	writel(mux, priv->base + DC9X00_POST_PROCESS_OUT);
@@ -758,10 +987,19 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 	WRITE_ONCE(pipe->frame_pending, true);
 	writel(DC9X00_BE_OUTPATH_FRM_START(id) | DC9X00_BE_OUTPATH_UNDERRUN(id),
 	       priv->base + DC9X00_BE_INTR_STATUS);
-	spin_unlock_irqrestore(&priv->intr_lock, flags);
 
 	writel(0x1, priv->base + DC9X00_OUTPUT_START(id));
 	writel(0x1, priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
+
+	if (cstate->event) {
+		WARN_ON(pipe->pending_event);
+		pipe->pending_event = cstate->event;
+		cstate->event = NULL;
+		mod_timer(&pipe->commit_watchdog, jiffies + msecs_to_jiffies(50));
+	}
+	spin_unlock_irqrestore(&priv->intr_lock, flags);
+	if (retired_fb)
+		drm_framebuffer_put(retired_fb);
 }
 
 static const struct drm_crtc_helper_funcs dc9x00_crtc_helper_funcs = {
@@ -802,64 +1040,255 @@ static int dc9x00_dumb_create(struct drm_file *file_priv, struct drm_device *dev
 	return drm_gem_dma_dumb_create_internal(file_priv, dev, args);
 }
 
-static void dc9x00_prepare_active_pipe_clocks(struct drm_device *dev,
-					      struct drm_atomic_commit *state)
+struct dc9x00_modeset_pipes {
+	u32 enabling;
+	bool changed;
+};
+
+static struct dc9x00_modeset_pipes dc9x00_modeset_pipes(struct drm_atomic_commit *state)
 {
-	struct dc9x00_drm *priv = to_dc9x00(dev);
+	struct dc9x00_modeset_pipes masks = {};
 	struct drm_crtc *crtc;
 	struct drm_crtc_state *cstate;
-	unsigned long flags;
-	u32 iso;
 	int i;
 
-	mutex_lock(&priv->hw_lock);
-	if (!priv->active_mask) {
-		mutex_unlock(&priv->hw_lock);
-		return;
-	}
-
-	spin_lock_irqsave(&priv->intr_lock, flags);
-	iso = readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
 	for_each_new_crtc_in_state(state, crtc, cstate, i) {
-		struct dc9x00_pipe *pipe = pipe_from_crtc(crtc);
-
-		if (!cstate->active || !drm_atomic_crtc_needs_modeset(cstate))
+		if (!drm_atomic_crtc_needs_modeset(cstate))
 			continue;
 
-		iso &= ~DC9X00_CLK_DOMAIN_ISO_DSI(pipe->id);
-		writel(1, priv->base + DC9X00_SH_OUTPUT_CLK_EN(pipe->id));
+		masks.changed = true;
+		if (cstate->active)
+			masks.enabling |= BIT(pipe_from_crtc(crtc)->id);
 	}
-	writel(iso, priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
-	readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
+	return masks;
+}
+
+static void dc9x00_prepare_active_pipe_clocks(struct dc9x00_drm *priv, u32 enabling)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	lockdep_assert_held(&priv->hw_lock);
+	if (!priv->active_mask)
+		dc9x00_force_be_csr_read(priv);
+
+	spin_lock_irqsave(&priv->intr_lock, flags);
+	for (i = 0; i < priv->num_pipes; i++) {
+		if (enabling & BIT(i))
+			dc9x00_enable_output_clock(priv, i);
+	}
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
-	mutex_unlock(&priv->hw_lock);
+}
+
+/* Observe fresh TE edges. In particular, a second switch must not use a
+ * timestamp or pulse width left over from the previous refresh rate.
+ * Allow four periods per cadence check (about 100 ms combined for 60/120,
+ * plus jiffy rounding). A fallback then incurs the usual full modeset.
+ */
+static s64 dc9x00_wait_te_period(struct dc9x00_pipe *pipe, u32 hz)
+{
+	s64 seen = atomic64_read(&pipe->last_te_ns);
+	s64 period = div_u64(NSEC_PER_SEC, hz);
+	unsigned long timeout = usecs_to_jiffies(4 * USEC_PER_SEC / hz) + 1;
+	unsigned long flags;
+	int matched = 0;
+	int i;
+
+	for (i = 0; i < 6; i++) {
+		s64 edge, prev;
+
+		timeout = wait_event_timeout(*drm_crtc_vblank_waitqueue(&pipe->crtc),
+					     atomic64_read(&pipe->last_te_ns) != seen, timeout);
+		if (!timeout)
+			break;
+		spin_lock_irqsave(&pipe->priv->intr_lock, flags);
+		edge = atomic64_read(&pipe->last_te_ns);
+		prev = pipe->previous_te_ns;
+		spin_unlock_irqrestore(&pipe->priv->intr_lock, flags);
+
+		/* A descheduled reader can miss edges. Measure consecutive IRQs,
+		 * otherwise two 120 Hz periods could look like one at 60 Hz.
+		 */
+		if (prev != seen || abs(edge - prev - period) >= period / 10)
+			matched = 0;
+		else if (++matched == 2)
+			return edge;
+		seen = edge;
+	}
+	return 0;
+}
+
+static bool dc9x00_try_refresh_switch(struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *old, *new, *before = NULL, *after = NULL;
+	struct dc9x00_pipe *pipe = NULL;
+	struct drm_crtc *crtc;
+	s64 edge, period, deadline, delay, age;
+	const char *reason;
+	u32 hz, te_us;
+	int i, ret;
+
+	for_each_oldnew_crtc_in_state(state, crtc, old, new, i) {
+		if (!drm_atomic_crtc_needs_modeset(new))
+			continue;
+		if (pipe || !old->active || !new->active || !new->enable || !new->mode_changed ||
+		    new->active_changed || new->connectors_changed || new->color_mgmt_changed ||
+		    new->self_refresh_active || old->self_refresh_active ||
+		    new->connector_mask != old->connector_mask ||
+		    new->encoder_mask != old->encoder_mask)
+			return false;
+		pipe = pipe_from_crtc(crtc);
+		if (new->connector_mask != drm_connector_mask(pipe->connector) ||
+		    new->encoder_mask != drm_encoder_mask(&pipe->encoder))
+			return false;
+		before = old;
+		after = new;
+	}
+
+	if (!pipe || READ_ONCE(pipe->needs_reset) || !READ_ONCE(pipe->active) ||
+	    !dw_dsi2h_can_switch_rate(pipe->bridge, &before->adjusted_mode, &after->adjusted_mode))
+		return false;
+
+	laguna_panel_get_te_info(&before->adjusted_mode, &hz, &te_us);
+	edge = dc9x00_wait_te_period(pipe, hz);
+	if (!edge || READ_ONCE(pipe->frame_pending)) {
+		reason = "old cadence or pending frame";
+		goto fallback;
+	}
+
+	/* Google's gs_panel_wait_for_cmd_tx_window uses TE-low, leaving
+	 * one millisecond before the next rising edge. The IRQ timestamp
+	 * bounds the reader's wake latency; the physical IRQ latency is unknown.
+	 */
+	period = div_u64(NSEC_PER_SEC, hz);
+	deadline = edge + period - NSEC_PER_MSEC;
+	age = ktime_us_delta(ktime_get(), edge);
+	if (age < 0 || age > div_s64(period, 4 * NSEC_PER_USEC)) {
+		reason = "late TE wake";
+		goto fallback;
+	}
+	delay = DIV_ROUND_UP(te_us * 105, 100) - age;
+	if (delay > 0)
+		usleep_range(delay, delay + 100);
+	/* Reserve two milliseconds for the whole LP command sequence. Each
+	 * packet still checks the deadline if transmission takes longer.
+	 */
+	if (ktime_get() > deadline - 2 * NSEC_PER_MSEC ||
+	    atomic64_read(&pipe->last_te_ns) != edge) {
+		reason = "missed TE window";
+		goto fallback;
+	}
+
+	ret = dw_dsi2h_switch_rate(pipe->bridge, &after->adjusted_mode, deadline);
+	if (ret || ktime_get_ns() >= deadline) {
+		reason = "DCS sequence failed or late";
+		goto fallback;
+	}
+	if (!dc9x00_wait_te_period(pipe, drm_mode_vrefresh(&after->adjusted_mode))) {
+		reason = "target TE cadence";
+		goto fallback;
+	}
+
+	lockdep_assert_held(&pipe->priv->hw_lock);
+	dc9x00_program_te_counters(pipe, &after->adjusted_mode);
+	drm_dbg_kms(state->dev, "pipe%u live refresh %u -> %u Hz\n", pipe->id, hz,
+		    drm_mode_vrefresh(&after->adjusted_mode));
+	return true;
+
+fallback:
+	dev_warn_ratelimited(pipe->priv->dev, "pipe%u live refresh fallback (%s)\n",
+			     pipe->id, reason);
+	return false;
+}
+
+/* Count the path actually taken for an in-place 60/120 request, including
+ * requests that could not enter the fast path. Fold, DPMS and recovery at
+ * the same rate are separate operations. TE counts confirm physical cadence.
+ */
+static void dc9x00_count_refresh_switch(struct drm_atomic_commit *state, bool live)
+{
+	struct drm_crtc_state *old, *new;
+	struct drm_crtc *crtc;
+	int i;
+
+	for_each_oldnew_crtc_in_state(state, crtc, old, new, i) {
+		struct dc9x00_pipe *pipe = pipe_from_crtc(crtc);
+		struct dc9x00_refresh_counts *counts = &pipe->refresh_counts;
+		int before, after;
+
+		lockdep_assert_held(&pipe->priv->hw_lock);
+		if (!old->active || !new->active || !new->mode_changed ||
+		    !old->connector_mask || old->connector_mask != new->connector_mask ||
+		    old->mode.hdisplay != new->mode.hdisplay ||
+		    old->mode.vdisplay != new->mode.vdisplay)
+			continue;
+
+		before = drm_mode_vrefresh(&old->mode);
+		after = drm_mode_vrefresh(&new->mode);
+		if (before == 60 && after == 120) {
+			if (live)
+				counts->live_to_120++;
+			else
+				counts->full_to_120++;
+		} else if (before == 120 && after == 60) {
+			if (live)
+				counts->live_to_60++;
+			else
+				counts->full_to_60++;
+		}
+	}
 }
 
 static void dc9x00_atomic_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_device *dev = state->dev;
+	struct dc9x00_drm *priv = to_dc9x00(dev);
+	struct dc9x00_modeset_pipes masks = dc9x00_modeset_pipes(state);
+	bool live;
 
-	drm_atomic_helper_commit_modeset_disables(dev, state);
-
-	/*
-	 * Ensure enabling pipes have their DPU-to-DSI clock domain un-isolated
-	 * and output CSR clock active before DSI2H/panel pre_enable runs.
+	/* Disjoint CRTCs can have concurrent commit workers. A last-disable
+	 * on the other pipe must not gate clocks during bridge pre_enable.
+	 * A live rate switch also holds the lock during its bounded TE waits.
 	 */
-	dc9x00_prepare_active_pipe_clocks(dev, state);
+	if (masks.changed)
+		mutex_lock(&priv->hw_lock);
 
-	/*
-	 * Enable the DSI2H/CDPHY/panel chain before resetting BE and bringing
-	 * up DC9x00 Output, then commit planes after pipe->active is true.
-	 */
-	drm_atomic_helper_commit_encoder_bridge_pre_enable(dev, state);
-	drm_atomic_helper_commit_encoder_bridge_enable(dev, state);
-	drm_atomic_helper_commit_crtc_enable(dev, state);
+	live = masks.enabling && dc9x00_try_refresh_switch(state);
+	if (live) {
+		drm_atomic_helper_update_legacy_modeset_state(dev, state);
+		drm_atomic_helper_calc_timestamping_constants(state);
+		drm_atomic_helper_commit_crtc_set_mode(dev, state);
+	} else {
+		drm_atomic_helper_commit_modeset_disables(dev, state);
+
+		/*
+		 * Ensure enabling pipes have their DPU-to-DSI clock domain un-isolated
+		 * and output CSR clock active before DSI2H/panel pre_enable runs.
+		 */
+		if (masks.enabling)
+			dc9x00_prepare_active_pipe_clocks(priv, masks.enabling);
+
+		/*
+		 * Enable the DSI2H/CDPHY/panel chain before resetting BE and bringing
+		 * up DC9x00 Output, then commit planes after pipe->active is true.
+		 */
+		drm_atomic_helper_commit_encoder_bridge_pre_enable(dev, state);
+		drm_atomic_helper_commit_encoder_bridge_enable(dev, state);
+		drm_atomic_helper_commit_crtc_enable(dev, state);
+	}
+
+	if (masks.enabling)
+		dc9x00_count_refresh_switch(state, live);
+	if (masks.changed)
+		mutex_unlock(&priv->hw_lock);
+	if (masks.enabling)
+		pm_runtime_put(priv->dev);
 
 	drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
 
 	drm_atomic_helper_fake_vblank(state);
 	drm_atomic_helper_commit_hw_done(state);
-	drm_atomic_helper_wait_for_vblanks(dev, state);
+	drm_atomic_helper_wait_for_flip_done(dev, state);
 	drm_atomic_helper_cleanup_planes(dev, state);
 }
 
@@ -867,10 +1296,32 @@ static const struct drm_mode_config_helper_funcs dc9x00_mode_config_helper_funcs
 	.atomic_commit_tail = dc9x00_atomic_commit_tail,
 };
 
+static int dc9x00_atomic_commit(struct drm_device *dev, struct drm_atomic_commit *state,
+				bool nonblock)
+{
+	struct dc9x00_drm *priv = to_dc9x00(dev);
+	int ret;
+
+	if (state->async_update || !dc9x00_modeset_pipes(state).enabling)
+		return drm_atomic_helper_commit(dev, state, nonblock);
+
+	/* Resume before swap_state so a power failure is returned to the
+	 * caller. On success the blocking or queued tail drops this reference.
+	 */
+	ret = pm_runtime_resume_and_get(priv->dev);
+	if (ret < 0)
+		return ret;
+
+	ret = drm_atomic_helper_commit(dev, state, nonblock);
+	if (ret)
+		pm_runtime_put(priv->dev);
+	return ret;
+}
+
 static const struct drm_mode_config_funcs dc9x00_mode_config_funcs = {
 	.fb_create = drm_gem_fb_create,
 	.atomic_check = drm_atomic_helper_check,
-	.atomic_commit = drm_atomic_helper_commit,
+	.atomic_commit = dc9x00_atomic_commit,
 };
 
 DEFINE_DRM_GEM_DMA_FOPS(dc9x00_fops);
@@ -1024,20 +1475,22 @@ static int dc9x00_display_regs_show(struct seq_file *m, void *data)
 	unsigned int i;
 	int ret;
 
-	seq_printf(m, "active_mask=%#x num_pipes=%u use_te_sync=%d te_sel=%d cmd_opt=%d\n",
+	seq_printf(m, "active_mask=%#x num_pipes=%u te_sel=%d cmd_opt=%d\n",
 		   READ_ONCE(priv->active_mask), priv->num_pipes,
-		   use_te_sync, te_sel, cmd_opt);
+		   te_sel, cmd_opt);
 	for (i = 0; i < priv->num_pipes; i++) {
 		struct dc9x00_pipe *pipe = &priv->pipes[i];
 
 		seq_printf(m,
-			   "pipe%u active=%d irqs: frm_start=%lld frm_done=%lld underrun=%lld te=%lld watchdog=%lld\n",
+			   "pipe%u active=%d irqs: frm_start=%lld frm_done=%lld underrun=%lld te=%lld watchdog=%lld watchdog_latched_start=%lld needs_reset=%d\n",
 			   pipe->id, READ_ONCE(pipe->active),
 			   atomic64_read(&pipe->irq_frm_start),
 			   atomic64_read(&pipe->irq_frm_done),
 			   atomic64_read(&pipe->irq_underrun),
 			   atomic64_read(&pipe->irq_te),
-			   atomic64_read(&pipe->watchdog_fires));
+			   atomic64_read(&pipe->watchdog_fires),
+			   atomic64_read(&pipe->watchdog_latched_starts),
+			   READ_ONCE(pipe->needs_reset));
 	}
 
 	ret = pm_runtime_get_if_active(priv->dev);
@@ -1089,7 +1542,6 @@ static int dc9x00_init_pipe(struct dc9x00_drm *priv, unsigned int idx)
 
 	pipe->priv = priv;
 	pipe->id = idx;
-	spin_lock_init(&pipe->event_lock);
 	timer_setup(&pipe->commit_watchdog, dc9x00_commit_watchdog_fn, 0);
 
 	ret = drm_universal_plane_init(drm, &pipe->primary, BIT(idx),
@@ -1169,6 +1621,7 @@ static int dc9x00_probe(struct platform_device *pdev)
 
 	drm = &priv->drm;
 	priv->dev = dev;
+	INIT_WORK(&priv->recovery_work, dc9x00_recover_outputs);
 	mutex_init(&priv->hw_lock);
 	mutex_init(&priv->qos_lock);
 	spin_lock_init(&priv->intr_lock);
@@ -1197,6 +1650,10 @@ static int dc9x00_probe(struct platform_device *pdev)
 		pd_cfg.pd_names = pd_names_single;
 		pd_cfg.num_pd_names = ARRAY_SIZE(pd_names_single);
 	}
+
+	ret = devm_add_action_or_reset(dev, dc9x00_release_scanout_buffers, priv);
+	if (ret)
+		return ret;
 
 	ret = devm_pm_domain_attach_list(dev, &pd_cfg, &priv->pd_list);
 	if (ret < 0)
@@ -1258,6 +1715,7 @@ static void dc9x00_remove(struct platform_device *pdev)
 
 	dc9x00_gpu_probe_debugfs_cleanup();
 	debugfs_remove_recursive(priv->debug_dir);
+	disable_work_sync(&priv->recovery_work);
 	drm_dev_unplug(&priv->drm);
 	drm_atomic_helper_shutdown(&priv->drm);
 	for (i = 0; i < priv->num_pipes; i++)
@@ -1269,15 +1727,103 @@ static void dc9x00_shutdown(struct platform_device *pdev)
 {
 	struct dc9x00_drm *priv = platform_get_drvdata(pdev);
 
-	if (priv)
+	if (priv) {
+		disable_work_sync(&priv->recovery_work);
 		drm_atomic_helper_shutdown(&priv->drm);
+	}
 }
+
+static int dc9x00_suspend(struct device *dev)
+{
+	struct dc9x00_drm *priv = dev_get_drvdata(dev);
+	int ret;
+
+	disable_work_sync(&priv->recovery_work);
+	ret = drm_mode_config_helper_suspend(&priv->drm);
+	if (ret)
+		enable_and_queue_work(system_long_wq, &priv->recovery_work);
+	return ret;
+}
+
+static int dc9x00_resume(struct device *dev)
+{
+	struct dc9x00_drm *priv = dev_get_drvdata(dev);
+	int ret;
+
+	ret = drm_mode_config_helper_resume(&priv->drm);
+	enable_and_queue_work(system_long_wq, &priv->recovery_work);
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(dc9x00_pm_ops, dc9x00_suspend, dc9x00_resume);
 
 static const struct of_device_id dc9x00_of_match[] = {
 	{ .compatible = "verisilicon,dc9x00" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, dc9x00_of_match);
+
+/* Sample acknowledged TE edges without accessing registers on an idle pipe. */
+static ssize_t te_counts_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct dc9x00_drm *priv = dev_get_drvdata(dev);
+	ssize_t len = 0;
+	unsigned int i;
+
+	for (i = 0; i < priv->num_pipes; i++)
+		len += sysfs_emit_at(buf, len, "%s%lld", i ? " " : "",
+				     atomic64_read(&priv->pipes[i].irq_te));
+
+	return len + sysfs_emit_at(buf, len, "\n");
+}
+static DEVICE_ATTR_RO(te_counts);
+
+/* Failed page-flip notifications queued to userspace, in pipe order. */
+static ssize_t flip_error_counts_show(struct device *dev, struct device_attribute *attr,
+				      char *buf)
+{
+	struct dc9x00_drm *priv = dev_get_drvdata(dev);
+	ssize_t len = 0;
+	unsigned int i;
+
+	for (i = 0; i < priv->num_pipes; i++)
+		len += sysfs_emit_at(buf, len, "%s%lld", i ? " " : "",
+				     atomic64_read(&priv->pipes[i].failed_flip_events));
+
+	return len + sysfs_emit_at(buf, len, "\n");
+}
+static DEVICE_ATTR_RO(flip_error_counts);
+
+/* One row per pipe: id live_to_60 live_to_120 full_to_60 full_to_120.
+ * Full modesets are counted even if panel prepare failed.
+ */
+static ssize_t refresh_switch_counts_show(struct device *dev, struct device_attribute *attr,
+					  char *buf)
+{
+	struct dc9x00_drm *priv = dev_get_drvdata(dev);
+	ssize_t len = 0;
+	unsigned int i;
+
+	mutex_lock(&priv->hw_lock);
+	for (i = 0; i < priv->num_pipes; i++) {
+		const struct dc9x00_refresh_counts *c = &priv->pipes[i].refresh_counts;
+
+		len += sysfs_emit_at(buf, len, "%u %llu %llu %llu %llu\n", i,
+				     c->live_to_60, c->live_to_120, c->full_to_60, c->full_to_120);
+	}
+	mutex_unlock(&priv->hw_lock);
+	return len;
+}
+static DEVICE_ATTR_RO(refresh_switch_counts);
+
+static struct attribute *dc9x00_attrs[] = {
+	&dev_attr_te_counts.attr,
+	&dev_attr_flip_error_counts.attr,
+	&dev_attr_refresh_switch_counts.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(dc9x00);
 
 static struct platform_driver dc9x00_platform_driver = {
 	.probe = dc9x00_probe,
@@ -1286,6 +1832,8 @@ static struct platform_driver dc9x00_platform_driver = {
 	.driver = {
 		.name = "dc9x00",
 		.of_match_table = dc9x00_of_match,
+		.pm = pm_sleep_ptr(&dc9x00_pm_ops),
+		.dev_groups = dc9x00_groups,
 	},
 };
 

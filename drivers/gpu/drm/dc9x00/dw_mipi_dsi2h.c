@@ -50,6 +50,8 @@ struct dw_dsi2h {
 	u32 ppi_width;
 	bool dsc_enabled;
 	bool host_ready;
+	struct task_struct *rate_owner;
+	s64 rate_deadline_ns; /* Nonzero only during the panel's live DCS sequence. */
 };
 
 static inline struct dw_dsi2h *host_to_dsi2h(struct mipi_dsi_host *host)
@@ -94,12 +96,21 @@ static int dw_dsi2h_set_op_mode(struct dw_dsi2h *ctx, u32 mode)
 
 static int dw_dsi2h_wait_cri_idle(struct dw_dsi2h *ctx)
 {
+	unsigned int timeout_us = DSI2H_POLL_TIMEOUT_US;
 	u32 sts;
 	int ret;
 
+	if (ctx->rate_deadline_ns) {
+		s64 remaining = ktime_us_delta(ctx->rate_deadline_ns, ktime_get());
+
+		if (remaining <= 0)
+			return -ETIMEDOUT;
+		timeout_us = min_t(s64, timeout_us, remaining);
+	}
+
 	ret = readl_poll_timeout(ctx->regs + DSI2H_CORE_STATUS, sts,
 				 !(sts & DSI2H_CORE_CRI_BUSY),
-				 DSI2H_POLL_INTERVAL_US, DSI2H_POLL_TIMEOUT_US);
+				 DSI2H_POLL_INTERVAL_US, timeout_us);
 	if (ret)
 		dw_dsi2h_dump_diag(ctx, "cri_idle_timeout");
 	return ret;
@@ -214,6 +225,8 @@ static ssize_t dw_dsi2h_cri_submit(struct dw_dsi2h *ctx,
 {
 	const u8 *tx = pkt->payload;
 	size_t len = pkt->payload_length;
+	unsigned long flags = 0;
+	bool timed = ctx->rate_deadline_ns != 0;
 	u32 word;
 	ssize_t ret;
 
@@ -224,6 +237,20 @@ static ssize_t dw_dsi2h_cri_submit(struct dw_dsi2h *ctx,
 		if (msg->flags & MIPI_DSI_MSG_USE_LPM)
 			word |= DSI2H_CRI_TX_MODE_LP;
 		writel(word, ctx->regs + DSI2H_CRI_TX_HDR);
+	}
+
+	/* A Rango rate packet has at most two payload words. Keep the final
+	 * deadline check, payload and header together across local IRQs.
+	 * Poll for completion with interrupts enabled.
+	 */
+	if (timed) {
+		if (len > 2 * sizeof(word))
+			return -EMSGSIZE;
+		local_irq_save(flags);
+		if (ktime_get_ns() >= ctx->rate_deadline_ns) {
+			local_irq_restore(flags);
+			return -ETIMEDOUT;
+		}
 	}
 
 	while (len) {
@@ -246,6 +273,8 @@ static ssize_t dw_dsi2h_cri_submit(struct dw_dsi2h *ctx,
 		word |= DSI2H_CRI_HDR_LONG;
 
 	writel(word, ctx->regs + DSI2H_CRI_TX_HDR);
+	if (timed)
+		local_irq_restore(flags);
 
 	if (msg->rx_len) {
 		ret = dw_dsi2h_cri_read(ctx, msg);
@@ -267,6 +296,7 @@ static ssize_t dw_dsi2h_host_transfer(struct mipi_dsi_host *host,
 {
 	struct dw_dsi2h *ctx = host_to_dsi2h(host);
 	struct mipi_dsi_packet pkt;
+	bool rate_batch = READ_ONCE(ctx->rate_owner) == current;
 	ssize_t ret;
 
 	if (!msg->tx_buf && msg->tx_len)
@@ -278,7 +308,10 @@ static ssize_t dw_dsi2h_host_transfer(struct mipi_dsi_host *host,
 	if (ret)
 		return ret;
 
-	mutex_lock(&ctx->lock);
+	if (!rate_batch)
+		mutex_lock(&ctx->lock);
+	else if (WARN_ON_ONCE(msg->rx_len))
+		return -EINVAL;
 	if (!ctx->host_ready) {
 		ret = -EPERM;
 		goto out_unlock;
@@ -286,17 +319,21 @@ static ssize_t dw_dsi2h_host_transfer(struct mipi_dsi_host *host,
 
 	ret = dw_dsi2h_wait_cri_idle(ctx);
 	if (ret) {
+		if (ctx->rate_deadline_ns)
+			goto out_unlock;
 		ret = dw_dsi2h_recover_cri(ctx);
 		if (ret)
 			goto out_unlock;
 	}
 
 	ret = dw_dsi2h_cri_submit(ctx, msg, &pkt);
-	if (ret == -ETIMEDOUT && !msg->rx_len && !dw_dsi2h_recover_cri(ctx))
+	if (ret == -ETIMEDOUT && !ctx->rate_deadline_ns && !msg->rx_len &&
+	    !dw_dsi2h_recover_cri(ctx))
 		ret = dw_dsi2h_cri_submit(ctx, msg, &pkt);
 
 out_unlock:
-	mutex_unlock(&ctx->lock);
+	if (!rate_batch)
+		mutex_unlock(&ctx->lock);
 	return ret;
 }
 
@@ -555,6 +592,38 @@ static const struct drm_bridge_funcs dw_dsi2h_bridge_funcs = {
 	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
 };
+
+bool dw_dsi2h_can_switch_rate(struct drm_bridge *bridge,
+			      const struct drm_display_mode *from,
+			      const struct drm_display_mode *to)
+{
+	struct dw_dsi2h *ctx;
+
+	if (bridge->funcs != &dw_dsi2h_bridge_funcs)
+		return false;
+	ctx = bridge_to_dsi2h(bridge);
+	return ctx->host_ready && laguna_panel_can_switch_rate(ctx->dsi_dev, from, to);
+}
+
+int dw_dsi2h_switch_rate(struct drm_bridge *bridge, const struct drm_display_mode *mode,
+			 s64 deadline_ns)
+{
+	struct dw_dsi2h *ctx = bridge_to_dsi2h(bridge);
+	int ret;
+
+	/* Keep unrelated CRI clients outside the vendor unlock/latch/relock
+	 * sequence. Transfers from this synchronous panel callback already own
+	 * the host mutex.
+	 */
+	mutex_lock(&ctx->lock);
+	WRITE_ONCE(ctx->rate_owner, current);
+	ctx->rate_deadline_ns = deadline_ns;
+	ret = laguna_panel_switch_rate(ctx->dsi_dev, mode);
+	ctx->rate_deadline_ns = 0;
+	WRITE_ONCE(ctx->rate_owner, NULL);
+	mutex_unlock(&ctx->lock);
+	return ret;
+}
 
 static irqreturn_t dw_dsi2h_irq(int irq, void *data)
 {
