@@ -29,10 +29,12 @@
 #include <linux/err.h>
 #include <linux/export.h>
 #include <linux/fs.h>
+#include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -1462,6 +1464,7 @@ pvr_probe(struct platform_device *plat_dev)
 
 	drm_dev = &pvr_dev->base;
 
+	pvr_dev->device_data = of_device_get_match_data(&plat_dev->dev);
 	platform_set_drvdata(plat_dev, drm_dev);
 
 	err = pvr_power_domains_init(pvr_dev);
@@ -1613,8 +1616,56 @@ static int pvr_pm_prepare(struct device *dev)
 	return pvr_laguna_is_wedged(pvr_dev) ? -EBUSY : 0;
 }
 
+static bool pvr_queues_idle(struct pvr_device *pvr_dev)
+{
+	bool idle;
+
+	mutex_lock(&pvr_dev->queues.lock);
+	idle = list_empty(&pvr_dev->queues.active);
+	mutex_unlock(&pvr_dev->queues.lock);
+	return idle;
+}
+
+static int pvr_pm_suspend(struct device *dev)
+{
+	struct pvr_device *pvr_dev = to_pvr_device(dev_get_drvdata(dev));
+	bool idle;
+	int err;
+
+	if (!pvr_dev->laguna)
+		return 0;
+	if (!IS_ENABLED(CONFIG_SUSPEND_FREEZER))
+		return -EOPNOTSUPP;
+	if (pvr_laguna_is_wedged(pvr_dev))
+		return -EBUSY;
+
+	/* System suspend has frozen the Laguna submit workqueue. Give the
+	 * IRQ thread time to retire jobs already submitted to the firmware.
+	 * Abort the transition if a job still needs the GPU or a frozen
+	 * worker (e.g. a freelist grow). It can continue after thaw. An idle
+	 * host queue may include a timed-out job; POW_OFF and STOP still
+	 * have to confirm hardware quiescence.
+	 */
+	err = read_poll_timeout(pvr_queues_idle, idle, idle, 1000, USEC_PER_SEC,
+				false, pvr_dev);
+	if (err) {
+		dev_warn_ratelimited(dev, "GPU jobs still active at system suspend\n");
+		return -EBUSY;
+	}
+	return pm_runtime_force_suspend(dev);
+}
+
+static int pvr_pm_resume(struct device *dev)
+{
+	struct pvr_device *pvr_dev = to_pvr_device(dev_get_drvdata(dev));
+
+	return pvr_dev->laguna ? pm_runtime_force_resume(dev) : 0;
+}
+
 static const struct dev_pm_ops pvr_pm_ops = {
 	.prepare = pvr_pm_prepare,
+	.suspend = pm_sleep_ptr(pvr_pm_suspend),
+	.resume = pm_sleep_ptr(pvr_pm_resume),
 	RUNTIME_PM_OPS(pvr_power_device_suspend, pvr_power_device_resume, pvr_power_device_idle)
 };
 
