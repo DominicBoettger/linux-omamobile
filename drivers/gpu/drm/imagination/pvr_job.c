@@ -211,6 +211,9 @@ static int pvr_laguna_pack_geom(struct pvr_job *job, void *stream, u32 len,
 /* CP4A libsrv_um Setup3DCommand (0x62e00), ordinary single-view color
  * pass. Width and tile count are packed by Mesa. Stock allows a lower
  * tile count via the kick override, bounded by the HWRT's sample mode.
+ * PVRSRVSetupTilesInFlight (0x53500) returns 0/1/2 for 2/4/8 dwords.
+ * Mesa derives both USC width and pipe_width from that output-register
+ * width; the stock command stores the helper result at +0x10.
  */
 static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 				struct pvr_laguna_cmd_3d *out)
@@ -234,6 +237,9 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	    regs->view_idx)
 		return -EOPNOTSUPP;
 
+	if (regs->isp_bgobjvals & ~BIT(9))
+		return -EOPNOTSUPP;
+
 	width = regs->isp_xtp_pipe_enable;
 	tiles = regs->isp_ctl >> 16;
 	mode = regs->isp_ctl & 0xffff;
@@ -247,6 +253,10 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	memset(out, 0, sizeof(*out));
 	pvr_fw_object_get_fw_addr(rt->fw_obj, &out->shared.hwrt_data_fw_addr);
 	out->pipe_width = width;
+	/* SetupTAKick 0xa2340..0xa2350 ORs the background state into
+	 * +0x38. Color-only has no SetupZLSState depth-clear store at +0x34.
+	 */
+	out->background_control = regs->isp_bgobjvals;
 	/* Ordinary triangles and clears with default upfront-depth hint. */
 	out->isp_control[0] = 0x784000;
 	out->isp_control[1] = out->isp_control[0];
