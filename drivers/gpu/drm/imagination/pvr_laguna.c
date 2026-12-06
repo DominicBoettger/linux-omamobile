@@ -1719,15 +1719,17 @@ static int pvr_laguna_translate_kccb_cmd(const struct rogue_fwif_kccb_cmd *in,
 	}
 }
 
-void pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
-					       struct rogue_fwif_kccb_cmd *cmd,
-					       u32 *kccb_slot)
+/* A NULL payload completes an unsupported command locally for legacy
+ * callers waiting on a return slot.
+ */
+static bool pvr_laguna_send_reserved(struct pvr_device *pvr_dev,
+				     const struct pvr_laguna_fwif_kccb_cmd *fw_cmd,
+				     u32 *kccb_slot)
 {
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
 	struct pvr_laguna_fwif_ccb_ctl *ctrl;
-	struct pvr_laguna_fwif_kccb_cmd fw_cmd;
 	u32 old_woff, new_woff, rd_offset;
-	int err;
+	bool sent = false;
 
 	WARN_ON(pvr_dev->lost);
 
@@ -1763,11 +1765,7 @@ void pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 		goto out_unlock;
 	}
 
-	err = pvr_laguna_translate_kccb_cmd(cmd, &fw_cmd);
-	if (err) {
-		drm_warn_once(from_pvr_device(pvr_dev),
-			      "Unsupported Laguna KCCB cmd_type=%#x (err=%d)\n",
-			      cmd->cmd_type, err);
+	if (!fw_cmd) {
 		if (kccb_slot) {
 			*kccb_slot = old_woff;
 			WRITE_ONCE(laguna->kccb_rtn[old_woff],
@@ -1781,7 +1779,7 @@ void pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 		   PVR_LAGUNA_KCCB_RTN_NO_RESPONSE);
 	if (kccb_slot)
 		*kccb_slot = old_woff;
-	memcpy(&laguna->kccb[old_woff], &fw_cmd, sizeof(fw_cmd));
+	memcpy(&laguna->kccb[old_woff], fw_cmd, sizeof(*fw_cmd));
 	/* Ensure command payload and return slot reset reach DRAM before woff. */
 	wmb();
 	WRITE_ONCE(ctrl->write_offset, new_woff);
@@ -1792,8 +1790,25 @@ void pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 	pvr_fw_mts_schedule(pvr_dev,
 			    PVR_FWIF_DM_GP & ~ROGUE_CR_MTS_SCHEDULE_DM_CLRMSK);
 
+	sent = true;
+
 out_unlock:
 	mutex_unlock(&pvr_dev->kccb.ccb.lock);
+	return sent;
+}
+
+void pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
+					       struct rogue_fwif_kccb_cmd *cmd,
+					       u32 *kccb_slot)
+{
+	struct pvr_laguna_fwif_kccb_cmd fw_cmd;
+	int err = pvr_laguna_translate_kccb_cmd(cmd, &fw_cmd);
+
+	if (err)
+		drm_warn_once(from_pvr_device(pvr_dev),
+			      "Unsupported Laguna KCCB cmd_type=%#x (err=%d)\n",
+			      cmd->cmd_type, err);
+	pvr_laguna_send_reserved(pvr_dev, err ? NULL : &fw_cmd, kccb_slot);
 }
 
 static bool pvr_laguna_reset_reason_is_guilty(u32 reason)
@@ -1855,11 +1870,75 @@ pvr_laguna_handle_context_reset(struct pvr_device *pvr_dev,
 	pvr_laguna_dump_fw_state(pvr_dev, "ctx-reset");
 }
 
-/* Only the worker allocates pages. Leave the request at the ring head until
- * it has a reserved reply slot. Other drainers cannot consume it twice.
+/* Return false while the request must stay at the FWCCB head. Only this
+ * work item consumes freelist requests, so IRQ drainers may run while the
+ * worker rebuilds page tables without the FWCCB mutex.
  */
+static bool pvr_laguna_service_freelist(struct pvr_device *dev,
+					const struct pvr_laguna_fwif_fwccb_cmd *cmd,
+					struct list_head *worker_refs)
+{
+	struct pvr_laguna_data *laguna = dev->laguna;
+	struct pvr_laguna_fwif_kccb_cmd reply = {};
+
+	if (!worker_refs) {
+		mod_delayed_work(dev->sched_wq, &laguna->freelist_work, 0);
+		return false;
+	}
+	if (!pvr_kccb_try_reserve_slot(dev)) {
+		queue_delayed_work(dev->sched_wq, &laguna->freelist_work, msecs_to_jiffies(1));
+		return false;
+	}
+
+	mutex_unlock(&dev->fwccb.lock);
+	if (cmd->cmd_type == PVR_LAGUNA_FWCCB_CMD_FREELIST_GROW) {
+		struct rogue_fwif_kccb_cmd grow = {
+			.cmd_type = ROGUE_FWIF_KCCB_CMD_FREELIST_GROW_UPDATE,
+		};
+		u64 id = cmd->data.fl_grow.freelist_id;
+		struct pvr_free_list *fl = pvr_free_list_lookup_id(dev, id);
+
+		if (!fl) {
+			drm_err_ratelimited(from_pvr_device(dev),
+					    "Grow for unknown Laguna freelist %llu\n", id);
+			goto release_restart;
+		}
+		list_add_tail(&fl->worker_node, worker_refs);
+		pvr_free_list_grow_for_fw(fl, &grow.cmd_data.free_list_gs_data);
+		if (WARN_ON(pvr_laguna_translate_kccb_cmd(&grow, &reply)))
+			goto release_restart;
+	} else {
+		const struct pvr_laguna_fwif_fwccb_fl_reconstruct *req = &cmd->data.fl_reconstruct;
+
+		/* A larger count cannot describe a complete request in this
+		 * ring entry. Recover instead of acknowledging a truncated set.
+		 */
+		if (req->freelist_count > ARRAY_SIZE(req->freelist_ids)) {
+			drm_err_ratelimited(from_pvr_device(dev),
+					    "Invalid Laguna reconstruction count %u\n",
+					    req->freelist_count);
+			goto release_restart;
+		}
+		drm_dbg_ratelimited(from_pvr_device(dev),
+				    "Reconstructing Laguna freelists (count=%u, hwr=%u)\n",
+				    req->freelist_count, req->hwr_counter);
+		reply.cmd_type = PVR_LAGUNA_KCCB_CMD_FREELISTS_RECONSTRUCTION_UPDATE;
+		pvr_free_list_laguna_reconstruct(dev, req, &reply.data.fl_reconstruct, worker_refs);
+	}
+	if (!pvr_laguna_send_reserved(dev, &reply, NULL))
+		pvr_laguna_schedule_restart(dev);
+	goto relock;
+
+release_restart:
+	pvr_kccb_release_slot(dev);
+	pvr_laguna_schedule_restart(dev);
+relock:
+	mutex_lock(&dev->fwccb.lock);
+	return true;
+}
+
 static void pvr_laguna_drain_fwccb(struct pvr_device *pvr_dev,
-				  struct pvr_free_list **worker_ref)
+				  struct list_head *worker_refs)
 {
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
 	struct pvr_laguna_fwif_ccb_ctl *ctrl;
@@ -1889,36 +1968,14 @@ static void pvr_laguna_drain_fwccb(struct pvr_device *pvr_dev,
 		/* Observe the firmware payload published before write_offset. */
 		dma_rmb();
 		cmd = laguna->fwccb[rd_offset];
-		if (cmd.cmd_type == PVR_LAGUNA_FWCCB_CMD_FREELIST_GROW) {
-			struct rogue_fwif_kccb_cmd reply = {
-				.cmd_type = ROGUE_FWIF_KCCB_CMD_FREELIST_GROW_UPDATE,
-			};
-			u64 id = cmd.data.fl_grow.freelist_id;
-
-			if (!worker_ref || *worker_ref) {
-				mod_delayed_work(pvr_dev->sched_wq, &laguna->freelist_work, 0);
+		if (cmd.cmd_type == PVR_LAGUNA_FWCCB_CMD_FREELIST_GROW ||
+		    cmd.cmd_type == PVR_LAGUNA_FWCCB_CMD_FREELISTS_RECONSTRUCT) {
+			if (!pvr_laguna_service_freelist(pvr_dev, &cmd, worker_refs))
 				break;
-			}
-
-			*worker_ref = pvr_free_list_lookup_id(pvr_dev, id);
-			if (!*worker_ref) {
-				/* A grow reply needs a live descriptor address. */
-				drm_err_ratelimited(from_pvr_device(pvr_dev),
-						     "Grow for unknown Laguna freelist %llu\n", id);
-				pvr_laguna_schedule_restart(pvr_dev);
-			} else if (!pvr_kccb_try_reserve_slot(pvr_dev)) {
-				queue_delayed_work(pvr_dev->sched_wq, &laguna->freelist_work,
-						   msecs_to_jiffies(1));
-				break;
-			} else {
-				/* Only this work item can advance a GROW entry. IRQ
-				 * drainers can return promptly during GEM allocation.
-				 */
-				mutex_unlock(&pvr_dev->fwccb.lock);
-				pvr_free_list_grow_for_fw(*worker_ref, &reply.cmd_data.free_list_gs_data);
-				pvr_kccb_send_cmd_reserved_powered(pvr_dev, &reply, NULL);
-				mutex_lock(&pvr_dev->fwccb.lock);
-			}
+			/* Release this batch's references outside reset_sem before
+			 * collecting more. A following request queues another run.
+			 */
+			worker_refs = NULL;
 		}
 
 		/* Finish copying the entry before allowing firmware to reuse it. */
@@ -1941,12 +1998,7 @@ static void pvr_laguna_drain_fwccb(struct pvr_device *pvr_dev,
 				cmd.data.zsbuf.zs_buffer_id);
 			break;
 		case PVR_LAGUNA_FWCCB_CMD_FREELIST_GROW:
-			break;
 		case PVR_LAGUNA_FWCCB_CMD_FREELISTS_RECONSTRUCT:
-			drm_warn(from_pvr_device(pvr_dev),
-				 "Laguna FWCCB FREELISTS_RECONSTRUCT (count=%u, hwr=%u)\n",
-				 cmd.data.fl_reconstruct.freelist_count,
-				 cmd.data.fl_reconstruct.hwr_counter);
 			break;
 		case PVR_LAGUNA_FWCCB_CMD_CONTEXT_RESET:
 			pvr_laguna_handle_context_reset(pvr_dev,
@@ -2000,7 +2052,8 @@ static void pvr_laguna_freelist_worker(struct work_struct *work)
 						      struct pvr_laguna_data, freelist_work);
 	struct pvr_device *pvr_dev = laguna->pvr_dev;
 	struct drm_device *drm = from_pvr_device(pvr_dev);
-	struct pvr_free_list *ref = NULL;
+	struct pvr_free_list *fl, *next;
+	LIST_HEAD(worker_refs);
 	int idx, active;
 
 	if (!drm_dev_enter(drm, &idx))
@@ -2011,10 +2064,13 @@ static void pvr_laguna_freelist_worker(struct work_struct *work)
 		down_read(&pvr_dev->reset_sem);
 		if (!pvr_dev->lost && READ_ONCE(pvr_dev->fw_dev.initialised) &&
 		    pvr_laguna_kccb_ready(pvr_dev))
-			pvr_laguna_drain_fwccb(pvr_dev, &ref);
+			pvr_laguna_drain_fwccb(pvr_dev, &worker_refs);
 		up_read(&pvr_dev->reset_sem);
 		/* A last put can run firmware cleanup and wait for its IRQ. */
-		pvr_free_list_put(ref);
+		list_for_each_entry_safe(fl, next, &worker_refs, worker_node) {
+			list_del(&fl->worker_node);
+			pvr_free_list_put(fl);
+		}
 		pvr_power_put(pvr_dev);
 	} else if (!pm_runtime_status_suspended(drm->dev) &&
 		   READ_ONCE(pvr_dev->fw_dev.initialised)) {
