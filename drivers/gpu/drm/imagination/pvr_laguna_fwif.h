@@ -35,16 +35,16 @@ struct pvr_laguna_cmd_ta {
 	u64 other_shared;
 	u64 sample_positions;
 	u32 word_70;
-	u32 word_74;
+	u32 ppp_ctrl;
 	u32 word_78;
-	u32 words_7c[2];
+	u32 view[2];
 	u32 screen_pixel_max;
 	u32 region_tpc_strides;
 	u32 teaa;
 	u32 flags;
 	u32 words_94[3];
 	struct rogue_fwif_ufo pr_fence;
-	u64 word_a8;
+	u64 xfb_spu_info;
 };
 
 static_assert(sizeof(struct pvr_laguna_cmd_ta) == 176);
@@ -52,6 +52,53 @@ static_assert(offsetof(struct pvr_laguna_cmd_ta, rgn_header) == 0x10);
 static_assert(offsetof(struct pvr_laguna_cmd_ta, vertex_shared) == 0x58);
 static_assert(offsetof(struct pvr_laguna_cmd_ta, flags) == 0x90);
 static_assert(offsetof(struct pvr_laguna_cmd_ta, pr_fence) == 0xa0);
+
+/* CP4A production CMD3D and CMD3DPR use the same layout. Both contain
+ * the complete PBE bank and separate load and SPM background triples.
+ */
+struct pvr_laguna_cmd_3d {
+	struct rogue_fwif_cmd_geom_frag_shared shared;
+	u32 pipe_width;
+	u32 words_14[10];
+	u32 isp_view[2];
+	u32 isp_control[2];
+	u32 tiles_control[2];
+	u32 event_data;
+	u32 view;
+	u32 words_5c[3];
+	u32 screen_pixel_max[2];
+	u32 region_stride_bytes;
+	u32 merge_lower_x, merge_lower_y;
+	u32 merge_upper_x, merge_upper_y;
+	u32 merge_scale_x, merge_scale_y;
+	u32 word_8c;
+	u64 rgn_header;
+	u64 scissor;
+	u64 depth_bias[2];
+	u64 words_b0[9];
+	u64 pbe[8][3];
+	u64 border_table;
+	u64 yuv_csc;
+	u64 background[3];
+	u64 spm_background[3];
+	u64 words_1f8[3];
+	u64 sample_positions;
+	u64 word_218;
+	u32 flags;
+	u32 words_224[9];
+};
+
+static_assert(sizeof(struct pvr_laguna_cmd_3d) == 584);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, pipe_width) == 0x10);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, isp_view) == 0x3c);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, event_data) == 0x54);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, screen_pixel_max) == 0x68);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, rgn_header) == 0x90);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, scissor) == 0x98);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, pbe) == 0xf8);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, spm_background) == 0x1e0);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, sample_positions) == 0x210);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, flags) == 0x220);
 
 /* Laguna FW heap offsets inside the 32 MiB pre-mapped FW address space. */
 #define PVR_LAGUNA_FW_HEAP_SHIFT		25U
