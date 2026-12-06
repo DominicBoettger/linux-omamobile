@@ -1257,8 +1257,10 @@ static int lga_aoc_voice_start_call_locked(struct lga_aoc_audio *audio)
 		goto unwind;
 
 	/* Stock notifies CPIF before issuing MODEM_START so PCIe remains awake. */
-	modem_voice_call_notify_event(MODEM_VOICE_CALL_ON, NULL);
 	voice->notified = true;
+	ret = modem_voice_call_notify_event(MODEM_VOICE_CALL_ON, NULL);
+	if (ret < 0)
+		goto unwind;
 	voice->active = true; /* Do not assume a timed-out START was rejected. */
 	ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_MODEM_START,
 				&start, sizeof(start), NULL, 0);

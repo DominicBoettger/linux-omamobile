@@ -45,10 +45,10 @@ void unregister_modem_voice_call_event_notifier(struct notifier_block *nb)
 }
 EXPORT_SYMBOL_GPL(unregister_modem_voice_call_event_notifier);
 
-void modem_voice_call_notify_event(enum modem_voice_call_event evt, void *data)
+int modem_voice_call_notify_event(enum modem_voice_call_event evt, void *data)
 {
-	blocking_notifier_call_chain(&modem_voice_call_event_notifier,
-				     evt, data);
+	return notifier_to_errno(blocking_notifier_call_chain(
+			&modem_voice_call_event_notifier, evt, data));
 }
 EXPORT_SYMBOL_GPL(modem_voice_call_notify_event);
 
