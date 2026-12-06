@@ -297,6 +297,11 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	if (err)
 		return err;
 
+	/* The reload bank samples color attachment zero. */
+	if (!memchr_inv(regs->pbe_word[0], 0, sizeof(regs->pbe_word[0])) ||
+	    memchr_inv(&regs->pbe_word[1], 0, sizeof(regs->pbe_word) - sizeof(regs->pbe_word[0])))
+		return -EOPNOTSUPP;
+
 	if (regs->isp_oclqry_base || regs->isp_zlsctl || regs->isp_zload_store_base ||
 	    regs->isp_stencil_load_store_base || decoded.zls_stride || decoded.sls_stride ||
 	    regs->view_idx)
@@ -371,6 +376,9 @@ static int pvr_laguna_render_job_init(struct pvr_job *job, struct drm_pvr_job *a
 	void *stream, *cmd;
 	int err;
 
+	/* CP4A attachment reload is implemented for a single layer at 1x. */
+	if (job->hwrt->hwrt_dataset->max_rts != 1 || job->hwrt->hwrt_dataset->common.teaa)
+		return -EOPNOTSUPP;
 	if (args->cmd_stream_len != wire_len)
 		return -EINVAL;
 
@@ -755,11 +763,10 @@ create_job(struct pvr_device *pvr_dev,
 	if (!args->cmd_stream || !args->cmd_stream_len)
 		return ERR_PTR(-EINVAL);
 
-	/* Neither firmware ABI can consume a Rogue graphics payload. Keep both
-	 * rings untouched until TA/PR/full grouping and encoding are complete.
-	 */
+	/* Only admit native graphics on devices advertising the mandatory Mesa stream. */
 	if (pvr_dev->laguna &&
-	    (args->type == DRM_PVR_JOB_TYPE_GEOMETRY || args->type == DRM_PVR_JOB_TYPE_FRAGMENT))
+	    (args->type == DRM_PVR_JOB_TYPE_GEOMETRY || args->type == DRM_PVR_JOB_TYPE_FRAGMENT) &&
+	    !pvr_device_has_uapi_quirk(pvr_dev, PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS))
 		return ERR_PTR(-EOPNOTSUPP);
 
 	if (args->type != DRM_PVR_JOB_TYPE_GEOMETRY &&
