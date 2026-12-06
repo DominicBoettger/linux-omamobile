@@ -208,6 +208,8 @@ convert_frag_flags(u32 in_flags)
 }
 
 #define PVR_LAGUNA_FRAG_STREAM_BYTES	380U
+#define PVR_LAGUNA_D24S8_STREAM_BYTES	(PVR_LAGUNA_FRAG_STREAM_BYTES + sizeof(u32) + 3 * sizeof(u64))
+#define PVR_LAGUNA_FRAG1_ZLS_WORDS	(BIT(29) | BIT(0))
 #define PVR_LAGUNA_GEOM_MAIN_BYTES	44U
 #define PVR_LAGUNA_GEOM_STREAM_BYTES	(PVR_LAGUNA_GEOM_MAIN_BYTES + 3 * sizeof(u32))
 
@@ -273,6 +275,46 @@ static int pvr_laguna_pack_geom(struct pvr_job *job, void *stream, u32 len,
 	return 0;
 }
 
+/* Linear D24S8, one shared depth/stencil view. Word 1 has inclusive
+ * limits. The row pitch, layer stride and allocation dimensions belong to
+ * the image; the render rectangle must fit both the image and the HWRT.
+ * Mesa uses the pitch in pixels as the physical width of a linear D24S8
+ * plane, including explicit modifier pitches that cross a power of two.
+ */
+static int
+pvr_laguna_validate_d24s8(const struct rogue_fwif_cmd_frag *cmd, const u64 words[3],
+			  u32 screen_max)
+{
+	const struct rogue_fwif_frag_regs *regs = &cmd->regs;
+	u64 base = regs->isp_zload_store_base;
+	u32 stride = cmd->zls_stride;
+	u32 xmin = words[1] >> 48, xmax = (words[1] >> 32) & U16_MAX;
+	u32 ymin = (words[1] >> 16) & U16_MAX, ymax = words[1] & U16_MAX;
+	u32 pixels = ((words[2] >> 32) & U16_MAX) + 1;
+	u32 row_bytes = pixels * 4;
+	u32 height_log = (words[0] >> 29) & 31;
+
+	/* ZFORMAT = D24S8, only the four LOAD/STORE enables are variable. */
+	if ((regs->isp_zlsctl & ~(u64)(GENMASK(13, 12) | GENMASK(9, 8))) != BIT(17) ||
+	    regs->isp_bgobjdepth > GENMASK(23, 0) ||
+	    (regs->isp_bgobjvals & ~GENMASK(7, 0)) != BIT(9))
+		return -EINVAL;
+
+	if (!IS_ALIGNED(base, 16) || base != regs->isp_stencil_load_store_base ||
+	    !stride || stride != cmd->sls_stride || base < ROGUE_GENERAL_HEAP_BASE ||
+	    base > ROGUE_GENERAL_HEAP_BASE + ROGUE_GENERAL_HEAP_SIZE - stride)
+		return -EINVAL;
+
+	if ((words[0] & ~GENMASK_ULL(33, 24)) || (words[2] & ~GENMASK_ULL(47, 32)) ||
+	    ((words[0] >> 24) & 31) != ilog2(pixels) ||
+	    xmin > xmax || ymin > ymax || xmax > (screen_max & U16_MAX) ||
+	    ymax > (screen_max >> 16) || xmax >= pixels || ilog2(ymax + 1) > height_log ||
+	    (u64)row_bytes * max_t(u64, 1ULL << height_log, ymax + 1) > stride)
+		return -EINVAL;
+
+	return 0;
+}
+
 /* Ordinary single-view color pass. Width and tile count are packed by
  * Mesa. A lower tile count is allowed through the kick override, bounded
  * by the HWRT's sample mode. The tiles-in-flight code is 0/1/2 for 2/4/8
@@ -287,12 +329,25 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	const struct rogue_fwif_hwrtdata_common *common = &set->common;
 	struct rogue_fwif_cmd_frag decoded = {};
 	const struct rogue_fwif_frag_regs *regs = &decoded.regs;
+	bool d24s8 = len == PVR_LAGUNA_D24S8_STREAM_BYTES;
+	u64 zls_words[3];
 	u32 width, tiles, units, mode;
 	int err;
 
-	if (!stream || len != PVR_LAGUNA_FRAG_STREAM_BYTES || get_unaligned_le32(stream) != len)
+	if (!stream || (len != PVR_LAGUNA_FRAG_STREAM_BYTES && !d24s8) ||
+	    get_unaligned_le32(stream) != PVR_LAGUNA_FRAG_STREAM_BYTES)
 		return -EINVAL;
-	err = pvr_stream_process(job->pvr_dev, &pvr_cmd_frag_stream, stream, len, &decoded);
+	if (d24s8) {
+		const u8 *ext = (const u8 *)stream + PVR_LAGUNA_FRAG_STREAM_BYTES;
+
+		if (!pvr_device_has_uapi_quirk(job->pvr_dev, PVR_LAGUNA_QUIRK_D24S8) ||
+		    get_unaligned_le32(ext) != PVR_LAGUNA_FRAG1_ZLS_WORDS)
+			return -EINVAL;
+		for (u32 i = 0; i < ARRAY_SIZE(zls_words); i++)
+			zls_words[i] = get_unaligned_le64(ext + sizeof(u32) + i * sizeof(u64));
+	}
+	err = pvr_stream_process(job->pvr_dev, &pvr_cmd_frag_stream, stream,
+				 PVR_LAGUNA_FRAG_STREAM_BYTES, &decoded);
 	if (err)
 		return err;
 
@@ -301,10 +356,17 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	    memchr_inv(&regs->pbe_word[1], 0, sizeof(regs->pbe_word) - sizeof(regs->pbe_word[0])))
 		return -EOPNOTSUPP;
 
-	if (regs->isp_oclqry_base || regs->isp_zlsctl || regs->isp_zload_store_base ||
-	    regs->isp_stencil_load_store_base || decoded.zls_stride || decoded.sls_stride ||
-	    regs->view_idx)
+	if (regs->isp_oclqry_base || regs->view_idx)
 		return -EOPNOTSUPP;
+	if (d24s8) {
+		err = pvr_laguna_validate_d24s8(&decoded, zls_words, common->screen_pixel_max);
+		if (err)
+			return err;
+	} else if (regs->isp_zlsctl || regs->isp_zload_store_base ||
+		   regs->isp_stencil_load_store_base || decoded.zls_stride || decoded.sls_stride ||
+		   regs->isp_bgobjvals != BIT(9)) {
+		return -EOPNOTSUPP;
+	}
 
 	/* The initial background and the SPM reload share the tag enable.
 	 * A clear-only duplicate has no texture PDS code, data or shared
@@ -312,7 +374,7 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	 * command carries both triples, with the SPM background starting at
 	 * +0x1e0.
 	 */
-	if (regs->isp_bgobjvals != BIT(9) || !lower_32_bits(regs->pds_bgnd[0]) ||
+	if (!lower_32_bits(regs->pds_bgnd[0]) ||
 	    !lower_32_bits(regs->pds_pr_bgnd[0]) || !upper_32_bits(regs->pds_pr_bgnd[0]) ||
 	    !regs->pds_pr_bgnd[1] || !(regs->pds_pr_bgnd[2] & GENMASK_ULL(15, 0)) ||
 	    !(regs->pds_pr_bgnd[2] >> 27))
@@ -363,6 +425,24 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	memcpy(out->spm_background, regs->pds_pr_bgnd, sizeof(out->spm_background));
 	out->sample_positions = common->multi_sample_ctl;
 	out->flags = BIT(21); /* ordinary pass */
+	if (d24s8) {
+		/* Flags bits 7 and 8 follow the format's aspects, even for a
+		 * read-only stencil. DBIAS_IS_INT follows ZFORMAT; neither
+		 * depends on ZSTORE. The store bases mirror both load bases.
+		 */
+		out->flags |= BIT(7) | BIT(8);
+		out->isp_control[0] |= BIT(11);
+		out->isp_control[1] = out->isp_control[0];
+		out->depth_clear = regs->isp_bgobjdepth;
+		out->zls_control = regs->isp_zlsctl;
+		out->depth_load_base = regs->isp_zload_store_base;
+		out->depth_store_base = out->depth_load_base;
+		out->stencil_load_base = regs->isp_stencil_load_store_base;
+		out->stencil_store_base = out->stencil_load_base;
+		memcpy(out->zls_words, zls_words, sizeof(zls_words));
+		out->depth_layer_stride = decoded.zls_stride;
+		out->stencil_layer_stride = decoded.sls_stride;
+	}
 
 	return 0;
 }
@@ -378,6 +458,9 @@ static int pvr_laguna_render_job_init(struct pvr_job *job, struct drm_pvr_job *a
 	/* CP4A attachment reload is implemented for a single layer at 1x. */
 	if (job->hwrt->hwrt_dataset->max_rts != 1 || job->hwrt->hwrt_dataset->common.teaa)
 		return -EOPNOTSUPP;
+	if (!geom && args->cmd_stream_len == PVR_LAGUNA_D24S8_STREAM_BYTES &&
+	    pvr_device_has_uapi_quirk(job->pvr_dev, PVR_LAGUNA_QUIRK_D24S8))
+		wire_len = PVR_LAGUNA_D24S8_STREAM_BYTES;
 	if (args->cmd_stream_len != wire_len)
 		return -EINVAL;
 
@@ -985,6 +1068,13 @@ static int pvr_laguna_finish_ta(struct pvr_job *geom, struct pvr_job *partial,
 	    full->fw_ccb_cmd_type != ROGUE_FWIF_CCB_CMD_TYPE_FRAG ||
 	    full->ctx != geom->ctx || full->hwrt != geom->hwrt ||
 	    !can_combine_jobs(geom, partial))
+		return -EINVAL;
+	/* PBE/EOT may differ. The Z/S aspect state is the same in both. */
+	if (pr->zls_control != frag->zls_control || pr->depth_clear != frag->depth_clear ||
+	    pr->background_control != frag->background_control ||
+	    pr->depth_load_base != frag->depth_load_base ||
+	    pr->depth_layer_stride != frag->depth_layer_stride ||
+	    memcmp(pr->zls_words, frag->zls_words, sizeof(pr->zls_words)))
 		return -EINVAL;
 	if (pr->scissor != frag->scissor || pr->depth_bias[0] != frag->depth_bias[0])
 		return -EINVAL;
