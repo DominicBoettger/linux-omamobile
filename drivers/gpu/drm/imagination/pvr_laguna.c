@@ -3057,65 +3057,39 @@ int pvr_laguna_fw_wait_boot(struct pvr_device *pvr_dev)
 {
 	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
-	ktime_t deadline;
-	bool started = false;
-	u32 stage, fw_state, os_state, faults, irq_stat, pfsm_sts;
+	u8 started;
+	int err;
 
-	if (!laguna || !laguna->fwif_sysinit)
-		return 0;
-
-	deadline = ktime_add_us(ktime_get(), PVR_LAGUNA_FW_BOOT_TIMEOUT_US);
-	while (ktime_before(ktime_get(), deadline)) {
-		if (READ_ONCE(laguna->fwif_sysinit->firmware_started)) {
-			started = true;
-			break;
-		}
-		usleep_range(500, 1000);
+	if (!laguna)
+		return -ENODEV;
+	if (!laguna->fwif_sysinit) {
+		WRITE_ONCE(laguna->fw_kccb_ready, false);
+		return -ENODEV;
 	}
 
-	stage = pvr_cr_read32(pvr_dev, VOLCANIC_CR_SCRATCH14);
-	fw_state = laguna->fwif_connection_ctl ?
-		   READ_ONCE(laguna->fwif_connection_ctl->connection_fw_state) : 0;
-	os_state = laguna->fwif_connection_ctl ?
-		   READ_ONCE(laguna->fwif_connection_ctl->connection_os_state) : 0;
-	faults = laguna->fwif_sysdata ?
-		 READ_ONCE(laguna->fwif_sysdata->fw_faults) : 0;
-	irq_stat = pvr_cr_read32(pvr_dev, VOLCANIC_CR_IRQ_OS0_EVENT_STATUS);
-	pfsm_sts = laguna->pfsm ?
-		   readl(laguna->pfsm + PVR_LAGUNA_PFSM_STATUS_OFF) : 0;
-
-	WRITE_ONCE(laguna->fw_kccb_ready, started);
-
-	if (started) {
-		drm_info(drm_dev,
-			 "Volcanic FW boot handshake succeeded (stage=%u, fw_state=%u, faults=%u, ts=%u, pfsm=%#x)\n",
-			 stage, fw_state, faults,
-			 READ_ONCE(laguna->fwif_sysinit->firmware_started_timestamp),
-			 pfsm_sts);
-		if (!pvr_dev->irq)
-			pvr_laguna_fw_health_check_poll(pvr_dev);
-		return 0;
+	/*
+	 * The handshake is in shared DRAM. Register accesses on a GPU that
+	 * has not finished starting can stall the CPU before it reaches STOP.
+	 */
+	err = read_poll_timeout(READ_ONCE, started, started, 1000,
+				PVR_LAGUNA_FW_BOOT_TIMEOUT_US, false,
+				laguna->fwif_sysinit->firmware_started);
+	WRITE_ONCE(laguna->fw_kccb_ready, !err);
+	if (err) {
+		drm_warn(drm_dev,
+			 "Volcanic FW boot handshake timed out (marker=%u, fw_state=%u, os_state=%u, faults=%u)\n",
+			 READ_ONCE(laguna->fwif_sysinit->marker_val),
+			 laguna->fwif_connection_ctl ?
+			 READ_ONCE(laguna->fwif_connection_ctl->connection_fw_state) : 0,
+			 laguna->fwif_connection_ctl ?
+			 READ_ONCE(laguna->fwif_connection_ctl->connection_os_state) : 0,
+			 laguna->fwif_sysdata ? READ_ONCE(laguna->fwif_sysdata->fw_faults) : 0);
+		return err;
 	}
 
-	drm_warn(drm_dev,
-		 "Volcanic FW boot handshake timed out (stage=%u, fw_state=%u, os_state=%u, marker=%u, faults=%u, irq=%#x, ev=%#x, jones=%#x, slc=%#x, boot=%#x, rst=%#llx, mmu=%#llx/%#llx/%#llx, dm4=%#x, pfsm=%#x, s0=%#x)\n",
-		 stage, fw_state, os_state,
-		 READ_ONCE(laguna->fwif_sysinit->marker_val),
-		 faults, irq_stat,
-		 pvr_cr_read32(pvr_dev, VOLCANIC_CR_EVENT_STATUS),
-		 pvr_cr_read32(pvr_dev, VOLCANIC_CR_JONES_IDLE),
-		 pvr_cr_read32(pvr_dev, VOLCANIC_CR_SLC_IDLE),
-		 pvr_cr_read32(pvr_dev, VOLCANIC_CR_FWCORE_BOOT),
-		 pvr_cr_read64(pvr_dev, VOLCANIC_CR_SOFT_RESET),
-		 pvr_cr_read64(pvr_dev, VOLCANIC_CR_MMU_FAULT_STATUS1),
-		 pvr_cr_read64(pvr_dev, VOLCANIC_CR_MMU_FAULT_STATUS2),
-		 pvr_cr_read64(pvr_dev, VOLCANIC_CR_MMU_FAULT_STATUS_META),
-		 pvr_cr_read32(pvr_dev, VOLCANIC_CR_MTS_DM4_INTERRUPT_ENABLE),
-		 pfsm_sts,
-		 pvr_cr_read32(pvr_dev, VOLCANIC_CR_SCRATCH0));
-	pvr_laguna_dump_fw_state(pvr_dev, "boot-timeout");
-
-	return -ETIMEDOUT;
+	drm_info(drm_dev, "Volcanic FW boot handshake succeeded (ts=%u)\n",
+		 READ_ONCE(laguna->fwif_sysinit->firmware_started_timestamp));
+	return 0;
 }
 
 int pvr_laguna_fw_stop(struct pvr_device *pvr_dev)
@@ -3311,7 +3285,8 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 	if (err)
 		goto err_destroy_fwif;
 
-	pvr_laguna_fw_wait_boot(pvr_dev);
+	if (!pvr_laguna_fw_wait_boot(pvr_dev))
+		pvr_laguna_fw_health_check_poll(pvr_dev);
 
 	WRITE_ONCE(fw_dev->initialised, true);
 	return 0;
