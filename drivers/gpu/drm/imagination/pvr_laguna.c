@@ -1124,6 +1124,25 @@ static void pvr_laguna_mark_wedged(struct pvr_device *pvr_dev)
 		pvr_device_lost(pvr_dev);
 }
 
+/* Called after DRM unplug, with reset and watchdog workers disabled.
+ * force_suspend invokes runtime_suspend synchronously through genpd, or
+ * skips it for an already suspended device. Keep resume closed in both cases.
+ */
+void pvr_laguna_suspend_for_remove(struct pvr_device *dev)
+{
+	struct pvr_laguna_data *laguna = dev->laguna;
+	int err;
+
+	WRITE_ONCE(laguna->remove_task, current);
+	err = pm_runtime_force_suspend(from_pvr_device(dev)->dev);
+	WRITE_ONCE(laguna->remove_task, NULL);
+	if (err || READ_ONCE(laguna->fw_running)) {
+		pvr_laguna_mark_wedged(dev);
+		drm_err(from_pvr_device(dev), "GPU remove could not confirm shutdown (suspend=%d running=%d)\n",
+			err, READ_ONCE(laguna->fw_running));
+	}
+}
+
 int pvr_laguna_fw_start(struct pvr_device *pvr_dev)
 {
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
@@ -1254,7 +1273,12 @@ static void pvr_laguna_unplug_worker(struct work_struct *work)
 {
 	struct pvr_laguna_data *laguna = container_of(work, struct pvr_laguna_data, unplug_work);
 
-	drm_dev_unplug(from_pvr_device(laguna->pvr_dev));
+	pvr_queue_device_unplug(laguna->pvr_dev);
+	/* Device loss can leave the platform driver bound until reboot. Stop
+	 * the governor polling its disconnected status callback every 50 ms.
+	 */
+	if (laguna->devfreq)
+		devfreq_suspend_device(laguna->devfreq);
 }
 
 static void pvr_laguna_restart_worker(struct work_struct *work)
@@ -3603,27 +3627,33 @@ static int pvr_laguna_devfreq_target(struct device *dev, unsigned long *freq,
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
 	struct dev_pm_opp *opp;
 	unsigned long target_freq;
-	int err;
+	int idx, err;
 
 	if (!laguna || !laguna->pf_state_clk)
 		return -ENODEV;
 	if (READ_ONCE(laguna->fw_wedged))
 		return -EIO;
 
+	if (!drm_dev_enter(drm_dev, &idx))
+		return -ENODEV;
+
 	opp = devfreq_recommended_opp(dev, freq, flags);
-	if (IS_ERR(opp))
-		return PTR_ERR(opp);
+	if (IS_ERR(opp)) {
+		err = PTR_ERR(opp);
+		goto out;
+	}
 
 	target_freq = dev_pm_opp_get_freq(opp);
 	dev_pm_opp_put(opp);
 
 	err = clk_set_rate(laguna->pf_state_clk, target_freq);
-	if (err)
-		return err;
-
-	laguna->core_freq_hz = target_freq;
-	*freq = target_freq;
-	return 0;
+	if (!err) {
+		laguna->core_freq_hz = target_freq;
+		*freq = target_freq;
+	}
+out:
+	drm_dev_exit(idx);
+	return err;
 }
 
 static int pvr_laguna_devfreq_get_cur_freq(struct device *dev,
@@ -3632,8 +3662,12 @@ static int pvr_laguna_devfreq_get_cur_freq(struct device *dev,
 	struct platform_device *pdev = to_platform_device(dev);
 	struct drm_device *drm_dev = platform_get_drvdata(pdev);
 	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
+	int idx;
 
+	if (!drm_dev_enter(drm_dev, &idx))
+		return -ENODEV;
 	*freq = pvr_laguna_get_core_clk_rate(pvr_dev);
+	drm_dev_exit(idx);
 	return 0;
 }
 
@@ -3643,10 +3677,14 @@ static int pvr_laguna_devfreq_get_dev_status(struct device *dev,
 	struct platform_device *pdev = to_platform_device(dev);
 	struct drm_device *drm_dev = platform_get_drvdata(pdev);
 	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
+	int idx;
 
+	if (!drm_dev_enter(drm_dev, &idx))
+		return -ENODEV;
 	stat->current_frequency = pvr_laguna_get_core_clk_rate(pvr_dev);
 	stat->total_time = 100U;
 	stat->busy_time = pvr_laguna_power_is_idle(pvr_dev) ? 0U : 100U;
+	drm_dev_exit(idx);
 	return 0;
 }
 

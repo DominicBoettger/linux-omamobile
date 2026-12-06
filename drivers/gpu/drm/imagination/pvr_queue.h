@@ -171,6 +171,7 @@ void pvr_queue_device_post_reset(struct pvr_device *pvr_dev);
 
 int pvr_queue_device_init(struct pvr_device *pvr_dev);
 
+void pvr_queue_device_unplug(struct pvr_device *dev);
 void pvr_queue_device_fini(struct pvr_device *pvr_dev);
 void pvr_queue_module_fini(void);
 

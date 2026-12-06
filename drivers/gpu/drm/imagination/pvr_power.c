@@ -408,9 +408,14 @@ pvr_power_device_suspend(struct device *dev)
 	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
 	int err = 0;
 	int idx;
+	bool entered = drm_dev_enter(drm_dev, &idx);
 
-	if (!drm_dev_enter(drm_dev, &idx))
-		return -EIO;
+	if (!entered) {
+		if (!pvr_dev->laguna)
+			return -EIO;
+		if (READ_ONCE(pvr_dev->laguna->remove_task) != current)
+			return -EBUSY;
+	}
 
 	if (pvr_laguna_is_wedged(pvr_dev)) {
 		err = -EIO;
@@ -426,7 +431,8 @@ pvr_power_device_suspend(struct device *dev)
 	err = pvr_dev->device_data->pwr_ops->power_off(pvr_dev);
 
 err_drm_dev_exit:
-	drm_dev_exit(idx);
+	if (entered)
+		drm_dev_exit(idx);
 
 	return err;
 }
@@ -473,8 +479,15 @@ pvr_power_device_idle(struct device *dev)
 	struct platform_device *plat_dev = to_platform_device(dev);
 	struct drm_device *drm_dev = platform_get_drvdata(plat_dev);
 	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
+	int idx, ret;
 
-	return pvr_power_is_idle(pvr_dev) ? 0 : -EBUSY;
+	if (!pvr_dev->laguna)
+		return pvr_power_is_idle(pvr_dev) ? 0 : -EBUSY;
+	if (!drm_dev_enter(drm_dev, &idx))
+		return -ENODEV;
+	ret = pvr_power_is_idle(pvr_dev) ? 0 : -EBUSY;
+	drm_dev_exit(idx);
+	return ret;
 }
 
 static int
