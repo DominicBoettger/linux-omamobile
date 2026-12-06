@@ -1814,7 +1814,7 @@ static int pvr_laguna_translate_kccb_cmd(const struct rogue_fwif_kccb_cmd *in,
 
 static bool pvr_laguna_send_reserved(struct pvr_device *pvr_dev,
 				     const struct pvr_laguna_fwif_kccb_cmd *fw_cmd,
-				     u32 *kccb_slot)
+				     u32 *kccb_slot, u64 *kick_epoch)
 {
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
 	struct pvr_laguna_fwif_ccb_ctl *ctrl;
@@ -1827,6 +1827,7 @@ static bool pvr_laguna_send_reserved(struct pvr_device *pvr_dev,
 		goto out_unlock;
 
 	if (!pvr_laguna_kccb_ready(pvr_dev) ||
+	    (kick_epoch && (laguna->client_kicks_closed || READ_ONCE(pvr_dev->lost))) ||
 	    !laguna->kccb_ctl || !laguna->kccb || !laguna->kccb_rtn) {
 		pvr_kccb_release_slot_locked(pvr_dev);
 		goto out_unlock;
@@ -1855,6 +1856,8 @@ static bool pvr_laguna_send_reserved(struct pvr_device *pvr_dev,
 		   PVR_LAGUNA_KCCB_RTN_NO_RESPONSE);
 	if (kccb_slot)
 		*kccb_slot = old_woff;
+	if (kick_epoch)
+		*kick_epoch = laguna->quiesce_epoch;
 	memcpy(&laguna->kccb[old_woff], fw_cmd, sizeof(*fw_cmd));
 	/* Ensure command payload and return slot reset reach DRAM before woff. */
 	wmb();
@@ -1875,7 +1878,7 @@ out_unlock:
 
 int pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 					       struct rogue_fwif_kccb_cmd *cmd,
-					       u32 *kccb_slot)
+					       u32 *kccb_slot, u64 *kick_epoch)
 {
 	struct pvr_laguna_fwif_kccb_cmd fw_cmd;
 	int err = pvr_laguna_translate_kccb_cmd(cmd, &fw_cmd);
@@ -1888,7 +1891,7 @@ int pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 		return err;
 	}
 
-	return pvr_laguna_send_reserved(pvr_dev, &fw_cmd, kccb_slot) ? 0 : -EIO;
+	return pvr_laguna_send_reserved(pvr_dev, &fw_cmd, kccb_slot, kick_epoch) ? 0 : -EIO;
 }
 
 static bool pvr_laguna_reset_reason_is_guilty(u32 reason)
@@ -2005,7 +2008,7 @@ static bool pvr_laguna_service_freelist(struct pvr_device *dev,
 		reply.cmd_type = PVR_LAGUNA_KCCB_CMD_FREELISTS_RECONSTRUCTION_UPDATE;
 		pvr_free_list_laguna_reconstruct(dev, req, &reply.data.fl_reconstruct, worker_refs);
 	}
-	if (!pvr_laguna_send_reserved(dev, &reply, NULL))
+	if (!pvr_laguna_send_reserved(dev, &reply, NULL, NULL))
 		pvr_laguna_schedule_restart(dev);
 	goto relock;
 
@@ -3151,7 +3154,10 @@ int pvr_laguna_fw_wait_boot(struct pvr_device *pvr_dev)
 	err = read_poll_timeout(READ_ONCE, started, started, 1000,
 				PVR_LAGUNA_FW_BOOT_TIMEOUT_US, false,
 				laguna->fwif_sysinit->firmware_started);
+	mutex_lock(&pvr_dev->kccb.ccb.lock);
+	laguna->client_kicks_closed = err != 0;
 	WRITE_ONCE(laguna->fw_kccb_ready, !err);
+	mutex_unlock(&pvr_dev->kccb.ccb.lock);
 	if (err) {
 		drm_warn(drm_dev,
 			 "Volcanic FW boot handshake timed out (marker=%u, fw_state=%u, os_state=%u, faults=%u)\n",
@@ -3190,6 +3196,9 @@ int pvr_laguna_fw_stop(struct pvr_device *pvr_dev)
 	 * Cold rollback precedes all client commands.
 	 */
 	if (READ_ONCE(laguna->bind_admitted)) {
+		mutex_lock(&pvr_dev->kccb.ccb.lock);
+		laguna->client_kicks_closed = true;
+		mutex_unlock(&pvr_dev->kccb.ccb.lock);
 		if (!pvr_laguna_kccb_ready(pvr_dev) || !pvr_dev->fw_dev.power_sync)
 			quiesce = -ENODEV;
 		else
@@ -3209,6 +3218,8 @@ int pvr_laguna_fw_stop(struct pvr_device *pvr_dev)
 	}
 
 	WRITE_ONCE(laguna->fw_running, false);
+	if (READ_ONCE(laguna->bind_admitted))
+		pvr_job_laguna_quiesced(pvr_dev);
 	if (laguna->fwif_sysinit)
 		WRITE_ONCE(laguna->fwif_sysinit->firmware_started, 0);
 	if (laguna->kccb_ctl) {
@@ -3489,6 +3500,7 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 	pvr_dev->kccb.slot_count = PVR_LAGUNA_KCCB_NUMCMDS;
 	init_waitqueue_head(&pvr_dev->kccb.rtn_q);
 	INIT_LIST_HEAD(&pvr_dev->kccb.waiters);
+	INIT_LIST_HEAD(&laguna->unretired_jobs);
 	pvr_dev->kccb.fence_ctx.id = dma_fence_context_alloc(1);
 	spin_lock_init(&pvr_dev->kccb.fence_ctx.lock);
 
