@@ -68,7 +68,9 @@ struct pvr_laguna_cmd_3d {
 	u32 tiles_control[2];
 	u32 event_data;
 	u32 view;
-	u32 words_5c[3];
+	u32 word_5c;
+	u32 zls_control;
+	u32 word_64;
 	u32 screen_pixel_max[2];
 	u32 region_stride_bytes;
 	u32 merge_lower_x, merge_lower_y;
@@ -78,7 +80,16 @@ struct pvr_laguna_cmd_3d {
 	u64 rgn_header;
 	u64 scissor;
 	u64 depth_bias[2];
-	u64 words_b0[9];
+	u64 word_b0;
+	/* The store bases repeat the load bases, in both the full and the
+	 * PR command.
+	 */
+	u64 depth_load_base;
+	u64 depth_store_base;
+	u64 stencil_load_base;
+	u64 stencil_store_base;
+	u64 word_d8;
+	u64 zls_words[3];
 	u64 pbe[8][3];
 	u64 border_table;
 	u64 yuv_csc;
@@ -88,7 +99,9 @@ struct pvr_laguna_cmd_3d {
 	u64 sample_positions;
 	u64 word_218;
 	u32 flags;
-	u32 words_224[9];
+	u32 depth_layer_stride;
+	u32 stencil_layer_stride;
+	u32 words_22c[7];
 };
 
 static_assert(sizeof(struct pvr_laguna_cmd_3d) == 584);
@@ -98,10 +111,18 @@ static_assert(offsetof(struct pvr_laguna_cmd_3d, event_data) == 0x54);
 static_assert(offsetof(struct pvr_laguna_cmd_3d, screen_pixel_max) == 0x68);
 static_assert(offsetof(struct pvr_laguna_cmd_3d, rgn_header) == 0x90);
 static_assert(offsetof(struct pvr_laguna_cmd_3d, scissor) == 0x98);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, zls_control) == 0x60);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, depth_load_base) == 0xb8);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, depth_store_base) == 0xc0);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, stencil_load_base) == 0xc8);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, stencil_store_base) == 0xd0);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, zls_words) == 0xe0);
 static_assert(offsetof(struct pvr_laguna_cmd_3d, pbe) == 0xf8);
 static_assert(offsetof(struct pvr_laguna_cmd_3d, spm_background) == 0x1e0);
 static_assert(offsetof(struct pvr_laguna_cmd_3d, sample_positions) == 0x210);
 static_assert(offsetof(struct pvr_laguna_cmd_3d, flags) == 0x220);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, depth_layer_stride) == 0x224);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, stencil_layer_stride) == 0x228);
 
 /* Laguna FW heap offsets inside the 32 MiB pre-mapped FW address space. */
 #define PVR_LAGUNA_FW_HEAP_SHIFT		25U
