@@ -721,6 +721,8 @@ pvr_device_gpu_init(struct pvr_device *pvr_dev)
 		err = pvr_laguna_fw_init(pvr_dev);
 		if (err) {
 			pvr_device_irq_fini(pvr_dev);
+			if (pvr_dev->laguna->bind_retained)
+				return err;
 			goto err_vm_ctx_put;
 		}
 
@@ -789,6 +791,21 @@ pvr_device_gpu_fini(struct pvr_device *pvr_dev)
 	}
 }
 
+/* Abort an unregistered Laguna device after a successful START. The IRQ
+ * thread must be gone before STOP or destruction of the objects it reads.
+ * A failed STOP transfers ownership of the probe PM ref and the VM to
+ * the retained device.
+ */
+void pvr_device_abort_laguna_bind(struct pvr_device *pvr_dev)
+{
+	pvr_device_irq_fini(pvr_dev);
+	WRITE_ONCE(pvr_dev->fw_dev.initialised, false);
+	if (pvr_laguna_bind_stop(pvr_dev))
+		return;
+
+	pvr_device_gpu_fini(pvr_dev);
+}
+
 /**
  * pvr_device_init() - Initialize a PowerVR device
  * @pvr_dev: Target PowerVR device.
@@ -843,11 +860,17 @@ pvr_device_init(struct pvr_device *pvr_dev)
 		goto err_pm_runtime_put;
 
 	if (pvr_dev->laguna) {
-		/* The handler can use the firmware queues from this point on. */
+		/* Enable the host IRQ for the firmware command acknowledgement. */
 		pvr_fw_irq_clear(pvr_dev);
 		enable_irq(pvr_dev->irq);
-		if (pvr_laguna_kccb_ready(pvr_dev))
-			pvr_laguna_fw_health_check_irq(pvr_dev);
+		err = pvr_laguna_fw_health_check_irq(pvr_dev);
+		if (err) {
+			pvr_device_abort_laguna_bind(pvr_dev);
+			goto err_pm_runtime_put;
+		}
+
+		/* Keep the probe PM reference through drm_dev_register(). */
+		return 0;
 	} else {
 		err = pvr_device_irq_request(pvr_dev);
 		if (err)
@@ -862,7 +885,8 @@ err_device_gpu_fini:
 	pvr_device_gpu_fini(pvr_dev);
 
 err_pm_runtime_put:
-	pm_runtime_put_sync_suspend(dev);
+	if (!pvr_dev->laguna || !pvr_dev->laguna->bind_retained)
+		pm_runtime_put_sync_suspend(dev);
 
 	return err;
 }
