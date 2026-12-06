@@ -274,7 +274,6 @@ int pvr_laguna_fw_stop(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_wait_boot(struct pvr_device *pvr_dev);
 void pvr_laguna_note_fw_irq(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev);
-int pvr_laguna_wait_pow_off(struct pvr_device *pvr_dev);
 void pvr_laguna_slc_program_lut(struct pvr_device *pvr_dev);
 int pvr_laguna_mba_send_msg(struct pvr_device *pvr_dev, u32 client_idx, u32 msg);
 unsigned long pvr_laguna_get_core_clk_rate(const struct pvr_device *pvr_dev);

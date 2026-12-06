@@ -1510,7 +1510,7 @@ pvr_probe(struct platform_device *plat_dev)
 		WRITE_ONCE(pvr_dev->fw_dev.initialised, true);
 		/* Service FW events latched while only the IRQ test was armed. */
 		pvr_laguna_fwccb_process(pvr_dev);
-		pvr_dev->laguna->bind_admitted = true;
+		WRITE_ONCE(pvr_dev->laguna->bind_admitted, true);
 		complete_all(&pvr_dev->laguna->bind_done);
 		pm_runtime_put(&plat_dev->dev);
 	}
@@ -1606,7 +1606,7 @@ static int pvr_pm_prepare(struct device *dev)
 	struct drm_device *drm_dev = dev_get_drvdata(dev);
 	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
 
-	return pvr_dev->laguna && pvr_dev->laguna->bind_retained ? -EBUSY : 0;
+	return pvr_laguna_is_wedged(pvr_dev) ? -EBUSY : 0;
 }
 
 static const struct dev_pm_ops pvr_pm_ops = {
