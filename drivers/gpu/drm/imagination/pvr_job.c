@@ -29,12 +29,18 @@ static void pvr_job_release(struct kref *kref)
 	xa_erase(&job->pvr_dev->job_ids, job->id);
 
 	pvr_hwrt_data_put(job->hwrt);
-	pvr_context_put(job->ctx);
 
 	WARN_ON(job->paired_job);
 
 	pvr_queue_job_cleanup(job);
 	pvr_job_release_pm_ref(job);
+	/* Laguna free_job can hold the final reference after file close.
+	 * Context teardown stops and drains the scheduler that called us.
+	 */
+	if (job->ctx && job->pvr_dev->laguna)
+		pvr_context_put_deferred(job->ctx);
+	else
+		pvr_context_put(job->ctx);
 
 	kfree(job->cmd);
 	kfree(job);
