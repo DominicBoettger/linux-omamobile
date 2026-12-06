@@ -15,6 +15,44 @@
 #include <linux/stddef.h>
 #include <linux/types.h>
 
+#include "pvr_rogue_fwif_shared.h"
+
+/* The CP4A production FW takes a 176-byte TA payload. Unnamed words keep
+ * their offsets until their meaning is measured.
+ */
+struct pvr_laguna_cmd_ta {
+	struct rogue_fwif_cmd_geom_frag_shared shared;
+	u64 rgn_header;
+	u64 ctrl_stream;
+	u64 word_20;
+	u64 rtc;
+	u64 rtc_slice;
+	u64 border_table;
+	u64 yuv_csc;
+	u64 scissor;
+	u64 depth_bias;
+	u64 vertex_shared;
+	u64 other_shared;
+	u64 sample_positions;
+	u32 word_70;
+	u32 word_74;
+	u32 word_78;
+	u32 words_7c[2];
+	u32 screen_pixel_max;
+	u32 region_tpc_strides;
+	u32 teaa;
+	u32 flags;
+	u32 words_94[3];
+	struct rogue_fwif_ufo pr_fence;
+	u64 word_a8;
+};
+
+static_assert(sizeof(struct pvr_laguna_cmd_ta) == 176);
+static_assert(offsetof(struct pvr_laguna_cmd_ta, rgn_header) == 0x10);
+static_assert(offsetof(struct pvr_laguna_cmd_ta, vertex_shared) == 0x58);
+static_assert(offsetof(struct pvr_laguna_cmd_ta, flags) == 0x90);
+static_assert(offsetof(struct pvr_laguna_cmd_ta, pr_fence) == 0xa0);
+
 /* Laguna FW heap offsets inside the 32 MiB pre-mapped FW address space. */
 #define PVR_LAGUNA_FW_HEAP_SHIFT		25U
 #define PVR_LAGUNA_FW_HEAP_RAW_SIZE		((u32)BIT(PVR_LAGUNA_FW_HEAP_SHIFT))
