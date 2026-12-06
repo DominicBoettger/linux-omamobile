@@ -10,6 +10,8 @@
 
 #include <drm/drm_gem.h>
 #include <drm/drm_print.h>
+#include <linux/pid.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/xarray.h>
 #include <uapi/drm/pvr_drm.h>
@@ -130,6 +132,8 @@ free_list_create_kernel_structure(struct pvr_file *pvr_file,
 		free_list->laguna_state = map + free_list->obj_offset;
 	}
 
+	if (pvr_file->pvr_dev->laguna)
+		free_list->owner = get_task_pid(current, PIDTYPE_TGID);
 	free_list->pvr_dev = pvr_file->pvr_dev;
 	free_list->current_pages = 0;
 	free_list->max_pages = args->max_num_pages;
@@ -167,6 +171,7 @@ free_list_destroy_kernel_structure(struct pvr_free_list *free_list)
 	if (free_list->laguna_state)
 		pvr_gem_object_vunmap(free_list->obj);
 	pvr_gem_object_put(free_list->obj);
+	put_pid(free_list->owner);
 }
 
 /* A node owns its pinned, DMA-mapped GEM pages until freelist destruction. */
@@ -618,16 +623,13 @@ void pvr_free_list_remove_hwrt(struct pvr_free_list *free_list, struct pvr_hwrt_
 }
 
 static int
-pvr_free_list_reconstruct(struct pvr_device *pvr_dev, u32 freelist_id)
+pvr_free_list_reconstruct(struct pvr_free_list *free_list)
 {
-	struct pvr_free_list *free_list = pvr_free_list_lookup_id(pvr_dev, freelist_id);
+	struct pvr_device *pvr_dev = free_list->pvr_dev;
 	struct pvr_free_list_node *free_list_node;
 	struct rogue_fwif_freelist *fw_data;
 	struct pvr_hwrt_data *hwrt_data;
 	int err = 0;
-
-	if (!free_list)
-		return -ENOENT;
 
 	mutex_lock(&free_list->lock);
 
@@ -672,8 +674,60 @@ pvr_free_list_reconstruct(struct pvr_device *pvr_dev, u32 freelist_id)
 
 out_unlock:
 	mutex_unlock(&free_list->lock);
-	pvr_free_list_put(free_list);
 	return err;
+}
+
+/* Snapshot all live freelists belonging to the requested owners before
+ * rebuilding any of them. The single worker owns worker_node. No sleeping
+ * allocations or final puts are needed under the XArray lock or reset_sem.
+ */
+void pvr_free_list_laguna_reconstruct(struct pvr_device *dev,
+				      const struct pvr_laguna_fwif_fwccb_fl_reconstruct *req,
+				      struct pvr_laguna_kccb_cmd_fl_reconstruct *reply,
+				      struct list_head *worker_refs)
+{
+	struct pid *owners[PVR_LAGUNA_RECONSTRUCT_MAX];
+	struct pvr_free_list *fl;
+	unsigned long id;
+	unsigned int i, nr = 0;
+
+	reply->freelist_count = req->freelist_count;
+	xa_lock(&dev->free_list_ids);
+	for (i = 0; i < req->freelist_count; i++) {
+		u64 requested = req->freelist_ids[i];
+
+		reply->freelist_ids[i] = requested | PVR_LAGUNA_RECONSTRUCT_FAILED;
+		if (requested > ULONG_MAX)
+			continue;
+
+		fl = xa_load(&dev->free_list_ids, requested);
+		if (fl && kref_read(&fl->ref_count))
+			owners[nr++] = fl->owner;
+	}
+	if (nr) {
+		xa_for_each(&dev->free_list_ids, id, fl) {
+			for (i = 0; i < nr; i++) {
+				if (fl->owner != owners[i])
+					continue;
+				if (kref_get_unless_zero(&fl->ref_count))
+					list_add_tail(&fl->worker_node, worker_refs);
+				break;
+			}
+		}
+	}
+	xa_unlock(&dev->free_list_ids);
+
+	list_for_each_entry(fl, worker_refs, worker_node) {
+		if (pvr_free_list_reconstruct(fl)) {
+			drm_err_ratelimited(from_pvr_device(dev),
+					    "Failed to reconstruct Laguna freelist %lu\n", fl->fw_id);
+			continue;
+		}
+		for (i = 0; i < req->freelist_count; i++) {
+			if (req->freelist_ids[i] == fl->fw_id)
+				reply->freelist_ids[i] = fl->fw_id;
+		}
+	}
 }
 
 void
@@ -696,9 +750,12 @@ pvr_free_list_process_reconstruct_req(struct pvr_device *pvr_dev,
 
 	resp->freelist_count = count;
 	for (u32 i = 0; i < count; i++) {
+		struct pvr_free_list *fl = pvr_free_list_lookup_id(pvr_dev, req->freelist_ids[i]);
+
 		resp->freelist_ids[i] = req->freelist_ids[i];
-		if (pvr_free_list_reconstruct(pvr_dev, req->freelist_ids[i]))
+		if (!fl || pvr_free_list_reconstruct(fl))
 			resp->freelist_ids[i] |= ROGUE_FWIF_FREELISTS_RECONSTRUCTION_FAILED_FLAG;
+		pvr_free_list_put(fl);
 	}
 
 	WARN_ON(pvr_kccb_send_cmd(pvr_dev, &resp_cmd, NULL));
