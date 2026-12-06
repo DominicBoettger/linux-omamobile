@@ -221,7 +221,7 @@ struct pvr_vm_bind_op {
 	/** @mmu_op_ctx: MMU op context. */
 	struct pvr_mmu_op_context *mmu_op_ctx;
 
-	/** @gpuvm_bo: Prealloced wrapped BO for attaching to the gpuvm. */
+	/** @gpuvm_bo: Wrapper for a new mapping, held under the BO reservation. */
 	struct drm_gpuvm_bo *gpuvm_bo;
 
 	/**
@@ -295,9 +295,15 @@ static int pvr_vm_bind_op_exec(struct pvr_vm_bind_op *bind_op)
 			.map.gem.obj = gem_from_pvr_gem(bind_op->pvr_obj),
 			.map.gem.offset = bind_op->offset,
 		};
+		int err;
 
-		return drm_gpuvm_sm_map(&bind_op->vm_ctx->gpuvm_mgr,
-					bind_op, &map_req);
+		bind_op->gpuvm_bo = drm_gpuvm_bo_obtain_locked(&vm_ctx->gpuvm_mgr,
+							      map_req.map.gem.obj);
+		if (IS_ERR(bind_op->gpuvm_bo))
+			return PTR_ERR(bind_op->gpuvm_bo);
+		err = drm_gpuvm_sm_map(&vm_ctx->gpuvm_mgr, bind_op, &map_req);
+		drm_gpuvm_bo_put(bind_op->gpuvm_bo);
+		return err;
 	}
 
 	case PVR_VM_BIND_TYPE_UNMAP:
@@ -316,8 +322,6 @@ static int pvr_vm_bind_op_exec(struct pvr_vm_bind_op *bind_op)
 
 static void pvr_vm_bind_op_fini(struct pvr_vm_bind_op *bind_op)
 {
-	drm_gpuvm_bo_put(bind_op->gpuvm_bo);
-
 	kfree(bind_op->new_va);
 	kfree(bind_op->prev_va);
 	kfree(bind_op->next_va);
@@ -335,7 +339,6 @@ pvr_vm_bind_op_map_init(struct pvr_vm_bind_op *bind_op,
 			struct pvr_gem_object *pvr_obj, u64 offset,
 			u64 device_addr, u64 size)
 {
-	struct drm_gem_object *obj = gem_from_pvr_gem(pvr_obj);
 	const bool is_user = vm_ctx != vm_ctx->pvr_dev->kernel_vm_ctx;
 	const u64 pvr_obj_size = pvr_gem_object_size(pvr_obj);
 	struct sg_table *sgt;
@@ -356,12 +359,6 @@ pvr_vm_bind_op_map_init(struct pvr_vm_bind_op *bind_op,
 		return -EINVAL;
 
 	bind_op->type = PVR_VM_BIND_TYPE_MAP;
-
-	dma_resv_lock(obj->resv, NULL);
-	bind_op->gpuvm_bo = drm_gpuvm_bo_obtain_locked(&vm_ctx->gpuvm_mgr, obj);
-	dma_resv_unlock(obj->resv);
-	if (IS_ERR(bind_op->gpuvm_bo))
-		return PTR_ERR(bind_op->gpuvm_bo);
 
 	bind_op->new_va = kzalloc_obj(*bind_op->new_va);
 	bind_op->prev_va = kzalloc_obj(*bind_op->prev_va);
@@ -532,17 +529,19 @@ pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 	/* No actual remap required: the page table tree depth is fixed to 3,
 	 * and we use 4k page table entries only for now.
 	 */
-	drm_gpuva_remap(&ctx->prev_va->base, &ctx->next_va->base, &op->remap);
+	drm_gpuva_remap(op->remap.prev ? &ctx->prev_va->base : NULL,
+			op->remap.next ? &ctx->next_va->base : NULL, &op->remap);
 
+	/* Both surviving pieces still map the original BO. Linking takes a
+	 * vm_bo reference, which also keeps that GEM object alive.
+	 */
 	if (op->remap.prev) {
-		pvr_gem_object_get(gem_to_pvr_gem(ctx->prev_va->base.gem.obj));
-		drm_gpuva_link(&ctx->prev_va->base, ctx->gpuvm_bo);
+		drm_gpuva_link(&ctx->prev_va->base, op->remap.unmap->va->vm_bo);
 		ctx->prev_va = NULL;
 	}
 
 	if (op->remap.next) {
-		pvr_gem_object_get(gem_to_pvr_gem(ctx->next_va->base.gem.obj));
-		drm_gpuva_link(&ctx->next_va->base, ctx->gpuvm_bo);
+		drm_gpuva_link(&ctx->next_va->base, op->remap.unmap->va->vm_bo);
 		ctx->next_va = NULL;
 	}
 
@@ -821,9 +820,16 @@ pvr_vm_lock_extra(struct drm_gpuvm_exec *vm_exec)
 {
 	struct pvr_vm_bind_op *bind_op = vm_exec->extra.priv;
 	struct pvr_gem_object *pvr_obj = bind_op->pvr_obj;
+	int err;
 
-	/* Acquire lock on the GEM object being mapped/unmapped. */
-	return drm_exec_lock_obj(&vm_exec->exec, gem_from_pvr_gem(pvr_obj));
+	/* MAP may replace several unrelated BOs. The GPUVA link lists of
+	 * each original BO are changed under its own reservation.
+	 */
+	err = drm_exec_lock_obj(&vm_exec->exec, gem_from_pvr_gem(pvr_obj));
+	if (err)
+		return err;
+	return drm_gpuvm_prepare_range(vm_exec->vm, &vm_exec->exec, bind_op->device_addr,
+				       bind_op->size, 0);
 }
 
 /**
