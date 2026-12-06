@@ -3407,6 +3407,22 @@ static int pvr_laguna_bind_start(struct pvr_device *pvr_dev)
 	return err;
 }
 
+/* Client FW objects can outlive platform remove, including deferred context
+ * destruction after the last file closes. Their DRM references keep the
+ * interval allocator and WC mapping valid until the last node is removed.
+ */
+static void pvr_laguna_shared_heap_release(struct drm_device *drm_dev, void *data)
+{
+	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
+	struct pvr_laguna_data *laguna = pvr_dev->laguna;
+
+	if (drm_mm_node_allocated(&laguna->fw_secure_rsvd))
+		drm_mm_remove_node(&laguna->fw_secure_rsvd);
+	drm_mm_takedown(&pvr_dev->fw_dev.fw_mm);
+	memunmap(laguna->fw_shared_cpu);
+	laguna->fw_shared_cpu = NULL;
+}
+
 int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 {
 	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
@@ -3457,11 +3473,14 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 		    fw_dev->fw_heap_info.raw_size);
 	fw_dev->fw_mm_base = ROGUE_FW_HEAP_BASE;
 	spin_lock_init(&fw_dev->fw_mm_lock);
+	err = drmm_add_action_or_reset(drm_dev, pvr_laguna_shared_heap_release, NULL);
+	if (err)
+		return err;
 
 	INIT_LIST_HEAD(&fw_dev->fw_objs.list);
 	err = drmm_mutex_init(drm_dev, &fw_dev->fw_objs.lock);
 	if (err)
-		goto err_mm_takedown;
+		return err;
 
 	pvr_dev->kccb.slot_count = PVR_LAGUNA_KCCB_NUMCMDS;
 	init_waitqueue_head(&pvr_dev->kccb.rtn_q);
@@ -3471,34 +3490,28 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 
 	err = drmm_mutex_init(drm_dev, &pvr_dev->kccb.ccb.lock);
 	if (err)
-		goto err_mm_takedown;
+		return err;
 
 	err = drmm_mutex_init(drm_dev, &pvr_dev->fwccb.lock);
 	if (err)
-		goto err_mm_takedown;
+		return err;
 
 	/* Reserve the Trusty-locked 2 MiB secure FW region at heap offset 0. */
 	laguna->fw_secure_rsvd.start = ROGUE_FW_HEAP_BASE;
 	laguna->fw_secure_rsvd.size = PVR_LAGUNA_SECURE_FW_MEM_SIZE;
 	err = drm_mm_reserve_node(&fw_dev->fw_mm, &laguna->fw_secure_rsvd);
 	if (err)
-		goto err_mm_takedown;
+		return err;
 
 	err = pvr_laguna_fwif_create_structures(pvr_dev);
 	if (err)
-		goto err_remove_secure_rsvd;
+		return err;
 
 	err = pvr_laguna_bind_start(pvr_dev);
 	if (!err || laguna->bind_retained)
 		return err;
 
 	pvr_laguna_fwif_destroy_structures(pvr_dev);
-err_remove_secure_rsvd:
-	drm_mm_remove_node(&laguna->fw_secure_rsvd);
-err_mm_takedown:
-	drm_mm_takedown(&fw_dev->fw_mm);
-	memunmap(laguna->fw_shared_cpu);
-	laguna->fw_shared_cpu = NULL;
 	return err;
 }
 
@@ -3517,15 +3530,6 @@ void pvr_laguna_fw_fini(struct pvr_device *pvr_dev)
 	if (pvr_laguna_fw_stop(pvr_dev))
 		return;
 	pvr_laguna_fwif_destroy_structures(pvr_dev);
-
-	if (drm_mm_node_allocated(&laguna->fw_secure_rsvd))
-		drm_mm_remove_node(&laguna->fw_secure_rsvd);
-
-	if (laguna->fw_shared_cpu) {
-		drm_mm_takedown(&fw_dev->fw_mm);
-		memunmap(laguna->fw_shared_cpu);
-		laguna->fw_shared_cpu = NULL;
-	}
 
 	pvr_laguna_tz_close(&laguna->tz);
 }
