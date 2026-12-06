@@ -60,6 +60,9 @@ struct pvr_job {
 	/** @kccb_fence: Fence used to wait for KCCB space. */
 	struct dma_fence *kccb_fence;
 
+	/** @cccb_bytes: Size accepted by the most recent client-ring space check. */
+	u32 cccb_bytes;
+
 	/** @done_fence: Fence to signal when the job is done. */
 	struct dma_fence *done_fence;
 
