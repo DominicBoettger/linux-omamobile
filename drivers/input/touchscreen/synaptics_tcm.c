@@ -545,36 +545,45 @@ static int tcm_read_message(struct tcm_ts *ts)
 			goto out_unlock;
 	}
 
-	mutex_unlock(&ts->io_lock);
+	if (code == TCM_REPORT_TOUCH) {
+		mutex_unlock(&ts->io_lock);
+		if (READ_ONCE(ts->input_ready))
+			tcm_report_touch(ts, ts->rx + 2, len);
+		return 0;
+	}
 
-	if (code >= TCM_REPORT_IDENTIFY) {
-		if (code == TCM_REPORT_TOUCH) {
-			if (READ_ONCE(ts->input_ready))
-				tcm_report_touch(ts, ts->rx + 2, len);
-		} else if (code == TCM_REPORT_IDENTIFY) {
-			dev_dbg(&ts->spi->dev, "identify report\n");
-			tcm_handle_identify(ts, ts->rx + 2, len);
-			/* It is the answer to a RESET command */
-			if (ts->cmd == TCM_CMD_RESET) {
-				ts->resp_code = TCM_STATUS_OK;
-				ts->resp_len = 0;
-				complete(&ts->cmd_done);
-			}
+	/*
+	 * ts->cmd is armed and cleared by tcm_command() under io_lock, so
+	 * io_lock is kept from the read until the message is handed over:
+	 * a response read for one command can't be delivered to the next,
+	 * and once delivered it can't be overwritten by a later message.
+	 */
+	if (code == TCM_REPORT_IDENTIFY) {
+		dev_dbg(&ts->spi->dev, "identify report\n");
+		tcm_handle_identify(ts, ts->rx + 2, len);
+		/* It is the answer to a RESET command */
+		if (ts->cmd == TCM_CMD_RESET) {
+			ts->resp_code = TCM_STATUS_OK;
+			ts->resp_len = 0;
+			ts->cmd = 0;
+			complete(&ts->cmd_done);
 		}
-		return 0;
-	}
+	} else if (code < TCM_REPORT_IDENTIFY) {
+		/* A response to the command in flight */
+		if (!ts->cmd) {
+			mutex_unlock(&ts->io_lock);
+			dev_warn_ratelimited(&ts->spi->dev,
+					     "unexpected status %#04x\n", code);
+			return 0;
+		}
 
-	/* A response to the command in flight */
-	if (!ts->cmd) {
-		dev_warn_ratelimited(&ts->spi->dev,
-				     "unexpected status %#04x\n", code);
-		return 0;
+		ts->resp_code = code;
+		ts->resp_len = min_t(unsigned int, len, sizeof(ts->resp));
+		memcpy(ts->resp, ts->rx + 2, ts->resp_len);
+		ts->cmd = 0;
+		complete(&ts->cmd_done);
 	}
-
-	ts->resp_code = code;
-	ts->resp_len = min_t(unsigned int, len, sizeof(ts->resp));
-	memcpy(ts->resp, ts->rx + 2, ts->resp_len);
-	complete(&ts->cmd_done);
+	mutex_unlock(&ts->io_lock);
 	return 0;
 
 out_unlock:
@@ -614,6 +623,9 @@ static int tcm_command(struct tcm_ts *ts, u8 cmd, const u8 *payload,
 		       unsigned int len, void *resp, unsigned int resp_size)
 {
 	unsigned int size = 3 + len + (ts->has_crc ? 2 : 0);
+	unsigned int resp_len;
+	u8 resp_code;
+	bool done;
 	int error;
 
 	if (size > TCM_XFER_SIZE ||
@@ -636,30 +648,45 @@ static int tcm_command(struct tcm_ts *ts, u8 cmd, const u8 *payload,
 	error = tcm_spi_write(ts, ts->tx, size);
 	/* Reads clock out 0xff */
 	memset(ts->tx, 0xff, TCM_XFER_SIZE);
+	if (error)
+		ts->cmd = 0;
 	mutex_unlock(&ts->io_lock);
 	if (error)
 		goto out;
 
-	if (!wait_for_completion_timeout(&ts->cmd_done,
-					 msecs_to_jiffies(TCM_CMD_TIMEOUT_MS))) {
+	done = wait_for_completion_timeout(&ts->cmd_done,
+					   msecs_to_jiffies(TCM_CMD_TIMEOUT_MS));
+
+	/*
+	 * Disarm the command and take its response under io_lock: after
+	 * this the IRQ thread can neither store nor complete a response, so
+	 * a late one can't leak into the next command, and a second status
+	 * can't overwrite the one being copied.
+	 */
+	mutex_lock(&ts->io_lock);
+	ts->cmd = 0;
+	resp_code = ts->resp_code;
+	resp_len = ts->resp_len;
+	if (done && resp_code == TCM_STATUS_OK && resp)
+		memcpy(resp, ts->resp, min(resp_len, resp_size));
+	mutex_unlock(&ts->io_lock);
+
+	if (!done) {
 		dev_err(&ts->spi->dev, "command %#04x timed out\n", cmd);
 		error = -ETIMEDOUT;
 		goto out;
 	}
 
-	if (ts->resp_code != TCM_STATUS_OK) {
+	if (resp_code != TCM_STATUS_OK) {
 		dev_err(&ts->spi->dev, "command %#04x failed: status %#04x\n",
-			cmd, ts->resp_code);
+			cmd, resp_code);
 		error = -EIO;
 		goto out;
 	}
 
-	if (resp)
-		memcpy(resp, ts->resp, min(ts->resp_len, resp_size));
-	error = ts->resp_len;
+	error = resp_len;
 
 out:
-	ts->cmd = 0;
 	mutex_unlock(&ts->cmd_lock);
 	return error;
 }
