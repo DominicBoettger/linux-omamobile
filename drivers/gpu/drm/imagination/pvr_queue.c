@@ -774,6 +774,40 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 					   sizeof(ufos[0]), ufos, 0, 0);
 }
 
+/* queues.lock serializes the IRQ and a paired job catching up in run_job.
+ * The reset path takes the queue off the active/idle lists before taking
+ * exclusive ownership of pending jobs.
+ */
+static bool pvr_queue_complete_job(struct pvr_queue *queue, struct pvr_job *job, u32 seqno)
+{
+	if ((s32)(seqno - lower_32_bits(job->done_fence->seqno)) < 0)
+		return false;
+
+	if (!dma_fence_is_signaled(job->done_fence)) {
+		dma_fence_signal(job->done_fence);
+		pvr_job_release_pm_ref(job);
+		atomic_dec(&queue->in_flight_job_count);
+	}
+	return true;
+}
+
+static void pvr_laguna_check_paired_completion(struct pvr_job *job)
+{
+	struct pvr_device *dev = job->pvr_dev;
+	struct pvr_queue *queue = job->ctx->queues.fragment;
+
+	/* The combined kick can finish before drm_sched_job_begin() puts
+	 * this fragment on pending_list. The only completion IRQ may have
+	 * already inspected that list. Check the same FW timeline again.
+	 */
+	mutex_lock(&dev->queues.lock);
+	if (!list_empty(&queue->node)) {
+		pvr_queue_complete_job(queue, job, READ_ONCE(*queue->timeline_ufo.value));
+		pvr_queue_update_active_state_locked(queue);
+	}
+	mutex_unlock(&dev->queues.lock);
+}
+
 /**
  * pvr_queue_run_job() - Submit a job to the FW.
  * @sched_job: The job to submit.
@@ -793,6 +827,8 @@ static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
 	 */
 	if (job->paired_job && job->type == DRM_PVR_JOB_TYPE_FRAGMENT &&
 	    job->done_fence->ops) {
+		if (pvr_dev->laguna)
+			pvr_laguna_check_paired_completion(job);
 		return dma_fence_get(job->done_fence);
 	}
 
@@ -1056,16 +1092,10 @@ pvr_queue_signal_done_fences(struct pvr_queue *queue)
 	u32 cur_seqno;
 
 	spin_lock(&queue->scheduler.job_list_lock);
-	cur_seqno = *queue->timeline_ufo.value;
+	cur_seqno = READ_ONCE(*queue->timeline_ufo.value);
 	list_for_each_entry_safe(job, tmp_job, &queue->scheduler.pending_list, base.list) {
-		if ((int)(cur_seqno - lower_32_bits(job->done_fence->seqno)) < 0)
+		if (!pvr_queue_complete_job(queue, job, cur_seqno))
 			break;
-
-		if (!dma_fence_is_signaled(job->done_fence)) {
-			dma_fence_signal(job->done_fence);
-			pvr_job_release_pm_ref(job);
-			atomic_dec(&queue->in_flight_job_count);
-		}
 	}
 	spin_unlock(&queue->scheduler.job_list_lock);
 }
