@@ -601,11 +601,23 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 					 reply, ret);
 		}
 
-		if (rsp_buf && rsp_len)
-			memcpy(rsp_buf, rx_buf,
-			       min_t(size_t, ret, rsp_len));
+		if (reply < 0) {
+			ret = -EREMOTEIO;
+			goto out_unlock;
+		}
 
-		ret = reply < 0 ? -EREMOTEIO : 0;
+		if (rsp_buf && rsp_len) {
+			if (ret < (ssize_t)rsp_len) {
+				dev_warn(audio->dev,
+					 "cmd rx [%s] id=%u short payload len=%zd expected=%zu\n",
+					 ctrl->name, cmd_id, ret, rsp_len);
+				ret = -EMSGSIZE;
+				goto out_unlock;
+			}
+			memcpy(rsp_buf, rx_buf, rsp_len);
+		}
+
+		ret = 0;
 		goto out_unlock;
 	}
 
