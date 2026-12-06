@@ -10,6 +10,7 @@
 #include "pvr_laguna.h"
 #include "pvr_mmu.h"
 #include "pvr_power.h"
+#include "pvr_rogue_heap_config.h"
 #include "pvr_rogue_fwif.h"
 #include "pvr_rogue_fwif_client.h"
 #include "pvr_stream.h"
@@ -20,6 +21,7 @@
 #include <drm/drm_exec.h>
 #include <drm/drm_gem.h>
 #include <linux/types.h>
+#include <linux/unaligned.h>
 #include <uapi/drm/pvr_drm.h>
 
 static void pvr_job_release(struct kref *kref)
@@ -140,6 +142,102 @@ convert_frag_flags(u32 in_flags)
 	return out_flags;
 }
 
+#define PVR_LAGUNA_GEOM_MAIN_BYTES	44U
+#define PVR_LAGUNA_GEOM_STREAM_BYTES	(PVR_LAGUNA_GEOM_MAIN_BYTES + 3 * sizeof(u32))
+
+/* LGA1 is the Mesa extension for BVNC 71.2.2448.1212. The main stream
+ * ends at 44, followed by a type-1 header and two DWORD counts.
+ */
+static int pvr_laguna_pack_geom(struct pvr_job *job, void *stream, u32 len,
+				struct pvr_laguna_cmd_ta *ta)
+{
+	const struct pvr_hwrt_data *rt = job->hwrt;
+	const struct pvr_hwrt_dataset *set = rt->hwrt_dataset;
+	struct rogue_fwif_cmd_geom decoded = {};
+	u8 *wire = stream;
+	u32 vertex_dw, other_dw;
+	int err;
+
+	if (!wire || len != PVR_LAGUNA_GEOM_STREAM_BYTES ||
+	    get_unaligned_le32(wire) != PVR_LAGUNA_GEOM_MAIN_BYTES ||
+	    get_unaligned_le32(wire + 44) != (BIT(29) | BIT(0)))
+		return -EINVAL;
+
+	vertex_dw = get_unaligned_le32(wire + 48);
+	other_dw = get_unaligned_le32(wire + 52);
+	if (vertex_dw > 63 * 64 || other_dw > 63 * 64)
+		return -EINVAL;
+
+	err = pvr_stream_process(job->pvr_dev, &pvr_cmd_geom_stream, stream,
+				 PVR_LAGUNA_GEOM_MAIN_BYTES, &decoded);
+	if (err)
+		return err;
+
+	/* The ordinary Vulkan path sets these bits at CP4A 0xa1dd8/0xa1de8.
+	 * Additional modes need their own verified register encoding.
+	 */
+	if (decoded.regs.te_psg != set->laguna_te_psg)
+		return -EINVAL;
+	if (decoded.regs.ppp_ctrl != (BIT(9) | BIT(1)) ||
+	    decoded.regs.vdm_context_resume_task0_size ||
+	    decoded.regs.vdm_context_resume_task3_size || decoded.regs.view_idx)
+		return -EOPNOTSUPP;
+
+	memset(ta, 0, sizeof(*ta));
+	pvr_fw_object_get_fw_addr(rt->fw_obj, &ta->shared.hwrt_data_fw_addr);
+	ta->rgn_header = rt->data.rgn_header_dev_addr;
+	ta->ctrl_stream = decoded.regs.vdm_ctrl_stream_base;
+	ta->word_20 = 0x3b9ed528;
+	if (set->max_rts > 1) {
+		ta->rtc = rt->data.rtc_dev_addr;
+		ta->rtc_slice = ta->rtc + 64 +
+			(rt - set->data) * ALIGN(set->max_rts * sizeof(u16), 64);
+	}
+	ta->border_table = decoded.regs.tpu_border_colour_table;
+	ta->yuv_csc = (ROGUE_GENERAL_HEAP_BASE + PVR_GENERAL_HEAP_YUV_CSC_OFFSET) >> 2;
+	ta->vertex_shared = (u64)DIV_ROUND_UP(vertex_dw, 64) << 48;
+	ta->other_shared = (u64)DIV_ROUND_UP(other_dw, 64) << 48;
+	ta->sample_positions = set->common.multi_sample_ctl;
+	ta->word_70 = 1;
+	ta->word_74 = decoded.regs.ppp_ctrl;
+	ta->screen_pixel_max = set->common.screen_pixel_max;
+	ta->region_tpc_strides = set->laguna_region_stride << 16 | set->common.tpc_stride;
+	ta->teaa = set->common.teaa;
+
+	return 0;
+}
+
+static int pvr_laguna_geom_job_init(struct pvr_job *job, struct drm_pvr_job *args)
+{
+	struct pvr_laguna_cmd_ta *ta;
+	void *stream;
+	int err;
+
+	if (args->cmd_stream_len != PVR_LAGUNA_GEOM_STREAM_BYTES)
+		return -EINVAL;
+
+	stream = memdup_user(u64_to_user_ptr(args->cmd_stream), args->cmd_stream_len);
+	if (IS_ERR(stream))
+		return PTR_ERR(stream);
+
+	ta = kmalloc_obj(*ta);
+	if (!ta) {
+		kfree(stream);
+		return -ENOMEM;
+	}
+
+	err = pvr_laguna_pack_geom(job, stream, args->cmd_stream_len, ta);
+	kfree(stream);
+	if (err) {
+		kfree(ta);
+		return err;
+	}
+
+	job->cmd = ta;
+	job->cmd_len = sizeof(*ta);
+	return 0;
+}
+
 static int
 pvr_geom_job_fw_cmd_init(struct pvr_job *job,
 			 struct drm_pvr_job *args)
@@ -157,6 +255,9 @@ pvr_geom_job_fw_cmd_init(struct pvr_job *job,
 		return -EINVAL;
 
 	job->fw_ccb_cmd_type = ROGUE_FWIF_CCB_CMD_TYPE_GEOM;
+	if (job->pvr_dev->laguna && IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
+		return pvr_laguna_geom_job_init(job, args);
+
 	err = pvr_fw_cmd_init(job->pvr_dev, job, &pvr_cmd_geom_stream,
 			      args->cmd_stream, args->cmd_stream_len);
 	if (err)
@@ -479,8 +580,10 @@ create_job(struct pvr_device *pvr_dev,
 	if (!args->cmd_stream || !args->cmd_stream_len)
 		return ERR_PTR(-EINVAL);
 
-	/* The combined kick requires Volcanic TA and 3D client payloads. */
-	if (IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) && pvr_dev->laguna &&
+	/* Neither firmware ABI can consume a Rogue graphics payload. Keep both
+	 * rings untouched until TA/PR/full grouping and encoding are complete.
+	 */
+	if (pvr_dev->laguna &&
 	    (args->type == DRM_PVR_JOB_TYPE_GEOMETRY || args->type == DRM_PVR_JOB_TYPE_FRAGMENT))
 		return ERR_PTR(-EOPNOTSUPP);
 
