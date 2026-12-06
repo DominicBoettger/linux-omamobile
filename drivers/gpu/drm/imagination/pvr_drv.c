@@ -1569,15 +1569,17 @@ static void pvr_remove(struct platform_device *plat_dev)
 	if (pvr_dev->laguna) {
 		disable_work_sync(&pvr_dev->laguna->unplug_work);
 		pvr_watchdog_fini(pvr_dev);
-	}
-
-	pm_runtime_suspend(drm_dev->dev);
-	pvr_device_fini(pvr_dev);
-
-	if (!pvr_dev->laguna || !drm_dev_is_unplugged(drm_dev))
+		disable_work_sync(&pvr_dev->laguna->restart_work);
+		if (!drm_dev_is_unplugged(drm_dev))
+			pvr_queue_device_unplug(pvr_dev);
+		pvr_laguna_suspend_for_remove(pvr_dev);
+		pvr_device_fini(pvr_dev);
+	} else {
+		pm_runtime_suspend(drm_dev->dev);
+		pvr_device_fini(pvr_dev);
 		drm_dev_unplug(drm_dev);
-	if (!pvr_dev->laguna)
 		pvr_watchdog_fini(pvr_dev);
+	}
 	pvr_queue_device_fini(pvr_dev);
 	if (!pvr_dev->device_data->is_laguna)
 		pvr_client_ids_fini(drm_dev, NULL);
