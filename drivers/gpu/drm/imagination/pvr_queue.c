@@ -337,7 +337,7 @@ pvr_queue_fence_init(struct dma_fence *f,
 	INIT_WORK(&fence->release_work, pvr_queue_fence_release_work);
 	dma_fence_init(&fence->base, fence_ops,
 		       &fence_ctx->lock, fence_ctx->id,
-		       atomic_inc_return(&fence_ctx->seqno));
+		       atomic64_inc_return(&fence_ctx->seqno));
 }
 
 /**
@@ -385,7 +385,7 @@ pvr_queue_fence_ctx_init(struct pvr_queue_fence_ctx *fence_ctx)
 {
 	spin_lock_init(&fence_ctx->lock);
 	fence_ctx->id = dma_fence_context_alloc(1);
-	atomic_set(&fence_ctx->seqno, 0);
+	atomic64_set(&fence_ctx->seqno, 0);
 }
 
 static u32 ufo_cmds_size(const struct pvr_cccb *cccb, u32 elem_count)
@@ -781,6 +781,12 @@ static bool pvr_queue_complete_job(struct pvr_queue *queue, struct pvr_job *job,
 		return false;
 
 	if (!dma_fence_is_signaled(job->done_fence)) {
+		if (queue->ctx->pvr_dev->laguna) {
+			if (job->done_fence->seqno > queue->host_signaled_seqno)
+				WRITE_ONCE(job->fw_retired, true);
+			else
+				dma_fence_set_error(job->done_fence, -EIO);
+		}
 		dma_fence_signal(job->done_fence);
 		pvr_job_release_pm_ref(job);
 		atomic_dec(&queue->in_flight_job_count);
@@ -837,10 +843,10 @@ static int pvr_queue_publish_jobs(struct pvr_job *job)
 						       ctx_addr + frag_queue->ctx_offset,
 						       job->hwrt, !frag->group_full &&
 						       frag->fw_ccb_cmd_type ==
-						       ROGUE_FWIF_CCB_CMD_TYPE_FRAG_PR);
+						       ROGUE_FWIF_CCB_CMD_TYPE_FRAG_PR, &job->kick_epoch);
 	else
 		err = pvr_cccb_send_kccb_kick(dev, &queue->cccb, ctx_addr + queue->ctx_offset,
-					      job->hwrt);
+					      job->hwrt, &job->kick_epoch);
 	if (err) {
 		queue->cccb.write_offset = saved_woff;
 		if (frag)
@@ -851,8 +857,11 @@ static int pvr_queue_publish_jobs(struct pvr_job *job)
 		pvr_queue_update_active_state_locked(queue);
 		if (frag) {
 			frag->fw_published = true;
-			if (frag->group_full)
+			frag->kick_epoch = job->kick_epoch;
+			if (frag->group_full) {
 				frag->group_full->fw_published = true;
+				frag->group_full->kick_epoch = job->kick_epoch;
+			}
 			atomic_add(frag->group_full ? 2 : 1, &frag_queue->in_flight_job_count);
 			pvr_queue_update_active_state_locked(frag_queue);
 		}
@@ -977,6 +986,18 @@ static void pvr_queue_stop(struct pvr_queue *queue, struct pvr_job *bad_job)
 	drm_sched_stop(&queue->scheduler, bad_job ? &bad_job->base : NULL);
 }
 
+/* Do not mistake a host-forced update for firmware retirement, including
+ * at the 32-bit wire wrap or for a companion not yet on pending_list.
+ */
+static void pvr_queue_force_timeline_locked(struct pvr_queue *queue)
+{
+	u64 seqno = atomic64_read(&queue->job_fence_ctx.seqno);
+
+	lockdep_assert_held(&queue->ctx->pvr_dev->queues.lock);
+	queue->host_signaled_seqno = seqno;
+	WRITE_ONCE(*queue->timeline_ufo.value, lower_32_bits(seqno));
+}
+
 static void pvr_queue_start(struct pvr_queue *queue)
 {
 	struct pvr_job *job;
@@ -984,7 +1005,7 @@ static void pvr_queue_start(struct pvr_queue *queue)
 	/* Make sure we CPU-signal the UFO object, so other queues don't get
 	 * blocked waiting on it.
 	 */
-	*queue->timeline_ufo.value = atomic_read(&queue->job_fence_ctx.seqno);
+	pvr_queue_force_timeline_locked(queue);
 
 	list_for_each_entry(job, &queue->scheduler.pending_list, base.list) {
 		if (dma_fence_is_signaled(job->done_fence)) {
@@ -1049,8 +1070,9 @@ pvr_queue_timedout_job(struct drm_sched_job *s_job)
 	if (pvr_dev->laguna) {
 		pvr_laguna_dump_fw_state(pvr_dev, "job-timeout");
 		atomic_set(&queue->ctx->faulty, 1);
-		WRITE_ONCE(*queue->timeline_ufo.value,
-			   atomic_read(&queue->job_fence_ctx.seqno));
+		mutex_lock(&pvr_dev->queues.lock);
+		pvr_queue_force_timeline_locked(queue);
+		mutex_unlock(&pvr_dev->queues.lock);
 
 		list_for_each_entry(job, &sched->pending_list, base.list) {
 			if (!dma_fence_is_signaled(job->done_fence)) {

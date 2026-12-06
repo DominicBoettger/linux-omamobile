@@ -65,7 +65,7 @@ int pvr_kccb_send_cmd_powered(struct pvr_device *pvr_dev,
 			      u32 *kccb_slot);
 int pvr_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 					struct rogue_fwif_kccb_cmd *cmd,
-					u32 *kccb_slot);
+					u32 *kccb_slot, u64 *kick_epoch);
 int pvr_kccb_wait_for_completion(struct pvr_device *pvr_dev, u32 slot_nr, u32 timeout,
 				 u32 *rtn_out);
 bool pvr_kccb_is_idle(struct pvr_device *pvr_dev);
