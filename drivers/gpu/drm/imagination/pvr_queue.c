@@ -415,6 +415,11 @@ static bool uses_laguna_abi41(const struct pvr_cccb *cccb)
 static u32 job_cmds_size(const struct pvr_cccb *cccb, struct pvr_job *job, u32 ufo_wait_count)
 {
 	u32 pr_fence_size = 0;
+	u32 full_size = 0;
+
+	if (job->group_full)
+		full_size = pvr_cccb_get_size_of_cmd_with_hdr_for(cccb, job->group_full->cmd_len) +
+			    ufo_cmds_size(cccb, 1);
 
 	if (job->paired_job && job->type == DRM_PVR_JOB_TYPE_FRAGMENT) {
 		if (uses_laguna_abi41(cccb))
@@ -427,7 +432,7 @@ static u32 job_cmds_size(const struct pvr_cccb *cccb, struct pvr_job *job, u32 u
 	 * Batch ordinary waits, then reserve the job payload and its completion update.
 	 * ABI 41 puts the paired geometry wait in a separate PR command.
 	 */
-	return ufo_cmds_size(cccb, ufo_wait_count) + pr_fence_size +
+	return ufo_cmds_size(cccb, ufo_wait_count) + pr_fence_size + full_size +
 	       pvr_cccb_get_size_of_cmd_with_hdr_for(cccb, job->cmd_len) +
 	       ufo_cmds_size(cccb, 1);
 }
@@ -567,6 +572,8 @@ pvr_queue_get_paired_frag_job_dep(struct pvr_job *job)
 
 	/* Initialize the paired fragment job's done_fence, so we can signal it. */
 	pvr_queue_job_fence_init(frag_job->done_fence, frag_queue);
+	if (frag_job->group_full)
+		pvr_queue_job_fence_init(frag_job->group_full->done_fence, frag_queue);
 
 	return pvr_queue_get_job_cccb_fence(frag_queue, frag_job);
 }
@@ -595,7 +602,7 @@ pvr_queue_prepare_job(struct drm_sched_job *sched_job,
 		 * has been called on the geometry job, which would issue a pm ref on
 		 * this job as well.
 		 */
-		if (job->has_pm_ref)
+		if (job->has_pm_ref || (uses_laguna_abi41(&queue->cccb) && job->done_fence->ops))
 			return NULL;
 	}
 
@@ -671,6 +678,18 @@ static void pvr_queue_update_active_state(struct pvr_queue *queue)
 	mutex_unlock(&pvr_dev->queues.lock);
 }
 
+static void pvr_queue_write_job_update(struct pvr_queue *queue, struct pvr_job *job)
+{
+	struct rogue_fwif_ufo update;
+
+	pvr_cccb_write_command_with_header(&queue->cccb, job->fw_ccb_cmd_type,
+					   job->cmd_len, job->cmd, job->id, job->id);
+	pvr_fw_object_get_fw_addr(queue->timeline_ufo.fw_obj, &update.addr);
+	update.value = job->done_fence->seqno;
+	pvr_cccb_write_command_with_header(&queue->cccb, ROGUE_FWIF_CCB_CMD_TYPE_UPDATE,
+					   sizeof(update), &update, 0, 0);
+}
+
 static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 {
 	struct pvr_queue *queue = container_of(job->base.sched, struct pvr_queue, scheduler);
@@ -688,7 +707,7 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 	 * otherwise we might miss the FW event informing us that something
 	 * happened on this queue.
 	 */
-	atomic_inc(&queue->in_flight_job_count);
+	atomic_add(job->group_full ? 2 : 1, &queue->in_flight_job_count);
 	pvr_queue_update_active_state(queue);
 
 	if (cccb->laguna)
@@ -763,15 +782,9 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 		pr_fence->value = job->done_fence->seqno - 1;
 	}
 
-	/* Submit job to FW */
-	pvr_cccb_write_command_with_header(cccb, job->fw_ccb_cmd_type, job->cmd_len, job->cmd,
-					   job->id, job->id);
-
-	/* Update command to signal the job fence. */
-	pvr_fw_object_get_fw_addr(queue->timeline_ufo.fw_obj, &ufos[0].addr);
-	ufos[0].value = job->done_fence->seqno;
-	pvr_cccb_write_command_with_header(cccb, ROGUE_FWIF_CCB_CMD_TYPE_UPDATE,
-					   sizeof(ufos[0]), ufos, 0, 0);
+	pvr_queue_write_job_update(queue, job);
+	if (job->group_full)
+		pvr_queue_write_job_update(queue, job->group_full);
 }
 
 /* queues.lock serializes the IRQ and a paired job catching up in run_job.
@@ -855,6 +868,15 @@ static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
 		}
 	}
 
+	if (job->paired_job && job->paired_job->group_full) {
+		err = pvr_job_get_pm_ref(job->paired_job->group_full);
+		if (err) {
+			pvr_job_release_pm_ref(job->paired_job);
+			pvr_job_release_pm_ref(job);
+			goto err_cancel_slot;
+		}
+	}
+
 	/* The reserved send below consumes the slot. */
 	pvr_kccb_fence_put(job->kccb_fence);
 	job->kccb_fence = NULL;
@@ -877,11 +899,13 @@ static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
 						 pvr_context_get_fw_addr(frag_job->ctx) +
 						 frag_queue->ctx_offset,
 						 job->hwrt,
-						 frag_job->fw_ccb_cmd_type ==
+						 !frag_job->group_full && frag_job->fw_ccb_cmd_type ==
 						 ROGUE_FWIF_CCB_CMD_TYPE_FRAG_PR);
 
 		trace_pvr_job_submit_fw(geom_job);
 		trace_pvr_job_submit_fw(frag_job);
+		if (frag_job->group_full)
+			trace_pvr_job_submit_fw(frag_job->group_full);
 	} else {
 		struct pvr_queue *queue = container_of(job->base.sched,
 						       struct pvr_queue, scheduler);
@@ -904,6 +928,12 @@ err_cancel_slot:
 		 */
 		dma_fence_set_error(job->paired_job->done_fence, err);
 		dma_fence_signal(job->paired_job->done_fence);
+		if (job->paired_job->group_full) {
+			struct dma_fence *done = job->paired_job->group_full->done_fence;
+
+			dma_fence_set_error(done, err);
+			dma_fence_signal(done);
+		}
 	}
 	return ERR_PTR(err);
 }

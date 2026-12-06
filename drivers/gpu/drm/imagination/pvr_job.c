@@ -33,6 +33,7 @@ static void pvr_job_release(struct kref *kref)
 	pvr_hwrt_data_put(job->hwrt);
 
 	WARN_ON(job->paired_job);
+	pvr_job_put(job->group_full);
 
 	pvr_queue_job_cleanup(job);
 	pvr_job_release_pm_ref(job);
@@ -923,6 +924,34 @@ static int pvr_laguna_prepare_render_groups(struct pvr_job_data *data, u32 *coun
 	return 0;
 }
 
+/* Geometry prepare waits on the PR's external dependencies before the
+ * combined kick. Keep the full job's own dependencies for drm_sched.
+ * The combined submission already orders these two earlier members.
+ */
+static int pvr_laguna_add_full_waits(struct pvr_job *geom, struct pvr_job *pr,
+				     struct pvr_job *full)
+{
+	struct dma_fence *f;
+	unsigned long index;
+
+	xa_for_each(&full->base.dependencies, index, f) {
+		struct drm_sched_fence *sf = to_drm_sched_fence(f);
+		int err;
+
+		if (sf == geom->base.s_fence || sf == pr->base.s_fence)
+			continue;
+
+		err = drm_sched_job_add_dependency(&pr->base, dma_fence_get(f));
+		if (err)
+			return err;
+	}
+
+	/* A replacement in the same scheduler timeline must not hide the
+	 * geometry dependency which orders the PR scheduler after this kick.
+	 */
+	return can_combine_jobs(geom, pr) ? 0 : -EINVAL;
+}
+
 static struct dma_fence *
 get_last_queued_job_scheduled_fence(struct pvr_queue *queue,
 				    struct pvr_job_data *job_data,
@@ -974,6 +1003,15 @@ pvr_jobs_link_geom_frag(struct pvr_job_data *job_data, u32 *job_count)
 		 * need to make sure it comes after all the other fragment jobs
 		 * queued before it.
 		 */
+		if (IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) && geom_job->pvr_dev->laguna) {
+			int err = pvr_laguna_add_full_waits(geom_job, frag_job, job_data[i + 2].job);
+
+			if (err) {
+				*job_count = i;
+				return err;
+			}
+		}
+
 		frag_queue = pvr_context_get_queue_for_job(frag_job->ctx,
 							   frag_job->type);
 		f = get_last_queued_job_scheduled_fence(frag_queue, job_data,
@@ -1015,6 +1053,16 @@ pvr_jobs_link_geom_frag(struct pvr_job_data *job_data, u32 *job_count)
 		 * freed until the fragment job has finished with it.
 		 */
 		pvr_job_get(geom_job);
+
+		if (IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) && geom_job->pvr_dev->laguna) {
+			struct pvr_job *full = job_data[i + 2].job;
+
+			frag_job->group_full = pvr_job_get(full);
+			full->paired_job = pvr_job_get(geom_job);
+			pvr_kccb_fence_put(full->kccb_fence);
+			full->kccb_fence = NULL;
+			i++;
+		}
 
 		/* Skip the fragment job we just paired to the geometry job. */
 		i++;
