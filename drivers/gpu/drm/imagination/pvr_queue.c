@@ -1573,6 +1573,7 @@ void pvr_queue_destroy(struct pvr_queue *queue, bool cleanup_queue_entity)
  */
 int pvr_queue_device_init(struct pvr_device *pvr_dev)
 {
+	unsigned int flags = WQ_UNBOUND;
 	int err;
 
 	INIT_LIST_HEAD(&pvr_dev->queues.active);
@@ -1581,7 +1582,10 @@ int pvr_queue_device_init(struct pvr_device *pvr_dev)
 	if (err)
 		return err;
 
-	pvr_dev->sched_wq = alloc_workqueue("powervr-sched", WQ_UNBOUND, 0);
+	if (pvr_dev->device_data->is_laguna)
+		flags |= WQ_FREEZABLE;
+
+	pvr_dev->sched_wq = alloc_workqueue("powervr-sched", flags, 0);
 	if (!pvr_dev->sched_wq)
 		return -ENOMEM;
 
