@@ -3074,14 +3074,14 @@ static int pvr_laguna_read_opp_info(struct pvr_device *pvr_dev)
 }
 
 /* Dedicated Rango diagnostic build. Opt in at module insertion only. */
-static bool handshake_once;
-module_param(handshake_once, bool, 0444);
-MODULE_PARM_DESC(handshake_once, "Run a single Laguna shared-memory boot handshake");
+static bool kccb_health_once;
+module_param(kccb_health_once, bool, 0444);
+MODULE_PARM_DESC(kccb_health_once, "Submit one Laguna HEALTH_CHECK after the shared-memory boot handshake");
 static atomic_t handshake_claimed = ATOMIC_INIT(0);
 
 bool pvr_laguna_handshake_requested(void)
 {
-	return handshake_once && !atomic_read(&handshake_claimed);
+	return kccb_health_once && !atomic_read(&handshake_claimed);
 }
 
 static int pvr_laguna_diag_wait(struct pvr_device *pvr_dev)
@@ -3107,6 +3107,64 @@ static int pvr_laguna_diag_wait(struct pvr_device *pvr_dev)
 			return -ETIMEDOUT;
 		usleep_range(500, 1000);
 	}
+}
+
+/* No IRQ or userspace queues exist in this probe. Only the MTS doorbell
+ * touches GPU registers; command consumption is observed in shared DRAM.
+ */
+static int pvr_laguna_diag_health(struct pvr_device *pvr_dev)
+{
+	struct pvr_laguna_data *laguna = pvr_dev->laguna;
+	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
+	struct pvr_laguna_fwif_ccb_ctl *ctl = laguna->kccb_ctl;
+	struct rogue_fwif_kccb_cmd cmd = {
+		.cmd_type = ROGUE_FWIF_KCCB_CMD_HEALTH_CHECK,
+	};
+	u32 before, executed, rd, wr, mask, slot = U32_MAX;
+	ktime_t deadline;
+	int err;
+
+	rd = READ_ONCE(ctl->read_offset);
+	wr = READ_ONCE(ctl->write_offset);
+	mask = READ_ONCE(ctl->wrap_mask);
+	if (rd || wr || mask != PVR_LAGUNA_KCCB_NUMCMDS - 1) {
+		drm_err(drm_dev, "Laguna HEALTH_CHECK unexpected initial ring rd=%u wr=%u mask=%u\n",
+			rd, wr, mask);
+		return -EPROTO;
+	}
+
+	before = READ_ONCE(laguna->fwif_osdata->kccb_cmds_executed);
+	drm_info(drm_dev, "Laguna HEALTH_CHECK send begin rd=0 wr=0 executed=%u\n", before);
+	WRITE_ONCE(laguna->fw_kccb_ready, true);
+	err = pvr_kccb_send_cmd_powered(pvr_dev, &cmd, &slot);
+	WRITE_ONCE(laguna->fw_kccb_ready, false);
+	if (err)
+		return err;
+
+	wr = READ_ONCE(ctl->write_offset);
+	if (slot || wr != 1 || READ_ONCE(laguna->kccb[0].cmd_type) != PVR_LAGUNA_KCCB_CMD_HEALTH_CHECK) {
+		drm_err(drm_dev, "Laguna HEALTH_CHECK publication unconfirmed slot=%u wr=%u\n",
+			slot, wr);
+		return -EPROTO;
+	}
+	drm_info(drm_dev, "Laguna HEALTH_CHECK send returned slot=0 wr=1\n");
+
+	deadline = ktime_add_us(ktime_get(), PVR_LAGUNA_FW_HEALTH_TIMEOUT_US);
+	for (;;) {
+		rd = READ_ONCE(ctl->read_offset);
+		executed = READ_ONCE(laguna->fwif_osdata->kccb_cmds_executed);
+		if (rd == 1 && executed == before + 1U) {
+			drm_info(drm_dev, "Laguna HEALTH_CHECK consumed rd=1 wr=1 mask=%u executed=%u->%u\n",
+				 mask, before, executed);
+			return 0;
+		}
+		if (!ktime_before(ktime_get(), deadline))
+			break;
+		usleep_range(200, 500);
+	}
+	drm_warn(drm_dev, "Laguna HEALTH_CHECK unconfirmed rd=%u wr=1 executed=%u->%u\n",
+		 rd, before, executed);
+	return -ETIMEDOUT;
 }
 
 int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
@@ -3203,6 +3261,8 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
 	}
 
 	err = pvr_laguna_diag_wait(pvr_dev);
+	if (!err)
+		err = pvr_laguna_diag_health(pvr_dev);
 	drm_info(drm_dev, "Laguna handshake result=%d, issuing STOP\n", err);
 	if (pvr_laguna_fw_stop(pvr_dev)) {
 		/* Keep the bound device, PM reference, VM and carveouts alive. */
@@ -3394,7 +3454,7 @@ static int pvr_laguna_devfreq_init(struct pvr_device *pvr_dev,
 		return err;
 
 	/* Keep asynchronous frequency and cooling callbacks out of this observation. */
-	if (handshake_once)
+	if (kccb_health_once)
 		return 0;
 
 	pvr_laguna_devfreq_profile.initial_freq =
