@@ -102,6 +102,8 @@ struct pvr_gem_object {
 	 */
 	u64 flags;
 
+	/* Live PM ranges. The GEM reservation serializes new GPU mappings. */
+	u32 pm_users;
 };
 
 static_assert(offsetof(struct pvr_gem_object, base) == 0,
