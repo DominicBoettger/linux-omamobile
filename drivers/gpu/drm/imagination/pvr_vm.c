@@ -11,6 +11,7 @@
 #include "pvr_rogue_fwif.h"
 #include "pvr_rogue_heap_config.h"
 
+#include <drm/drm_drv.h>
 #include <drm/drm_exec.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gpuvm.h>
@@ -23,6 +24,8 @@
 #include <linux/gfp_types.h>
 #include <linux/kref.h>
 #include <linux/mutex.h>
+#include <linux/refcount.h>
+#include <linux/workqueue.h>
 #include <linux/stddef.h>
 
 /**
@@ -60,6 +63,14 @@ struct pvr_vm_context {
 	/** @ref_count: Reference count of object. */
 	struct kref ref_count;
 
+	/* Laguna client VM: one file-close sentinel and one user for each
+	 * job that can still publish or has not yet retired. Fence owners
+	 * may keep the VM alive independently of these execution users.
+	 */
+	refcount_t close_users;
+	bool close_requested;
+	struct work_struct close_work;
+
 	/**
 	 * @dummy_gem: GEM object to enable VM reservation. All private BOs
 	 * should use the @dummy_gem.resv and not their own _resv field.
@@ -79,6 +90,46 @@ struct pvr_vm_context *pvr_vm_context_get(struct pvr_vm_context *vm_ctx)
 		kref_get(&vm_ctx->ref_count);
 
 	return vm_ctx;
+}
+
+static void pvr_vm_close_work(struct work_struct *work)
+{
+	struct pvr_vm_context *vm_ctx = container_of(work, struct pvr_vm_context, close_work);
+	struct drm_device *drm = from_pvr_device(vm_ctx->pvr_dev);
+
+	pvr_vm_unmap_all(vm_ctx);
+	pvr_vm_context_put(vm_ctx);
+	drm_dev_put(drm);
+}
+
+void pvr_vm_job_get(struct pvr_vm_context *vm_ctx)
+{
+	refcount_inc(&vm_ctx->close_users);
+}
+
+void pvr_vm_job_put(struct pvr_vm_context *vm_ctx)
+{
+	if (refcount_dec_and_test(&vm_ctx->close_users))
+		queue_work(vm_ctx->pvr_dev->sched_wq, &vm_ctx->close_work);
+}
+
+/* File release runs after the last ioctl. More than one context or handle
+ * may lead here for a shared VM. Drop the sentinel once, after taking the
+ * VM and device references that transfer to close_work.
+ */
+void pvr_vm_file_close(struct pvr_vm_context *vm_ctx)
+{
+	if (!vm_ctx->pvr_dev->laguna) {
+		pvr_vm_unmap_all(vm_ctx);
+		return;
+	}
+
+	if (xchg(&vm_ctx->close_requested, true))
+		return;
+
+	drm_dev_get(from_pvr_device(vm_ctx->pvr_dev));
+	pvr_vm_context_get(vm_ctx);
+	pvr_vm_job_put(vm_ctx);
 }
 
 /**
@@ -658,6 +709,10 @@ pvr_vm_create_context(struct pvr_device *pvr_dev, bool is_userspace_context)
 
 	mutex_init(&vm_ctx->lock);
 	kref_init(&vm_ctx->ref_count);
+	if (is_userspace_context && pvr_dev->laguna) {
+		refcount_set(&vm_ctx->close_users, 1);
+		INIT_WORK(&vm_ctx->close_work, pvr_vm_close_work);
+	}
 
 	return vm_ctx;
 
@@ -751,8 +806,13 @@ void pvr_destroy_vm_contexts_for_file(struct pvr_file *pvr_file)
 	unsigned long handle;
 
 	xa_for_each(&pvr_file->vm_ctx_handles, handle, vm_ctx) {
-		/* vm_ctx is not used here because that would create a race with xa_erase */
-		pvr_vm_context_put(xa_erase(&pvr_file->vm_ctx_handles, handle));
+		vm_ctx = xa_erase(&pvr_file->vm_ctx_handles, handle);
+		/* Cover Laguna VMs with no remaining context handle. Rogue
+		 * performs its synchronous unmap in the context sweep.
+		 */
+		if (vm_ctx && pvr_file->pvr_dev->laguna)
+			pvr_vm_file_close(vm_ctx);
+		pvr_vm_context_put(vm_ctx);
 	}
 }
 
