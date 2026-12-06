@@ -237,7 +237,16 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	    regs->view_idx)
 		return -EOPNOTSUPP;
 
-	if (regs->isp_bgobjvals & ~BIT(9))
+	/* The initial background and the SPM reload share the tag enable.
+	 * A clear-only duplicate has no texture PDS code, data or shared
+	 * registers. PDS heap offset zero is reserved for VDM sync. Each
+	 * command carries both triples, with the SPM background starting at
+	 * +0x1e0.
+	 */
+	if (regs->isp_bgobjvals != BIT(9) || !lower_32_bits(regs->pds_bgnd[0]) ||
+	    !lower_32_bits(regs->pds_pr_bgnd[0]) || !upper_32_bits(regs->pds_pr_bgnd[0]) ||
+	    !regs->pds_pr_bgnd[1] || !(regs->pds_pr_bgnd[2] & GENMASK_ULL(15, 0)) ||
+	    !(regs->pds_pr_bgnd[2] >> 27))
 		return -EOPNOTSUPP;
 
 	width = regs->isp_xtp_pipe_enable;
@@ -281,9 +290,8 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	out->border_table = regs->tpu_border_colour_table;
 	out->yuv_csc = (ROGUE_GENERAL_HEAP_BASE + PVR_GENERAL_HEAP_YUV_CSC_OFFSET) >> 2;
 	memcpy(out->background, regs->pds_bgnd, sizeof(out->background));
-	/* Current Mesa duplicates the load triple in pds_pr_bgnd. A distinct
-	 * SPM background producer is required before enabling HW submission.
-	 */
+	static_assert(sizeof(out->spm_background) == sizeof(regs->pds_pr_bgnd));
+	memcpy(out->spm_background, regs->pds_pr_bgnd, sizeof(out->spm_background));
 	out->sample_positions = common->multi_sample_ctl;
 	out->flags = BIT(21); /* ordinary pass */
 
