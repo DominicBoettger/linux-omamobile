@@ -596,6 +596,8 @@ static irqreturn_t cp_active_handler(int irq, void *data)
 	print_mc_state(mc);
 
 	cp_active = mif_gpio_get_value(&mc->cp_gpio[CP_GPIO_CP2AP_CP_ACTIVE], true);
+	if (cp_active == 0)
+		cpif_bootlog_snapshot(mld, CPIF_BOOTLOG_PHONE_ACTIVE_LOW);
 	mif_err("[PHONE_ACTIVE Handler] state:%s cp_active:%d\n",
 			cp_state_str(mc->phone_state), cp_active);
 

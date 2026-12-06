@@ -5,6 +5,7 @@
  */
 
 #include <linux/irq.h>
+#include <linux/hex.h>
 #include <linux/time.h>
 #include <linux/interrupt.h>
 #include <linux/timer.h>
@@ -17,6 +18,7 @@
 #include <linux/suspend.h>
 #include <linux/reboot.h>
 #include <linux/pci.h>
+#include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
@@ -2754,6 +2756,82 @@ static void shmem_close_tx(struct link_device *ld)
 	purge_txq(mld);
 }
 
+static bool bootlog_capture;
+module_param(bootlog_capture, bool, 0444);
+MODULE_PARM_DESC(bootlog_capture, "Snapshot Rango CP boot logs into host RAM");
+
+void cpif_bootlog_snapshot(struct mem_link_device *mld, enum cpif_bootlog_point point)
+{
+	struct cpif_bootlog_snapshot *snapshot = &mld->bootlog_snapshots[point];
+	unsigned long flags;
+
+	if (!READ_ONCE(mld->bootlog_capture_enabled) || !mld->base ||
+	    mld->size < SHMEM_BOOTLOG_BASE + SHMEM_BOOTLOG_BUFF)
+		return;
+
+	spin_lock_irqsave(&mld->state_lock, flags);
+	if (!snapshot->captured) {
+		memcpy_fromio(snapshot->bytes, mld->base + SHMEM_BOOTLOG_BASE,
+			      sizeof(snapshot->bytes));
+		snapshot->captured = true;
+	}
+	spin_unlock_irqrestore(&mld->state_lock, flags);
+}
+
+static ssize_t cp_bootlog_snapshot_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	static const char * const names[] = { "before-clear", "phone-active-low" };
+	struct modem_ctl *mc = dev_get_drvdata(dev);
+	struct mem_link_device *mld = to_mem_link_device(get_current_link(mc->bootd));
+	struct cpif_bootlog_snapshot snapshots[CPIF_BOOTLOG_POINTS];
+	unsigned long flags;
+	ssize_t pos = 0;
+	int i;
+
+	spin_lock_irqsave(&mld->state_lock, flags);
+	memcpy(snapshots, mld->bootlog_snapshots, sizeof(snapshots));
+	spin_unlock_irqrestore(&mld->state_lock, flags);
+	for (i = 0; i < CPIF_BOOTLOG_POINTS; i++) {
+		pos += sysfs_emit_at(buf, pos, "%s ", names[i]);
+		if (snapshots[i].captured) {
+			bin2hex(buf + pos, snapshots[i].bytes, sizeof(snapshots[i].bytes));
+			pos += 2 * sizeof(snapshots[i].bytes);
+			pos += sysfs_emit_at(buf, pos, "\n");
+		} else {
+			pos += sysfs_emit_at(buf, pos, "unavailable\n");
+		}
+	}
+	return pos;
+}
+static DEVICE_ATTR_ADMIN_RO(cp_bootlog_snapshot);
+
+static struct attribute *cp_bootlog_attrs[] = {
+	&dev_attr_cp_bootlog_snapshot.attr,
+	NULL,
+};
+
+static const struct attribute_group cp_bootlog_group = {
+	.attrs = cp_bootlog_attrs,
+};
+
+void cpif_bootlog_expose(struct device *dev, struct link_device *ld)
+{
+	struct mem_link_device *mld = to_mem_link_device(ld);
+	struct modem_ctl *mc = ld->mc;
+	int ret;
+
+	if (!bootlog_capture || !of_machine_is_compatible("google,lga-rango") ||
+	    ld->link_type != LINKDEV_PCIE || !mc->bootd || get_current_link(mc->bootd) != ld)
+		return;
+
+	ret = devm_device_add_group(dev, &cp_bootlog_group);
+	if (ret)
+		dev_warn(dev, "cannot expose CP boot log snapshots: %d\n", ret);
+	else
+		WRITE_ONCE(mld->bootlog_capture_enabled, true);
+}
+
 static int get_cp_crash_reason(struct link_device *ld, struct io_device *iod,
 		unsigned long arg)
 {
@@ -2922,6 +3000,7 @@ static int shmem_ioctl(struct link_device *ld, struct io_device *iod,
 	{
 		u8 __iomem *base = mld->base + SHMEM_BOOTLOG_BASE;
 
+		cpif_bootlog_snapshot(mld, CPIF_BOOTLOG_BEFORE_CLEAR);
 		mif_info("Clear CP boot log\n");
 		memset(base, 0, SHMEM_BOOTLOG_BUFF);
 		break;

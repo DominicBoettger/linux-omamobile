@@ -111,6 +111,17 @@ enum tx_flowctrl_mask_bit {
 #define SHMEM_BOOTLOG_BUFF		0x1FF
 #define SHMEM_BOOTLOG_OFFSET		0x4
 
+enum cpif_bootlog_point {
+	CPIF_BOOTLOG_BEFORE_CLEAR,
+	CPIF_BOOTLOG_PHONE_ACTIVE_LOW,
+	CPIF_BOOTLOG_POINTS,
+};
+
+struct cpif_bootlog_snapshot {
+	bool captured;
+	u8 bytes[SHMEM_BOOTLOG_BUFF];
+};
+
 /*============================================================================*/
 struct __packed mem_snapshot {
 	/* Timestamp */
@@ -201,6 +212,8 @@ struct mem_link_device {
 	phys_addr_t start;
 	size_t size;
 	u8 __iomem *base;		/* virtual address of ipc mem start */
+	bool bootlog_capture_enabled;
+	struct cpif_bootlog_snapshot bootlog_snapshots[CPIF_BOOTLOG_POINTS];
 #if IS_ENABLED(CONFIG_MODEM_IF_LEGACY_QOS)
 	u8 __iomem *hiprio_base;	/* virtual address of priority queue start */
 #endif

@@ -40,6 +40,8 @@ static inline bool ipc_active(struct mem_link_device *mld)
 }
 
 bool check_mem_link_tx_pending(struct mem_link_device *mld);
+void cpif_bootlog_snapshot(struct mem_link_device *mld, enum cpif_bootlog_point point);
+void cpif_bootlog_expose(struct device *dev, struct link_device *ld);
 irqreturn_t shmem_tx_state_handler(int irq, void *data);
 irqreturn_t shmem_irq_handler(int irq, void *data);
 

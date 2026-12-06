@@ -49,6 +49,7 @@
 #include "modem_prj.h"
 #include "modem_variation.h"
 #include "modem_utils.h"
+#include "link_device.h"
 #if IS_REACHABLE(CONFIG_CP_PMIC)
 #include <soc/google/cp_pmic.h>
 #endif
@@ -926,6 +927,7 @@ static int cpif_probe(struct platform_device *pdev)
 		mif_err("failed to register vendor hook\n");
 #endif
 
+	cpif_bootlog_expose(dev, ld);
 	mif_info("%s: done ---\n", pdev->name);
 	return 0;
 
