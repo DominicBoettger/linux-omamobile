@@ -578,6 +578,22 @@ pvr_queue_get_paired_frag_job_dep(struct pvr_job *job)
 	return pvr_queue_get_job_cccb_fence(frag_queue, frag_job);
 }
 
+/* Entity kill also signals geom.scheduled, even if geometry never ran.
+ * Give an unsubmitted fragment a valid failed fence before job_begin
+ * exposes it to the IRQ's pending-list walk. Keep an earlier PM error.
+ */
+static void pvr_laguna_prepare_companion(struct pvr_job *job, struct pvr_queue *queue)
+{
+	if (READ_ONCE(job->paired_job->group_submitted))
+		return;
+
+	pvr_queue_job_fence_init(job->done_fence, queue);
+	if (!dma_fence_is_signaled(job->done_fence)) {
+		dma_fence_set_error(job->done_fence, -ECANCELED);
+		dma_fence_signal(job->done_fence);
+	}
+}
+
 /**
  * pvr_queue_prepare_job() - Return the next internal dependencies expressed as a dma_fence.
  * @sched_job: The job to query the next internal dependency on
@@ -595,14 +611,11 @@ pvr_queue_prepare_job(struct drm_sched_job *sched_job,
 	struct dma_fence *internal_dep = NULL;
 
 	if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT && job->paired_job) {
-		/*
-		 * This will be called on a paired fragment job after being submitted
-		 * to the firmware as part of the paired geometry job's submission.
-		 * We can tell if this is the case and bail early from whether run_job()
-		 * has been called on the geometry job, which would issue a pm ref on
-		 * this job as well.
-		 */
-		if (job->has_pm_ref || (uses_laguna_abi41(&queue->cccb) && job->done_fence->ops))
+		if (uses_laguna_abi41(&queue->cccb)) {
+			pvr_laguna_prepare_companion(job, queue);
+			return NULL;
+		}
+		if (job->has_pm_ref)
 			return NULL;
 	}
 
@@ -840,6 +853,9 @@ static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
 	 */
 	if (job->paired_job && job->type == DRM_PVR_JOB_TYPE_FRAGMENT &&
 	    job->done_fence->ops) {
+		if (pvr_dev->laguna && IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) &&
+		    !READ_ONCE(job->paired_job->group_submitted))
+			return ERR_PTR(job->done_fence->error ?: -ECANCELED);
 		if (pvr_dev->laguna)
 			pvr_laguna_check_paired_completion(job);
 		return dma_fence_get(job->done_fence);
@@ -904,8 +920,15 @@ static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
 
 		trace_pvr_job_submit_fw(geom_job);
 		trace_pvr_job_submit_fw(frag_job);
-		if (frag_job->group_full)
+		if (frag_job->group_full) {
+			struct pvr_context *ctx = job->ctx;
+			struct dma_fence *scheduled = &frag_job->group_full->base.s_fence->scheduled;
+
+			dma_fence_put(ctx->last_group_scheduled);
+			ctx->last_group_scheduled = dma_fence_get(scheduled);
+			WRITE_ONCE(job->group_submitted, true);
 			trace_pvr_job_submit_fw(frag_job->group_full);
+		}
 	} else {
 		struct pvr_queue *queue = container_of(job->base.sched,
 						       struct pvr_queue, scheduler);
