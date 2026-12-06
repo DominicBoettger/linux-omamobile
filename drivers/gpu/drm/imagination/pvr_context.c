@@ -579,7 +579,7 @@ void pvr_destroy_contexts_for_file(struct pvr_file *pvr_file)
 		if (pvr_context_get_if_referenced(ctx)) {
 			spin_unlock(&pvr_dev->ctx_list_lock);
 
-			pvr_vm_unmap_all(ctx->vm_ctx);
+			pvr_vm_file_close(ctx->vm_ctx);
 
 			pvr_context_put(ctx);
 			spin_lock(&pvr_dev->ctx_list_lock);
