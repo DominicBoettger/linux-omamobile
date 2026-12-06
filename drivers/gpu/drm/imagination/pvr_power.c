@@ -681,7 +681,7 @@ err_up_write:
 void
 pvr_watchdog_fini(struct pvr_device *pvr_dev)
 {
-	cancel_delayed_work_sync(&pvr_dev->watchdog.work);
+	disable_delayed_work_sync(&pvr_dev->watchdog.work);
 }
 
 int pvr_power_domains_init(struct pvr_device *pvr_dev)
