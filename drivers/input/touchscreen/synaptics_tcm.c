@@ -189,6 +189,8 @@ struct tcm_ts {
 	 */
 	bool suspended;
 	bool irq_deferred;
+	/* enable_irq_wake() succeeded in tcm_suspend() */
+	bool irq_wake;
 };
 
 static int tcm_spi_read(struct tcm_ts *ts, u8 *buf, unsigned int len)
@@ -1020,7 +1022,8 @@ static int tcm_suspend(struct device *dev)
 	WRITE_ONCE(ts->suspended, true);
 	/* A thread already reading finishes before the bus can suspend. */
 	synchronize_irq(irq);
-	if (enable_irq_wake(irq))
+	ts->irq_wake = !enable_irq_wake(irq);
+	if (!ts->irq_wake)
 		dev_warn(dev, "could not arm the touch interrupt for wakeup\n");
 	return 0;
 }
@@ -1035,7 +1038,8 @@ static int tcm_resume(struct device *dev)
 		return 0;
 	}
 
-	disable_irq_wake(irq);
+	if (ts->irq_wake)
+		disable_irq_wake(irq);
 	/* The IRQ thread can't be in its deferral once this returns. */
 	WRITE_ONCE(ts->suspended, false);
 	synchronize_irq(irq);
