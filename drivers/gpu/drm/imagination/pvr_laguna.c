@@ -2198,6 +2198,12 @@ static void pvr_laguna_drain_fwccb(struct pvr_device *pvr_dev,
 			pvr_laguna_dump_fw_state(pvr_dev, "fw-debug-dump");
 			break;
 		case PVR_LAGUNA_FWCCB_CMD_UPDATE_STATS:
+			if (cmd.data.update_stats.element_to_update ==
+			    PVR_LAGUNA_FWCCB_STAT_PARTIAL_RENDERS)
+				drm_dbg(from_pvr_device(pvr_dev),
+					"Laguna FW partial renders: pid=%u delta=%d\n",
+					cmd.data.update_stats.pid_owner,
+					cmd.data.update_stats.adjustment_value);
 			break;
 		case PVR_LAGUNA_FWCCB_CMD_CORECLK_RATE_CHANGE:
 			drm_dbg(from_pvr_device(pvr_dev),
