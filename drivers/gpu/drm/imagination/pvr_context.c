@@ -288,6 +288,57 @@ err_destroy_queues:
 	return err;
 }
 
+/* Once every submitted companion has passed job_begin, the remaining
+ * fragment FIFO entries have no firmware work. Cancel these even from a
+ * worker, where entity_flush could otherwise wait on a client fence.
+ */
+static void pvr_laguna_close_frag_queue(struct pvr_context *ctx)
+{
+	drm_sched_entity_kill(&ctx->queues.fragment->entity);
+	pvr_queue_kill(ctx->queues.fragment);
+	dma_fence_put(ctx->last_group_scheduled);
+	ctx->last_group_scheduled = NULL;
+}
+
+static void pvr_laguna_frag_close_work(struct work_struct *work)
+{
+	struct pvr_context *ctx = container_of(work, struct pvr_context, frag_close_work);
+
+	pvr_laguna_close_frag_queue(ctx);
+	pvr_context_put_deferred(ctx);
+}
+
+static void pvr_laguna_frag_scheduled(struct dma_fence *f, struct dma_fence_cb *cb)
+{
+	struct pvr_context *ctx = container_of(cb, struct pvr_context, frag_close_cb);
+
+	queue_work(ctx->pvr_dev->sched_wq, &ctx->frag_close_work);
+}
+
+static void pvr_laguna_close_render_queues(struct pvr_context *ctx)
+{
+	struct dma_fence *scheduled;
+
+	/* entity_kill waits until run_job returns. No further combined kick
+	 * can replace last_group_scheduled after closing the geometry entity.
+	 */
+	pvr_queue_kill(ctx->queues.geometry);
+	scheduled = ctx->last_group_scheduled;
+	if (scheduled && dma_fence_wait_timeout(scheduled, false, HZ) <= 0) {
+		/* A stopped scheduler may still own submitted work. Keep the
+		 * entity and context alive until the FIFO actually catches up.
+		 */
+		INIT_WORK(&ctx->frag_close_work, pvr_laguna_frag_close_work);
+		pvr_context_get(ctx);
+		if (!dma_fence_add_callback(scheduled, &ctx->frag_close_cb,
+					    pvr_laguna_frag_scheduled))
+			return;
+		/* Signaled between timeout and callback registration. */
+		pvr_context_put(ctx);
+	}
+	pvr_laguna_close_frag_queue(ctx);
+}
+
 /**
  * pvr_context_kill_queues() - Kill queues attached to context.
  * @ctx: Context to kill queues on.
@@ -300,6 +351,10 @@ static void pvr_context_kill_queues(struct pvr_context *ctx)
 {
 	switch (ctx->type) {
 	case DRM_PVR_CTX_TYPE_RENDER:
+		if (ctx->pvr_dev->laguna && IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41)) {
+			pvr_laguna_close_render_queues(ctx);
+			break;
+		}
 		pvr_queue_kill(ctx->queues.fragment);
 		pvr_queue_kill(ctx->queues.geometry);
 		break;
@@ -427,6 +482,7 @@ pvr_context_release(struct kref *ref_count)
 	struct pvr_device *pvr_dev = ctx->pvr_dev;
 
 	WARN_ON(in_interrupt());
+	WARN_ON(ctx->last_group_scheduled);
 	spin_lock(&pvr_dev->ctx_list_lock);
 	list_del(&ctx->file_link);
 	spin_unlock(&pvr_dev->ctx_list_lock);
