@@ -1763,6 +1763,8 @@ static int pvr_laguna_translate_kccb_cmd(const struct rogue_fwif_kccb_cmd *in,
 		 * pvr_mmu_flush_exec() and bind IRQ health checks wake promptly.
 		 */
 		out_flags |= PVR_LAGUNA_MMUCACHE_FLAGS_INTERRUPT;
+		if (in_flags & ROGUE_FWIF_MMUCACHEDATA_FLAGS_CTX_ALL)
+			out_flags |= PVR_LAGUNA_MMUCACHE_FLAGS_CTX_ALL;
 
 		out->cmd_type = PVR_LAGUNA_KCCB_CMD_MMUCACHE;
 		out->data.mmucache.cache_flags = out_flags;
@@ -3068,75 +3070,133 @@ void pvr_laguna_note_fw_irq(struct pvr_device *pvr_dev)
 	}
 }
 
-int pvr_laguna_fw_health_check_irq(struct pvr_device *pvr_dev)
+/*
+ * DDK 26.1 rgxfwutils.c, RGXMMUCacheInvalidateKickAndWait: the FW writes
+ * the supplied update value after invalidation. The KCCB return slot can
+ * already belong to another command by the time the waiter runs.
+ */
+static int pvr_laguna_mmucache_wait(struct pvr_device *dev, u32 flags, bool prove_irq)
 {
-	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
-	struct pvr_laguna_data *laguna = pvr_dev->laguna;
-	struct rogue_fwif_kccb_cmd cmd = {
-		.cmd_type = ROGUE_FWIF_KCCB_CMD_MMUCACHE,
-	};
-	u32 slot = 0;
-	u32 rtn = 0;
-	u32 sync_target, fw_irqs_before;
-	u32 sync_val = 0;
-	long ret;
+	struct drm_device *drm = from_pvr_device(dev);
+	struct pvr_laguna_data *laguna = dev->laguna;
+	struct rogue_fwif_kccb_cmd cmd = { .cmd_type = ROGUE_FWIF_KCCB_CMD_MMUCACHE };
+	struct rogue_fwif_mmucachedata *data = &cmd.cmd_data.mmu_cache_data;
+	u32 target, slot, before = 0;
+	long done;
 	int err;
 
-	if (!laguna || !READ_ONCE(laguna->fw_kccb_ready) ||
-	    !laguna->fwif_mmucache_sync_obj || !laguna->mmucache_sync)
+	lockdep_assert_held(&laguna->mmucache_lock);
+	if (!pvr_laguna_kccb_ready(dev) || !laguna->fwif_mmucache_sync_obj ||
+	    !laguna->mmucache_sync)
 		return -ENODEV;
 
-	sync_target = ++laguna->mmucache_sync_seq;
-	if (!sync_target)
-		sync_target = ++laguna->mmucache_sync_seq;
-
-	WRITE_ONCE(*laguna->mmucache_sync, 0);
-	wmb(); /* Ensure cleared MMUCACHE sync word reaches DRAM before KCCB. */
-
-	cmd.cmd_data.mmu_cache_data.cache_flags =
-		ROGUE_FWIF_MMUCACHEDATA_FLAGS_PT |
-		ROGUE_FWIF_MMUCACHEDATA_FLAGS_PD |
-		ROGUE_FWIF_MMUCACHEDATA_FLAGS_PC |
-		ROGUE_FWIF_MMUCACHEDATA_FLAGS_INTERRUPT;
-	pvr_fw_object_get_fw_addr(laguna->fwif_mmucache_sync_obj,
-				  &cmd.cmd_data.mmu_cache_data.mmu_cache_sync_fw_addr);
-	cmd.cmd_data.mmu_cache_data.mmu_cache_sync_update_value = sync_target;
-
-	/* Arm before submission so an IRQ arriving before the wait is counted. */
-	fw_irqs_before = READ_ONCE(laguna->fwif_osdata->interrupt_count);
-	WRITE_ONCE(laguna->irq_probe_seen, 0);
-	smp_store_release(&laguna->irq_probe_target, sync_target);
-	err = pvr_kccb_send_cmd_powered(pvr_dev, &cmd, &slot);
-	if (err) {
-		WRITE_ONCE(laguna->irq_probe_target, 0);
-		drm_warn(drm_dev, "Volcanic FW IRQ health check send failed (%d)\n",
-			 err);
-		return err;
-	}
-
-	/* A shared-memory update alone can satisfy wait_event even when the
-	 * host received no interrupt, including on the timeout recheck.
+	/* Zero doubles as disarmed for the IRQ witness. Skip the observed
+	 * word too: a reset can clear it independently of the host counter.
 	 */
-	ret = wait_event_timeout(pvr_dev->kccb.rtn_q,
-				 READ_ONCE(laguna->irq_probe_seen) == sync_target,
-				 msecs_to_jiffies(250));
-	WRITE_ONCE(laguna->irq_probe_target, 0);
-	rtn = READ_ONCE(laguna->kccb_rtn[slot]);
-	sync_val = READ_ONCE(*laguna->mmucache_sync);
-	if (!ret) {
-		drm_warn(drm_dev,
-			 "Volcanic MMUCACHE IRQ unconfirmed (slot=%u, rtn=%#x, sync=%u/%u, fw_irq_count=%u->%u)\n",
-			 slot, rtn, sync_val, sync_target, fw_irqs_before,
-			 READ_ONCE(laguna->fwif_osdata->interrupt_count));
-		return -ETIMEDOUT;
-	}
+	target = laguna->mmucache_sync_seq + 1;
+	if (!target)
+		target = 1;
+	if (target == READ_ONCE(*laguna->mmucache_sync))
+		target = target == U32_MAX ? 1 : target + 1;
 
-	drm_info(drm_dev,
-		 "Volcanic host IRQ observed MMUCACHE sync=%u (linux_irq=%d, slot=%u, rtn=%#x, executed=%u, fw_irq_count=%u->%u)\n",
-		 sync_target, pvr_dev->irq, slot, rtn,
-		 READ_ONCE(laguna->fwif_osdata->kccb_cmds_executed), fw_irqs_before,
-		 READ_ONCE(laguna->fwif_osdata->interrupt_count));
-	return 0;
+	data->cache_flags = flags;
+	pvr_fw_object_get_fw_addr(laguna->fwif_mmucache_sync_obj, &data->mmu_cache_sync_fw_addr);
+	data->mmu_cache_sync_update_value = target;
+	if (prove_irq) {
+		before = READ_ONCE(laguna->fwif_osdata->interrupt_count);
+		WRITE_ONCE(laguna->irq_probe_seen, 0);
+		smp_store_release(&laguna->irq_probe_target, target);
+	}
+	err = pvr_kccb_send_cmd_powered(dev, &cmd, &slot);
+	if (!err) {
+		laguna->mmucache_sync_seq = target;
+		/* All host MMUCACHE publishers use this mutex, so a later ticket
+		 * cannot overtake the waiter. The probe additionally needs the
+		 * IRQ thread to have witnessed the write.
+		 */
+		done = wait_event_timeout(dev->kccb.rtn_q,
+			(prove_irq ? READ_ONCE(laguna->irq_probe_seen) :
+				     READ_ONCE(*laguna->mmucache_sync)) == target,
+			prove_irq ? msecs_to_jiffies(250) : HZ);
+		if (!done) {
+			drm_err_ratelimited(drm,
+				"MMUCACHE timeout (slot=%u sync=%u/%u irq_seen=%u)\n",
+				slot, READ_ONCE(*laguna->mmucache_sync), target,
+				READ_ONCE(laguna->irq_probe_seen));
+			err = -ETIMEDOUT;
+		} else {
+			dma_rmb();
+			if (prove_irq)
+				drm_info(drm,
+					 "Volcanic host IRQ observed MMUCACHE sync=%u (linux_irq=%d, slot=%u, fw_irq_count=%u->%u)\n",
+					 target, dev->irq, slot, before,
+					 READ_ONCE(laguna->fwif_osdata->interrupt_count));
+		}
+	}
+	if (prove_irq)
+		WRITE_ONCE(laguna->irq_probe_target, 0);
+	return err;
+}
+
+int pvr_laguna_fw_health_check_irq(struct pvr_device *dev)
+{
+	struct pvr_laguna_data *laguna = dev->laguna;
+	int err;
+
+	mutex_lock(&laguna->mmucache_lock);
+	err = pvr_laguna_mmucache_wait(dev, ROGUE_FWIF_MMUCACHEDATA_FLAGS_PT |
+				       ROGUE_FWIF_MMUCACHEDATA_FLAGS_PD |
+				       ROGUE_FWIF_MMUCACHEDATA_FLAGS_PC, true);
+	mutex_unlock(&laguna->mmucache_lock);
+	return err;
+}
+
+/* Caller holds DRM unplug SRCU. Keep the hardware awake and in the same
+ * reset generation until the FW acknowledges this batch of page-table edits.
+ */
+int pvr_laguna_mmu_flush(struct pvr_device *dev)
+{
+	struct pvr_laguna_data *laguna = dev->laguna;
+	u32 flags;
+	int err;
+
+	/* Before admission, FW boot uses the pre-mapped shared carveout.
+	 * Preserve any dirty client-table flags until the device is ready.
+	 */
+	if (!READ_ONCE(laguna->bind_admitted))
+		return -EAGAIN;
+	err = pvr_power_get(dev);
+	if (err)
+		return err;
+	/* Unmap may hold vm_ctx->lock. Never wait here for a reset writer
+	 * that can itself need client VM or firmware-object locks.
+	 */
+	if (!down_read_trylock(&dev->reset_sem)) {
+		err = -EAGAIN;
+		goto out_pm;
+	}
+	mutex_lock(&laguna->mmucache_lock);
+	if (!READ_ONCE(dev->fw_dev.initialised) || !pvr_laguna_kccb_ready(dev) ||
+	    READ_ONCE(dev->lost)) {
+		err = -EIO;
+	} else {
+		flags = atomic_xchg(&dev->mmu_flush_cache_flags, 0);
+		err = 0;
+		if (flags) {
+			/* The host collects edits device-wide, across client VMs. */
+			err = pvr_laguna_mmucache_wait(dev, flags |
+					       ROGUE_FWIF_MMUCACHEDATA_FLAGS_CTX_ALL, false);
+			if (err)
+				atomic_or(flags, &dev->mmu_flush_cache_flags);
+		}
+	}
+	mutex_unlock(&laguna->mmucache_lock);
+	up_read(&dev->reset_sem);
+	if (err == -ETIMEDOUT)
+		pvr_laguna_schedule_restart(dev);
+out_pm:
+	pvr_power_put(dev);
+	return err;
 }
 
 static int pvr_laguna_wait_pow_off(struct pvr_device *pvr_dev)
@@ -3793,6 +3853,7 @@ static int pvr_laguna_power_init(struct pvr_device *pvr_dev)
 
 	laguna->pvr_dev = pvr_dev;
 	init_completion(&laguna->bind_done);
+	mutex_init(&laguna->mmucache_lock);
 	spin_lock_init(&laguna->restart_lock);
 	INIT_DELAYED_WORK(&laguna->freelist_work, pvr_laguna_freelist_worker);
 	INIT_WORK(&laguna->unplug_work, pvr_laguna_unplug_worker);
