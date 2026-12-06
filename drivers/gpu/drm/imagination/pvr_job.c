@@ -297,6 +297,11 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	if (err)
 		return err;
 
+	/* The reload bank samples color attachment zero. */
+	if (!memchr_inv(regs->pbe_word[0], 0, sizeof(regs->pbe_word[0])) ||
+	    memchr_inv(&regs->pbe_word[1], 0, sizeof(regs->pbe_word) - sizeof(regs->pbe_word[0])))
+		return -EOPNOTSUPP;
+
 	if (regs->isp_oclqry_base || regs->isp_zlsctl || regs->isp_zload_store_base ||
 	    regs->isp_stencil_load_store_base || decoded.zls_stride || decoded.sls_stride ||
 	    regs->view_idx)
@@ -371,6 +376,9 @@ static int pvr_laguna_render_job_init(struct pvr_job *job, struct drm_pvr_job *a
 	void *stream, *cmd;
 	int err;
 
+	/* CP4A attachment reload is implemented for a single layer at 1x. */
+	if (job->hwrt->hwrt_dataset->max_rts != 1 || job->hwrt->hwrt_dataset->common.teaa)
+		return -EOPNOTSUPP;
 	if (args->cmd_stream_len != wire_len)
 		return -EINVAL;
 
@@ -416,8 +424,16 @@ pvr_geom_job_fw_cmd_init(struct pvr_job *job,
 		return -EINVAL;
 
 	job->fw_ccb_cmd_type = ROGUE_FWIF_CCB_CMD_TYPE_GEOM;
-	if (job->pvr_dev->laguna && IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
+	if (job->pvr_dev->laguna && IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41)) {
+		/* The native group contains one TA and one final 3D per slice.
+		 * Split geometry and the single-core override need different
+		 * firmware flags.
+		 */
+		if (args->flags != (DRM_PVR_SUBMIT_JOB_GEOM_CMD_FIRST |
+				    DRM_PVR_SUBMIT_JOB_GEOM_CMD_LAST))
+			return -EOPNOTSUPP;
 		return pvr_laguna_render_job_init(job, args);
+	}
 
 	err = pvr_fw_cmd_init(job->pvr_dev, job, &pvr_cmd_geom_stream,
 			      args->cmd_stream, args->cmd_stream_len);
@@ -747,11 +763,10 @@ create_job(struct pvr_device *pvr_dev,
 	if (!args->cmd_stream || !args->cmd_stream_len)
 		return ERR_PTR(-EINVAL);
 
-	/* Neither firmware ABI can consume a Rogue graphics payload. Keep both
-	 * rings untouched until TA/PR/full grouping and encoding are complete.
-	 */
+	/* Only admit native graphics on devices advertising the mandatory Mesa stream. */
 	if (pvr_dev->laguna &&
-	    (args->type == DRM_PVR_JOB_TYPE_GEOMETRY || args->type == DRM_PVR_JOB_TYPE_FRAGMENT))
+	    (args->type == DRM_PVR_JOB_TYPE_GEOMETRY || args->type == DRM_PVR_JOB_TYPE_FRAGMENT) &&
+	    !pvr_device_has_uapi_quirk(pvr_dev, PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS))
 		return ERR_PTR(-EOPNOTSUPP);
 
 	if (args->type != DRM_PVR_JOB_TYPE_GEOMETRY &&
@@ -961,7 +976,7 @@ static bool can_combine_jobs(struct pvr_job *a, struct pvr_job *b)
  * final batch has a PR companion and a full fragment for the same slice.
  * PR can have different PBE and event state; its tables must agree.
  */
-static int pvr_laguna_link_ta_tables(struct pvr_job *geom, struct pvr_job *partial,
+static int pvr_laguna_finish_ta(struct pvr_job *geom, struct pvr_job *partial,
 				     struct pvr_job *full)
 {
 	struct pvr_laguna_cmd_ta *ta = geom->cmd;
@@ -975,6 +990,12 @@ static int pvr_laguna_link_ta_tables(struct pvr_job *geom, struct pvr_job *parti
 	if (pr->scissor != frag->scissor || pr->depth_bias[0] != frag->depth_bias[0])
 		return -EINVAL;
 
+	/* CP4A RGXKickTA: +0x78 = (K & 3) == 3, +0x90 bits 0/1
+	 * mark the first and final TA (0x60e9c, 0x60f14..24, 0x60fb8).
+	 * Every supported group starts and finishes the slice in one kick.
+	 */
+	ta->word_78 = 1;
+	ta->flags = BIT(0) | BIT(1);
 	ta->scissor = frag->scissor;
 	ta->depth_bias = frag->depth_bias[0];
 	return 0;
@@ -989,7 +1010,7 @@ static int pvr_laguna_prepare_render_groups(struct pvr_job_data *data, u32 *coun
 			continue;
 
 		if (job->type != DRM_PVR_JOB_TYPE_GEOMETRY || *count - i < 3 ||
-		    pvr_laguna_link_ta_tables(job, data[i + 1].job, data[i + 2].job)) {
+		    pvr_laguna_finish_ta(job, data[i + 1].job, data[i + 2].job)) {
 			*count = i;
 			return -EINVAL;
 		}
