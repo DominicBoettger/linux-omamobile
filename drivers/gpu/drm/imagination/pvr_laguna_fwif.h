@@ -280,6 +280,7 @@ static_assert(offsetof(struct pvr_laguna_fwif_cmd_cdm, wgp_checksum) == 0x58);
 #define PVR_LAGUNA_MMUCACHE_FLAGS_PT		0x1U
 #define PVR_LAGUNA_MMUCACHE_FLAGS_PD		0x2U
 #define PVR_LAGUNA_MMUCACHE_FLAGS_PC		0x4U
+#define PVR_LAGUNA_MMUCACHE_FLAGS_CTX_ALL	0x800U
 #define PVR_LAGUNA_MMUCACHE_FLAGS_INTERRUPT	0x4000000U
 
 /* DDK 25.3 Volcanic Data Master IDs (matches RGXFWIF_DM). */

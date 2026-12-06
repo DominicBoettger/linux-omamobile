@@ -137,14 +137,14 @@ int pvr_mmu_flush_exec(struct pvr_device *pvr_dev, bool wait)
 	if (!drm_dev_enter(from_pvr_device(pvr_dev), &idx))
 		return -EIO;
 
+	if (pvr_dev->laguna) {
+		err = pvr_laguna_mmu_flush(pvr_dev);
+		goto err_drm_dev_exit;
+	}
+
 	/* Can't flush MMU if the firmware hasn't been initialised yet. */
 	if (!READ_ONCE(pvr_dev->fw_dev.initialised))
 		goto err_drm_dev_exit;
-
-	if (pvr_dev->laguna && !pvr_laguna_fw_ready(pvr_dev)) {
-		atomic_set(&pvr_dev->mmu_flush_cache_flags, 0);
-		goto err_drm_dev_exit;
-	}
 
 	cmd_mmu_cache_data->cache_flags =
 		atomic_xchg(&pvr_dev->mmu_flush_cache_flags, 0);
