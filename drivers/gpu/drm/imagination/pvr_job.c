@@ -142,6 +142,7 @@ convert_frag_flags(u32 in_flags)
 	return out_flags;
 }
 
+#define PVR_LAGUNA_FRAG_STREAM_BYTES	380U
 #define PVR_LAGUNA_GEOM_MAIN_BYTES	44U
 #define PVR_LAGUNA_GEOM_STREAM_BYTES	(PVR_LAGUNA_GEOM_MAIN_BYTES + 3 * sizeof(u32))
 
@@ -173,12 +174,12 @@ static int pvr_laguna_pack_geom(struct pvr_job *job, void *stream, u32 len,
 	if (err)
 		return err;
 
-	/* The ordinary Vulkan path sets these bits at CP4A 0xa1dd8/0xa1de8.
-	 * Additional modes need their own verified register encoding.
+	/* Bits 1 and 9 are always set; bit 0 selects the negative-one-to-one
+	 * depth clip.
 	 */
 	if (decoded.regs.te_psg != set->laguna_te_psg)
 		return -EINVAL;
-	if (decoded.regs.ppp_ctrl != (BIT(9) | BIT(1)) ||
+	if ((decoded.regs.ppp_ctrl & ~BIT(0)) != (BIT(9) | BIT(1)) ||
 	    decoded.regs.vdm_context_resume_task0_size ||
 	    decoded.regs.vdm_context_resume_task3_size || decoded.regs.view_idx)
 		return -EOPNOTSUPP;
@@ -199,7 +200,7 @@ static int pvr_laguna_pack_geom(struct pvr_job *job, void *stream, u32 len,
 	ta->other_shared = (u64)DIV_ROUND_UP(other_dw, 64) << 48;
 	ta->sample_positions = set->common.multi_sample_ctl;
 	ta->word_70 = 1;
-	ta->word_74 = decoded.regs.ppp_ctrl;
+	ta->ppp_ctrl = decoded.regs.ppp_ctrl;
 	ta->screen_pixel_max = set->common.screen_pixel_max;
 	ta->region_tpc_strides = set->laguna_region_stride << 16 | set->common.tpc_stride;
 	ta->teaa = set->common.teaa;
@@ -207,34 +208,111 @@ static int pvr_laguna_pack_geom(struct pvr_job *job, void *stream, u32 len,
 	return 0;
 }
 
-static int pvr_laguna_geom_job_init(struct pvr_job *job, struct drm_pvr_job *args)
+/* Ordinary single-view color pass. Width and tile count are packed by
+ * Mesa. A lower tile count is allowed through the kick override, bounded
+ * by the HWRT's sample mode.
+ */
+static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
+				struct pvr_laguna_cmd_3d *out)
 {
-	struct pvr_laguna_cmd_ta *ta;
-	void *stream;
+	const struct pvr_hwrt_data *rt = job->hwrt;
+	const struct pvr_hwrt_dataset *set = rt->hwrt_dataset;
+	const struct rogue_fwif_hwrtdata_common *common = &set->common;
+	struct rogue_fwif_cmd_frag decoded = {};
+	const struct rogue_fwif_frag_regs *regs = &decoded.regs;
+	u32 width, tiles, units, mode;
 	int err;
 
-	if (args->cmd_stream_len != PVR_LAGUNA_GEOM_STREAM_BYTES)
+	if (!stream || len != PVR_LAGUNA_FRAG_STREAM_BYTES || get_unaligned_le32(stream) != len)
+		return -EINVAL;
+	err = pvr_stream_process(job->pvr_dev, &pvr_cmd_frag_stream, stream, len, &decoded);
+	if (err)
+		return err;
+
+	if (regs->isp_oclqry_base || regs->isp_zlsctl || regs->isp_zload_store_base ||
+	    regs->isp_stencil_load_store_base || decoded.zls_stride || decoded.sls_stride ||
+	    regs->view_idx)
+		return -EOPNOTSUPP;
+
+	width = regs->isp_xtp_pipe_enable;
+	tiles = regs->isp_ctl >> 16;
+	mode = regs->isp_ctl & 0xffff;
+	if (width > 2 || width != regs->usc_pixel_output_ctrl ||
+	    (mode != 0x7540 && mode != 0x7500))
+		return -EINVAL;
+	units = (2U << width) * (common->teaa ? 2 : 1);
+	if (!tiles || tiles > min(4U, 32U / units - 1))
 		return -EINVAL;
 
-	stream = memdup_user(u64_to_user_ptr(args->cmd_stream), args->cmd_stream_len);
+	memset(out, 0, sizeof(*out));
+	pvr_fw_object_get_fw_addr(rt->fw_obj, &out->shared.hwrt_data_fw_addr);
+	out->pipe_width = width;
+	/* Ordinary triangles and clears with default upfront-depth hint. */
+	out->isp_control[0] = 0x784000;
+	out->isp_control[1] = out->isp_control[0];
+	out->tiles_control[0] = regs->isp_ctl;
+	out->tiles_control[1] = regs->isp_ctl;
+	out->event_data = regs->event_pixel_pds_data;
+	out->screen_pixel_max[0] = common->screen_pixel_max;
+	out->screen_pixel_max[1] = common->screen_pixel_max;
+	out->region_stride_bytes = set->laguna_region_stride << 12;
+	out->merge_lower_x = common->isp_merge_lower_x;
+	out->merge_lower_y = common->isp_merge_lower_y;
+	out->merge_upper_x = common->isp_merge_upper_x;
+	out->merge_upper_y = common->isp_merge_upper_y;
+	out->merge_scale_x = common->isp_merge_scale_x;
+	out->merge_scale_y = common->isp_merge_scale_y;
+	out->rgn_header = rt->data.rgn_header_dev_addr;
+	out->scissor = regs->isp_scissor_base;
+	out->depth_bias[0] = regs->isp_dbias_base;
+	out->depth_bias[1] = regs->isp_dbias_base;
+	static_assert(sizeof(out->pbe) == sizeof(regs->pbe_word));
+	memcpy(out->pbe, regs->pbe_word, sizeof(out->pbe));
+	out->border_table = regs->tpu_border_colour_table;
+	out->yuv_csc = (ROGUE_GENERAL_HEAP_BASE + PVR_GENERAL_HEAP_YUV_CSC_OFFSET) >> 2;
+	memcpy(out->background, regs->pds_bgnd, sizeof(out->background));
+	/* Current Mesa duplicates the load triple in pds_pr_bgnd. A distinct
+	 * SPM background producer is required before enabling HW submission.
+	 */
+	out->sample_positions = common->multi_sample_ctl;
+	out->flags = BIT(21); /* ordinary pass */
+
+	return 0;
+}
+
+static int pvr_laguna_render_job_init(struct pvr_job *job, struct drm_pvr_job *args)
+{
+	bool geom = job->type == DRM_PVR_JOB_TYPE_GEOMETRY;
+	size_t size = geom ? sizeof(struct pvr_laguna_cmd_ta) : sizeof(struct pvr_laguna_cmd_3d);
+	u32 wire_len = geom ? PVR_LAGUNA_GEOM_STREAM_BYTES : PVR_LAGUNA_FRAG_STREAM_BYTES;
+	void *stream, *cmd;
+	int err;
+
+	if (args->cmd_stream_len != wire_len)
+		return -EINVAL;
+
+	stream = memdup_user(u64_to_user_ptr(args->cmd_stream), wire_len);
 	if (IS_ERR(stream))
 		return PTR_ERR(stream);
 
-	ta = kmalloc_obj(*ta);
-	if (!ta) {
+	cmd = kmalloc(size, GFP_KERNEL);
+	if (!cmd) {
 		kfree(stream);
 		return -ENOMEM;
 	}
 
-	err = pvr_laguna_pack_geom(job, stream, args->cmd_stream_len, ta);
+	if (geom)
+		err = pvr_laguna_pack_geom(job, stream, wire_len, cmd);
+	else
+		err = pvr_laguna_pack_frag(job, stream, wire_len, cmd);
 	kfree(stream);
 	if (err) {
-		kfree(ta);
+		kfree(cmd);
 		return err;
 	}
 
-	job->cmd = ta;
-	job->cmd_len = sizeof(*ta);
+	job->cmd = cmd;
+	job->cmd_len = size;
 	return 0;
 }
 
@@ -256,7 +334,7 @@ pvr_geom_job_fw_cmd_init(struct pvr_job *job,
 
 	job->fw_ccb_cmd_type = ROGUE_FWIF_CCB_CMD_TYPE_GEOM;
 	if (job->pvr_dev->laguna && IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
-		return pvr_laguna_geom_job_init(job, args);
+		return pvr_laguna_render_job_init(job, args);
 
 	err = pvr_fw_cmd_init(job->pvr_dev, job, &pvr_cmd_geom_stream,
 			      args->cmd_stream, args->cmd_stream_len);
@@ -289,6 +367,12 @@ pvr_frag_job_fw_cmd_init(struct pvr_job *job,
 	job->fw_ccb_cmd_type = (args->flags & DRM_PVR_SUBMIT_JOB_FRAG_CMD_PARTIAL_RENDER) ?
 			       ROGUE_FWIF_CCB_CMD_TYPE_FRAG_PR :
 			       ROGUE_FWIF_CCB_CMD_TYPE_FRAG;
+	if (job->pvr_dev->laguna && IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41)) {
+		if (args->flags & ~DRM_PVR_SUBMIT_JOB_FRAG_CMD_PARTIAL_RENDER)
+			return -EOPNOTSUPP;
+		return pvr_laguna_render_job_init(job, args);
+	}
+
 	err = pvr_fw_cmd_init(job->pvr_dev, job, &pvr_cmd_frag_stream,
 			      args->cmd_stream, args->cmd_stream_len);
 	if (err)
@@ -787,6 +871,48 @@ static bool can_combine_jobs(struct pvr_job *a, struct pvr_job *b)
 					    &geom_job->base.s_fence->scheduled);
 }
 
+/* TA and 3D take the same unshifted table addresses. A
+ * final batch has a PR companion and a full fragment for the same slice.
+ * PR can have different PBE and event state; its tables must agree.
+ */
+static int pvr_laguna_link_ta_tables(struct pvr_job *geom, struct pvr_job *partial,
+				     struct pvr_job *full)
+{
+	struct pvr_laguna_cmd_ta *ta = geom->cmd;
+	const struct pvr_laguna_cmd_3d *pr = partial->cmd, *frag = full->cmd;
+
+	if (partial->fw_ccb_cmd_type != ROGUE_FWIF_CCB_CMD_TYPE_FRAG_PR ||
+	    full->fw_ccb_cmd_type != ROGUE_FWIF_CCB_CMD_TYPE_FRAG ||
+	    full->ctx != geom->ctx || full->hwrt != geom->hwrt ||
+	    !can_combine_jobs(geom, partial))
+		return -EINVAL;
+	if (pr->scissor != frag->scissor || pr->depth_bias[0] != frag->depth_bias[0])
+		return -EINVAL;
+
+	ta->scissor = frag->scissor;
+	ta->depth_bias = frag->depth_bias[0];
+	return 0;
+}
+
+static int pvr_laguna_prepare_render_groups(struct pvr_job_data *data, u32 *count)
+{
+	for (u32 i = 0; i < *count; i++) {
+		struct pvr_job *job = data[i].job;
+
+		if (job->type != DRM_PVR_JOB_TYPE_GEOMETRY && job->type != DRM_PVR_JOB_TYPE_FRAGMENT)
+			continue;
+
+		if (job->type != DRM_PVR_JOB_TYPE_GEOMETRY || *count - i < 3 ||
+		    pvr_laguna_link_ta_tables(job, data[i + 1].job, data[i + 2].job)) {
+			*count = i;
+			return -EINVAL;
+		}
+
+		i += 2;
+	}
+	return 0;
+}
+
 static struct dma_fence *
 get_last_queued_job_scheduled_fence(struct pvr_queue *queue,
 				    struct pvr_job_data *job_data,
@@ -961,6 +1087,12 @@ pvr_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
 					 &signal_array);
 	if (err)
 		goto out_exec_fini;
+
+	if (pvr_dev->laguna && IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41)) {
+		err = pvr_laguna_prepare_render_groups(job_data, &args->jobs.count);
+		if (err)
+			goto out_exec_fini;
+	}
 
 	err = pvr_jobs_link_geom_frag(job_data, &args->jobs.count);
 	if (err)
