@@ -78,6 +78,9 @@ struct pvr_hwrt_dataset {
 	/** @laguna_region_stride: Pages between region-header layers on ABI 41. */
 	u32 laguna_region_stride;
 
+	/** @laguna_te_psg: Expected Mesa geometry stream word for this dataset. */
+	u32 laguna_te_psg;
+
 	/** @data: HWRT data structures belonging to this set. */
 	struct pvr_hwrt_data data[ROGUE_FWIF_NUM_RTDATAS];
 

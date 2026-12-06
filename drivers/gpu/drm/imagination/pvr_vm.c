@@ -979,7 +979,7 @@ static const struct drm_pvr_static_data_area static_data_areas[] = {
 	{
 		.area_usage = DRM_PVR_STATIC_DATA_AREA_YUV_CSC,
 		.location_heap_id = DRM_PVR_HEAP_GENERAL,
-		.offset = 128,
+		.offset = PVR_GENERAL_HEAP_YUV_CSC_OFFSET,
 		.size = 1024,
 	},
 	{
