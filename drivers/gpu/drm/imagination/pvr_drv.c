@@ -25,6 +25,7 @@
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_ioctl.h>
+#include <drm/drm_managed.h>
 
 #include <linux/err.h>
 #include <linux/export.h>
@@ -1447,6 +1448,20 @@ static struct drm_driver pvr_drm_driver = {
 	.gem_create_object = pvr_gem_create_object,
 };
 
+/* Context, job and freelist destructors erase their IDs, including when a
+ * userspace handle or a scheduler fence is released after platform remove.
+ */
+static void pvr_client_ids_fini(struct drm_device *drm_dev, void *data)
+{
+	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
+
+	WARN_ON(!xa_empty(&pvr_dev->job_ids));
+	WARN_ON(!xa_empty(&pvr_dev->free_list_ids));
+	xa_destroy(&pvr_dev->job_ids);
+	xa_destroy(&pvr_dev->free_list_ids);
+	pvr_context_device_fini(pvr_dev);
+}
+
 static int
 pvr_probe(struct platform_device *plat_dev)
 {
@@ -1476,6 +1491,11 @@ pvr_probe(struct platform_device *plat_dev)
 	xa_init_flags(&pvr_dev->free_list_ids, XA_FLAGS_ALLOC1);
 	xa_init_flags(&pvr_dev->job_ids, XA_FLAGS_ALLOC1);
 	pvr_context_device_init(pvr_dev);
+	if (pvr_dev->device_data->is_laguna) {
+		err = drmm_add_action_or_reset(drm_dev, pvr_client_ids_fini, NULL);
+		if (err)
+			goto err_domains;
+	}
 
 	err = pvr_queue_device_init(pvr_dev);
 	if (err)
@@ -1525,8 +1545,10 @@ err_watchdog_fini:
 	pvr_queue_device_fini(pvr_dev);
 
 err_context_fini:
-	pvr_context_device_fini(pvr_dev);
+	if (!pvr_dev->device_data->is_laguna)
+		pvr_client_ids_fini(drm_dev, NULL);
 
+err_domains:
 	pvr_power_domains_fini(pvr_dev);
 
 	return err;
@@ -1541,26 +1563,24 @@ static void pvr_remove(struct platform_device *plat_dev)
 		/* No DRM registration, IRQ, governor, or submitted jobs. */
 		pvr_watchdog_fini(pvr_dev);
 		pvr_queue_device_fini(pvr_dev);
-		pvr_context_device_fini(pvr_dev);
 		return;
 	}
 
-	if (pvr_dev->laguna)
+	if (pvr_dev->laguna) {
 		disable_work_sync(&pvr_dev->laguna->unplug_work);
+		pvr_watchdog_fini(pvr_dev);
+	}
 
 	pm_runtime_suspend(drm_dev->dev);
 	pvr_device_fini(pvr_dev);
-	WARN_ON(!xa_empty(&pvr_dev->job_ids));
-	WARN_ON(!xa_empty(&pvr_dev->free_list_ids));
-
-	xa_destroy(&pvr_dev->job_ids);
-	xa_destroy(&pvr_dev->free_list_ids);
 
 	if (!pvr_dev->laguna || !drm_dev_is_unplugged(drm_dev))
 		drm_dev_unplug(drm_dev);
-	pvr_watchdog_fini(pvr_dev);
+	if (!pvr_dev->laguna)
+		pvr_watchdog_fini(pvr_dev);
 	pvr_queue_device_fini(pvr_dev);
-	pvr_context_device_fini(pvr_dev);
+	if (!pvr_dev->device_data->is_laguna)
+		pvr_client_ids_fini(drm_dev, NULL);
 	pvr_power_domains_fini(pvr_dev);
 }
 
@@ -1678,7 +1698,22 @@ static struct platform_driver pvr_driver = {
 		.of_match_table = dt_match,
 	},
 };
-module_platform_driver(pvr_driver);
+static int __init pvr_init(void)
+{
+	int err = platform_driver_register(&pvr_driver);
+
+	if (err)
+		pvr_queue_module_fini();
+	return err;
+}
+module_init(pvr_init);
+
+static void __exit pvr_exit(void)
+{
+	platform_driver_unregister(&pvr_driver);
+	pvr_queue_module_fini();
+}
+module_exit(pvr_exit);
 
 MODULE_AUTHOR("Imagination Technologies Ltd.");
 MODULE_DESCRIPTION(PVR_DRIVER_DESC);
