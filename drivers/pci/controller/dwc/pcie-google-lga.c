@@ -1567,6 +1567,13 @@ static const struct dev_pm_ops google_lga_pcie_pm_ops = {
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(google_lga_pcie_suspend_noirq, NULL)
 };
 
+static ssize_t modem_sleep_guard_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "1\n");
+}
+static DEVICE_ATTR_RO(modem_sleep_guard);
+
 static int google_lga_pcie_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1636,6 +1643,11 @@ static int google_lga_pcie_probe(struct platform_device *pdev)
 		if (ret) {
 			lga->suspend_notifier.notifier_call = NULL;
 			dev_warn(dev, "no early modem PCIe sleep refusal: %d\n", ret);
+		} else {
+			ret = device_create_file(dev, &dev_attr_modem_sleep_guard);
+			if (ret)
+				dev_warn(dev, "could not expose modem PCIe sleep guard: %d\n",
+					 ret);
 		}
 	}
 
@@ -1648,8 +1660,10 @@ static void google_lga_pcie_remove(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	unsigned long flags;
 
-	if (lga->suspend_notifier.notifier_call)
+	if (lga->suspend_notifier.notifier_call) {
+		device_remove_file(dev, &dev_attr_modem_sleep_guard);
 		unregister_pm_notifier(&lga->suspend_notifier);
+	}
 
 	spin_lock_irqsave(&google_lga_pcie_list_lock, flags);
 	list_del_init(&lga->node);
