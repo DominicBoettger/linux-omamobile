@@ -1010,8 +1010,12 @@ static int tcm_resume(struct device *dev)
 
 	disable_irq_wake(irq);
 	/* The IRQ thread can't be in its deferral once this returns. */
-	synchronize_irq(irq);
 	WRITE_ONCE(ts->suspended, false);
+	synchronize_irq(irq);
+	/*
+	 * Cleared before waiting: a thread that saw it set has now finished
+	 * deferring, so irq_deferred is final, and one starting later reads.
+	 */
 	if (READ_ONCE(ts->irq_deferred)) {
 		WRITE_ONCE(ts->irq_deferred, false);
 		/* Still asserted, so the thread now reads what woke us. */
