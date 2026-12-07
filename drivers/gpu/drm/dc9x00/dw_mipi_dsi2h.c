@@ -35,6 +35,10 @@ static bool cmd_mode_pre_enable;
 module_param(cmd_mode_pre_enable, bool, 0444);
 MODULE_PARM_DESC(cmd_mode_pre_enable, "Prepare the panel in DSI command mode");
 
+static bool host_soft_reset;
+module_param(host_soft_reset, bool, 0444);
+MODULE_PARM_DESC(host_soft_reset, "Pulse the DSI2H SYS, PHY and IPI resets during link start");
+
 struct dw_dsi2h {
 	struct device *dev;
 	void __iomem *regs;
@@ -523,6 +527,13 @@ static int dw_dsi2h_start_link(struct dw_dsi2h *ctx, bool *retry)
 	int ret;
 
 	*retry = false;
+	if (host_soft_reset) {
+		/* Match the generic DesignWare DSI-2 host reset before setup. */
+		writel(0, ctx->regs + DSI2H_SOFT_RESET);
+		usleep_range(50, 100);
+		writel(BIT(2) | BIT(1) | BIT(0), ctx->regs + DSI2H_SOFT_RESET);
+		dev_info(ctx->dev, "DSI2H host soft-reset pulse issued\n");
+	}
 	dw_dsi2h_program_regs(ctx);
 
 	opts.mipi_dphy.hs_clk_rate = (unsigned long)ctx->datarate_mbps * 1000000UL;
