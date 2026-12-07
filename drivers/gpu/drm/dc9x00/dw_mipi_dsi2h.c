@@ -7,6 +7,7 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_mipi_dsi.h>
+#include <drm/drm_print.h>
 #include <drm/drm_of.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
@@ -219,6 +220,19 @@ static ssize_t dw_dsi2h_cri_read(struct dw_dsi2h *ctx, const struct mipi_dsi_msg
 	return rcv;
 }
 
+static void dw_dsi2h_log_cri_error(struct dw_dsi2h *ctx,
+                                   const struct mipi_dsi_msg *msg,
+                                   const char *phase, ssize_t ret)
+{
+	if (!drm_debug_enabled(DRM_UT_KMS))
+		return;
+
+	dev_info(ctx->dev,
+		 "DSI2H transfer phase=%s pid=%d type=0x%02x flags=0x%04x tx=%zu rx=%zu ret=%zd\n",
+		 phase, current->pid, msg->type, msg->flags,
+		 msg->tx_len, msg->rx_len, ret);
+}
+
 static ssize_t dw_dsi2h_cri_submit(struct dw_dsi2h *ctx,
 				   const struct mipi_dsi_msg *msg,
 				   const struct mipi_dsi_packet *pkt)
@@ -278,10 +292,17 @@ static ssize_t dw_dsi2h_cri_submit(struct dw_dsi2h *ctx,
 
 	if (msg->rx_len) {
 		ret = dw_dsi2h_cri_read(ctx, msg);
-		if (ret < 0)
+		if (ret < 0) {
+			dw_dsi2h_log_cri_error(ctx, msg, "read", ret);
 			dw_dsi2h_recover_cri(ctx);
-		else if (dw_dsi2h_wait_cri_idle(ctx))
-			dw_dsi2h_recover_cri(ctx);
+		} else {
+			int idle_ret = dw_dsi2h_wait_cri_idle(ctx);
+
+			if (idle_ret) {
+				dw_dsi2h_log_cri_error(ctx, msg, "read-idle", idle_ret);
+				dw_dsi2h_recover_cri(ctx);
+			}
+		}
 		return ret;
 	}
 
@@ -319,6 +340,7 @@ static ssize_t dw_dsi2h_host_transfer(struct mipi_dsi_host *host,
 
 	ret = dw_dsi2h_wait_cri_idle(ctx);
 	if (ret) {
+		dw_dsi2h_log_cri_error(ctx, msg, "pre-submit-idle", ret);
 		if (ctx->rate_deadline_ns)
 			goto out_unlock;
 		ret = dw_dsi2h_recover_cri(ctx);
@@ -327,6 +349,8 @@ static ssize_t dw_dsi2h_host_transfer(struct mipi_dsi_host *host,
 	}
 
 	ret = dw_dsi2h_cri_submit(ctx, msg, &pkt);
+	if (ret < 0 && !msg->rx_len)
+		dw_dsi2h_log_cri_error(ctx, msg, "write-submit", ret);
 	if (ret == -ETIMEDOUT && !ctx->rate_deadline_ns && !msg->rx_len &&
 	    !dw_dsi2h_recover_cri(ctx))
 		ret = dw_dsi2h_cri_submit(ctx, msg, &pkt);
