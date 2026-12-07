@@ -169,7 +169,7 @@ dma_addr_t pvr_vm_get_page_table_root_addr(struct pvr_vm_context *vm_ctx)
  * @tag: Short diagnostic tag for log context.
  */
 void pvr_vm_dump_va(struct pvr_vm_context *vm_ctx, u64 device_addr, const char *tag,
-		    u32 ctx, u32 job, u64 reported_root)
+		    u32 ctx, u32 job, u64 reported_root, bool selected)
 {
 	struct drm_gpuva *va;
 	bool captured = false, matched;
@@ -178,7 +178,7 @@ void pvr_vm_dump_va(struct pvr_vm_context *vm_ctx, u64 device_addr, const char *
 	if (!vm_ctx || !vm_ctx->mmu_ctx)
 		return;
 
-	matched = vm_ctx->diag_cookie &&
+	matched = pvr_vm_diag_enabled(vm_ctx->pvr_dev) &&
 		  pvr_vm_get_page_table_root_addr(vm_ctx) == reported_root;
 	if (!mutex_trylock(&vm_ctx->lock)) {
 		dma_addr_t pc_pa = pvr_vm_get_page_table_root_addr(vm_ctx);
@@ -188,7 +188,7 @@ void pvr_vm_dump_va(struct pvr_vm_context *vm_ctx, u64 device_addr, const char *
 			tag, device_addr, &pc_pa);
 		if (matched)
 			captured = pvr_vm_diag_fault(vm_ctx, vm_ctx->pvr_dev, device_addr,
-						     ctx, job, -1, -1);
+						     ctx, job, selected, -1, -1);
 		goto out;
 	}
 
@@ -196,7 +196,7 @@ void pvr_vm_dump_va(struct pvr_vm_context *vm_ctx, u64 device_addr, const char *
 	if (matched) {
 		va = drm_gpuva_find_first(&vm_ctx->gpuvm_mgr, device_addr, 1);
 		captured = pvr_vm_diag_fault(vm_ctx, vm_ctx->pvr_dev, device_addr,
-					     ctx, job, va && va->gem.obj, pte);
+					     ctx, job, selected, va && va->gem.obj, pte);
 	}
 	mutex_unlock(&vm_ctx->lock);
 out:
