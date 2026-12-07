@@ -30,6 +30,11 @@
 #define DSI2H_POLL_INTERVAL_US		50
 #define DSI2H_POLL_TIMEOUT_US		50000
 
+/* Keep the normal data-stream prepare path unless explicitly requested. */
+static bool cmd_mode_pre_enable;
+module_param(cmd_mode_pre_enable, bool, 0444);
+MODULE_PARM_DESC(cmd_mode_pre_enable, "Prepare the panel in DSI command mode");
+
 struct dw_dsi2h {
 	struct device *dev;
 	void __iomem *regs;
@@ -120,6 +125,11 @@ static int dw_dsi2h_wait_cri_idle(struct dw_dsi2h *ctx)
 static int dw_dsi2h_recover_cri(struct dw_dsi2h *ctx)
 {
 	u32 sts, phy_sts = 0;
+	u32 mode = DSI2H_MODE_DATA_STREAM;
+
+	if (cmd_mode_pre_enable &&
+	    (readl(ctx->regs + DSI2H_MODE_STATUS) & 0x7) == DSI2H_MODE_CMD)
+		mode = DSI2H_MODE_CMD;
 
 	/* Release any CRI hold first and re-check idle before bouncing mode. */
 	writel(0, ctx->regs + DSI2H_CRI_TX_CTRL);
@@ -128,9 +138,9 @@ static int dw_dsi2h_recover_cri(struct dw_dsi2h *ctx)
 				DSI2H_POLL_INTERVAL_US, 5000))
 		return 0;
 
-	/* Bounce DATA_STREAM -> IDLE -> DATA_STREAM to clear stuck CRI FSM. */
+	/* Bounce through IDLE to clear a stuck CRI state machine. */
 	if (!dw_dsi2h_set_op_mode(ctx, DSI2H_MODE_IDLE) &&
-	    !dw_dsi2h_set_op_mode(ctx, DSI2H_MODE_DATA_STREAM) &&
+	    !dw_dsi2h_set_op_mode(ctx, mode) &&
 	    !(readl(ctx->regs + DSI2H_CORE_STATUS) & DSI2H_CORE_CRI_BUSY)) {
 		dev_warn(ctx->dev, "DSI2H recovered stuck CRI via IDLE bounce\n");
 		return 0;
@@ -146,7 +156,7 @@ static int dw_dsi2h_recover_cri(struct dw_dsi2h *ctx)
 			   (phy_sts & DSI2H_PHY_STOPSTATE_ALL) == DSI2H_PHY_STOPSTATE_ALL,
 			   DSI2H_POLL_INTERVAL_US, 10000);
 
-	if (dw_dsi2h_set_op_mode(ctx, DSI2H_MODE_DATA_STREAM))
+	if (dw_dsi2h_set_op_mode(ctx, mode))
 		return -ETIMEDOUT;
 
 	if (readl(ctx->regs + DSI2H_CORE_STATUS) & DSI2H_CORE_CRI_BUSY)
@@ -546,7 +556,8 @@ static int dw_dsi2h_start_link(struct dw_dsi2h *ctx, bool *retry)
 		dw_dsi2h_dump_diag(ctx, "phy_stopstate_timeout");
 	}
 
-	ret = dw_dsi2h_set_op_mode(ctx, DSI2H_MODE_DATA_STREAM);
+	ret = dw_dsi2h_set_op_mode(ctx, cmd_mode_pre_enable ? DSI2H_MODE_CMD :
+				   DSI2H_MODE_DATA_STREAM);
 	if (!ret)
 		ret = dw_dsi2h_wait_cri_idle(ctx);
 	if (!ret)
