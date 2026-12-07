@@ -48,6 +48,8 @@
 
 #include "dc9x00_internal.h"
 #include "dc9x00_regs.h"
+#include "dc9x00_frame_trace.h"
+#include "frame-trace.inc"
 
 static int te_sel;
 module_param(te_sel, int, 0644);
@@ -262,6 +264,10 @@ static void dc9x00_complete_pending_event_locked(struct dc9x00_pipe *pipe, int e
 			if (ev->base.fence)
 				dma_fence_set_error(ev->base.fence, error);
 		}
+		if (dc9x00_frame_trace_enabled())
+			dc9x00_trace_emit(&priv->drm, ev, DC9X00_TRACE_COMPLETE,
+					  pipe->crtc.base.id, ktime_get_ns(), error,
+					  0, !!ev->base.file_priv, 0, 0, pipe->id);
 		drm_crtc_send_vblank_event(&pipe->crtc, ev);
 		spin_unlock(&priv->drm.event_lock);
 	}
@@ -295,8 +301,16 @@ static void dc9x00_handle_pipe_irq(struct dc9x00_pipe *pipe, u32 st0)
 	}
 
 	if (st0 & te_rising) {
+		bool tracing = dc9x00_frame_trace_enabled();
+		u64 before = tracing ? drm_crtc_vblank_count(&pipe->crtc) : 0;
+
 		atomic64_inc(&pipe->irq_te);
 		drm_crtc_handle_vblank(&pipe->crtc);
+		if (tracing)
+			dc9x00_trace_emit(&pipe->priv->drm, NULL, DC9X00_TRACE_TE,
+					  pipe->crtc.base.id, atomic64_read(&pipe->last_te_ns),
+					  0, st0, 0, before,
+					  drm_crtc_vblank_count(&pipe->crtc), pipe->id);
 	}
 
 	/* TE supplies the vblank clock. In command mode the flip latches
@@ -344,6 +358,10 @@ static void dc9x00_commit_watchdog_fn(struct timer_list *t)
 			writel(status, priv->base + DC9X00_BE_INTR_STATUS);
 			readl(priv->base + DC9X00_BE_INTR_STATUS);
 			atomic64_inc(&pipe->watchdog_latched_starts);
+			if (dc9x00_frame_trace_enabled())
+				dc9x00_trace_emit(&priv->drm, pipe->pending_event,
+						  DC9X00_TRACE_REPLAY_START, pipe->crtc.base.id,
+						  ktime_get_ns(), 0, status, 0, 0, 0, pipe->id);
 			dc9x00_handle_pipe_irq(pipe, status);
 			goto unlock;
 		}
@@ -415,6 +433,12 @@ static irqreturn_t dc9x00_be_irq(int irq, void *data)
 		for (i = 0; i < priv->num_pipes; i++) {
 			struct dc9x00_pipe *pipe = &priv->pipes[i];
 
+			if (dc9x00_frame_trace_enabled() && READ_ONCE(pipe->active)) {
+				if (st0 & DC9X00_BE_OUTPATH_FRM_START(i))
+					dc9x00_trace_emit(&priv->drm, pipe->pending_event,
+							  DC9X00_TRACE_FRM_START, pipe->crtc.base.id,
+							  now, 0, st0, 0, 0, ov0, pipe->id);
+			}
 			if (!(st0 & DC9X00_BE_OUTPATH_TE_RISING(i)))
 				continue;
 			pipe->previous_te_ns = atomic64_read(&pipe->last_te_ns);
@@ -991,6 +1015,10 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 	writel(0x1, priv->base + DC9X00_OUTPUT_START(id));
 	writel(0x1, priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
 
+	if (dc9x00_frame_trace_enabled())
+		dc9x00_trace_emit(&priv->drm, cstate->event, DC9X00_TRACE_ARM,
+				  crtc->base.id, ktime_get_ns(), 0, 0, 0,
+				  drm_crtc_vblank_count(crtc), 0, id);
 	if (cstate->event) {
 		WARN_ON(pipe->pending_event);
 		pipe->pending_event = cstate->event;
@@ -1700,6 +1728,10 @@ static int dc9x00_probe(struct platform_device *pdev)
 	debugfs_create_file("display_regs", 0444, priv->debug_dir, priv,
 			    &dc9x00_display_regs_fops);
 	dc9x00_gpu_probe_debugfs_init(priv->debug_dir);
+	debugfs_create_file("frame_trace_control", 0200, priv->debug_dir, NULL,
+			    &dc9x00_trace_control_fops);
+	debugfs_create_file("frame_trace", 0400, priv->debug_dir, NULL,
+			    &dc9x00_trace_snapshot_fops);
 
 	return 0;
 
@@ -1715,6 +1747,12 @@ static void dc9x00_remove(struct platform_device *pdev)
 
 	dc9x00_gpu_probe_debugfs_cleanup();
 	debugfs_remove_recursive(priv->debug_dir);
+	mutex_lock(&frame_trace_control_lock);
+	dc9x00_trace_stop_locked();
+	kvfree(frame_trace_rows);
+	frame_trace_rows = NULL;
+	frame_trace_count = 0;
+	mutex_unlock(&frame_trace_control_lock);
 	disable_work_sync(&priv->recovery_work);
 	drm_dev_unplug(&priv->drm);
 	drm_atomic_helper_shutdown(&priv->drm);

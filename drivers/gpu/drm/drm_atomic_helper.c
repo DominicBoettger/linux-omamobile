@@ -49,6 +49,7 @@
 
 #include "drm_crtc_helper_internal.h"
 #include "drm_crtc_internal.h"
+#include "dc9x00/dc9x00_frame_trace.h"
 
 /**
  * DOC: overview
@@ -1848,7 +1849,14 @@ int drm_atomic_helper_wait_for_fences(struct drm_device *dev,
 	set_fence_deadline(dev, state);
 
 	for_each_new_plane_in_state(state, plane, new_plane_state, i) {
-		if (!new_plane_state->fence)
+		struct dma_fence *fence = new_plane_state->fence;
+
+#if IS_BUILTIN(CONFIG_DRM_DC9X00)
+		if (dc9x00_frame_trace_enabled())
+			dc9x00_trace_fence(state, new_plane_state->crtc, plane->base.id, fence,
+					  fence ? DC9X00_TRACE_FENCE_IN : DC9X00_TRACE_FENCE_NONE, 0, pre_swap);
+#endif
+		if (!fence)
 			continue;
 
 		WARN_ON(!new_plane_state->fb);
@@ -1859,6 +1867,11 @@ int drm_atomic_helper_wait_for_fences(struct drm_device *dev,
 		 * timer expires, make the wait interruptible.
 		 */
 		ret = dma_fence_wait(new_plane_state->fence, pre_swap);
+#if IS_BUILTIN(CONFIG_DRM_DC9X00)
+		if (dc9x00_frame_trace_enabled())
+			dc9x00_trace_fence(state, new_plane_state->crtc, plane->base.id, fence,
+					  DC9X00_TRACE_FENCE_OUT, ret, pre_swap);
+#endif
 		if (ret)
 			return ret;
 
@@ -2061,9 +2074,24 @@ static void commit_tail(struct drm_atomic_commit *state)
 	 */
 	start = ktime_get();
 
+#if IS_BUILTIN(CONFIG_DRM_DC9X00)
+	if (dc9x00_frame_trace_enabled())
+		dc9x00_trace_worker(state, DC9X00_TRACE_WORKER, 0, 0);
+	{
+		int fence_ret = drm_atomic_helper_wait_for_fences(dev, state, false);
+
+		if (dc9x00_frame_trace_enabled())
+			dc9x00_trace_worker(state, DC9X00_TRACE_WAIT_END, fence_ret, 0);
+	}
+#else
 	drm_atomic_helper_wait_for_fences(dev, state, false);
+#endif
 
 	drm_atomic_helper_wait_for_dependencies(state);
+#if IS_BUILTIN(CONFIG_DRM_DC9X00)
+	if (dc9x00_frame_trace_enabled())
+		dc9x00_trace_worker(state, DC9X00_TRACE_DEP_END, 0, 0);
+#endif
 
 	/*
 	 * We cannot safely access new_crtc_state after
@@ -2274,9 +2302,17 @@ int drm_atomic_helper_commit(struct drm_device *dev,
 	ret = drm_atomic_helper_prepare_planes(dev, state);
 	if (ret)
 		return ret;
+#if IS_BUILTIN(CONFIG_DRM_DC9X00)
+	if (dc9x00_frame_trace_enabled())
+		dc9x00_trace_prepare(state, nonblock);
+#endif
 
 	if (!nonblock) {
 		ret = drm_atomic_helper_wait_for_fences(dev, state, true);
+#if IS_BUILTIN(CONFIG_DRM_DC9X00)
+		if (dc9x00_frame_trace_enabled())
+			dc9x00_trace_worker(state, DC9X00_TRACE_PRE_WAIT_END, ret, 0);
+#endif
 		if (ret)
 			goto err;
 	}
@@ -2312,10 +2348,15 @@ int drm_atomic_helper_commit(struct drm_device *dev,
 	 */
 
 	drm_atomic_commit_get(state);
-	if (nonblock)
+	if (nonblock) {
+#if IS_BUILTIN(CONFIG_DRM_DC9X00)
+		if (dc9x00_frame_trace_enabled())
+			dc9x00_trace_worker(state, DC9X00_TRACE_QUEUED, 0, 0);
+#endif
 		queue_work(system_dfl_wq, &state->commit_work);
-	else
+	} else {
 		commit_tail(state);
+	}
 
 	return 0;
 

@@ -36,6 +36,8 @@
 #include <drm/drm_print.h>
 #include <drm/drm_vblank.h>
 
+#include "dc9x00/dc9x00_frame_trace.h"
+
 #include "drm_internal.h"
 #include "drm_trace.h"
 
@@ -1070,6 +1072,14 @@ static void send_vblank_event(struct drm_device *dev,
 		e->event.seq.time_ns = ktime_to_ns(now);
 		break;
 	}
+#if IS_BUILTIN(CONFIG_DRM_DC9X00)
+	if (dc9x00_frame_trace_enabled() && e->event.base.type == DRM_EVENT_FLIP_COMPLETE &&
+	    e->base.file_priv)
+		dc9x00_trace_emit(dev, e, DC9X00_TRACE_EVENT, e->event.vbl.crtc_id,
+				  ktime_get_ns(), 0, 0, 0, e->event.vbl.sequence,
+				  (u64)e->event.vbl.tv_sec * NSEC_PER_SEC +
+				  (u64)e->event.vbl.tv_usec * NSEC_PER_USEC, e->pipe);
+#endif
 	trace_drm_vblank_event_delivered(e->base.file_priv, e->pipe, seq);
 	/*
 	 * Use the same timestamp for any associated fence signal to avoid
