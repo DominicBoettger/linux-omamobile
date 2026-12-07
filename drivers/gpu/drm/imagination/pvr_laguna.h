@@ -22,6 +22,7 @@
 #include <linux/completion.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
+#include <linux/pm_qos.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
@@ -178,6 +179,14 @@ struct pvr_laguna_data {
 	struct devfreq *devfreq;
 	struct thermal_cooling_device *cooling;
 
+	struct dev_pm_qos_request demand_request;
+	struct delayed_work demand_work;
+	struct mutex demand_lifecycle;
+	spinlock_t demand_lock;
+	u64 demand_deadline;
+	bool demand_ready, demand_enabled, demand_stopped;
+	bool demand_applied; /* Worker only, or after synchronous cancellation. */
+
 	/* Reserved memory carveout (gpu_fw@b9f00000, no-map). */
 	phys_addr_t fw_carveout_phys;
 	size_t fw_carveout_size;
@@ -298,6 +307,9 @@ int pvr_laguna_request_signed_firmware(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_init(struct pvr_device *pvr_dev);
 bool pvr_laguna_probe_blocked(struct device *dev);
 void pvr_laguna_bind_complete(struct pvr_device *pvr_dev);
+void pvr_laguna_demand_hint(struct pvr_device *pvr_dev);
+void pvr_laguna_demand_pause(struct pvr_device *pvr_dev, bool permanent);
+void pvr_laguna_demand_resume(struct pvr_device *pvr_dev);
 int pvr_laguna_bind_stop(struct pvr_device *pvr_dev);
 void pvr_laguna_fw_fini(struct pvr_device *pvr_dev);
 int pvr_laguna_fw_start(struct pvr_device *pvr_dev);

@@ -36,6 +36,7 @@
 #include <linux/cred.h>
 #include <linux/delay.h>
 #include <linux/devfreq.h>
+#include <linux/devfreq-governor.h>
 #include <linux/devfreq_cooling.h>
 #include <linux/dma-fence.h>
 #include <linux/errno.h>
@@ -3774,6 +3775,180 @@ static int pvr_laguna_parse_fw_carveout(struct device *dev,
 	return 0;
 }
 
+/*
+ * Render demand floor: each combined geometry/partial/full render
+ * submission holds the GPU at its highest software OPP for a little over
+ * two frames at 60 Hz, through a device PM QoS minimum-frequency request.
+ */
+#define PVR_LAGUNA_DEMAND_KHZ		(PVR_LAGUNA_GPU_SOFT_MAX_FREQ_HZ / 1000)
+#define PVR_LAGUNA_DEMAND_HOLD_MS	36
+
+static void pvr_laguna_demand_worker(struct work_struct *work)
+{
+	struct pvr_laguna_data *laguna =
+		container_of(to_delayed_work(work), struct pvr_laguna_data, demand_work);
+	struct pvr_device *pvr_dev = laguna->pvr_dev;
+	struct device *dev = from_pvr_device(pvr_dev)->dev;
+	u64 now, remaining;
+	bool want, changed = false;
+	int active = 0, ret = 0;
+
+	/* Reset may synchronously cancel this work while holding the writer. */
+	if (!down_read_trylock(&pvr_dev->reset_sem))
+		goto retry;
+
+	spin_lock(&laguna->demand_lock);
+	want = laguna->demand_enabled && ktime_get_ns() < laguna->demand_deadline;
+	spin_unlock(&laguna->demand_lock);
+
+	if (want && !laguna->demand_applied) {
+		active = pm_runtime_get_if_active(dev);
+		if (active <= 0 || pvr_laguna_is_wedged(pvr_dev) ||
+		    READ_ONCE(pvr_dev->lost))
+			goto out;
+	}
+	if (want != laguna->demand_applied) {
+		ret = dev_pm_qos_update_request(&laguna->demand_request,
+						want ? PVR_LAGUNA_DEMAND_KHZ :
+						PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE);
+		if (ret >= 0) {
+			laguna->demand_applied = want;
+			changed = true;
+		}
+	}
+out:
+	if (active > 0)
+		__pm_runtime_put_autosuspend(dev);
+	up_read(&pvr_dev->reset_sem);
+
+	if (changed)
+		drm_dbg(from_pvr_device(pvr_dev), "Laguna demand floor %lu kHz\n",
+			want ? PVR_LAGUNA_DEMAND_KHZ : 0);
+
+retry:
+	spin_lock(&laguna->demand_lock);
+	if (laguna->demand_enabled) {
+		now = ktime_get_ns();
+		remaining = now < laguna->demand_deadline ? laguna->demand_deadline - now : 0;
+		if (remaining || laguna->demand_applied) {
+			unsigned long delay = remaining && laguna->demand_applied ?
+				max_t(unsigned long, 1, nsecs_to_jiffies(remaining)) : 1;
+
+			mod_delayed_work(system_freezable_wq, &laguna->demand_work, delay);
+		}
+	}
+	spin_unlock(&laguna->demand_lock);
+}
+
+void pvr_laguna_demand_hint(struct pvr_device *pvr_dev)
+{
+	struct pvr_laguna_data *laguna = pvr_dev->laguna;
+	u64 now;
+
+	if (!laguna || !smp_load_acquire(&laguna->demand_ready) || pvr_laguna_is_wedged(pvr_dev))
+		return;
+
+	spin_lock(&laguna->demand_lock);
+	if (laguna->demand_enabled) {
+		now = ktime_get_ns();
+		if (now >= laguna->demand_deadline)
+			mod_delayed_work(system_freezable_wq, &laguna->demand_work, 0);
+		laguna->demand_deadline = now + (u64)PVR_LAGUNA_DEMAND_HOLD_MS * NSEC_PER_MSEC;
+	}
+	spin_unlock(&laguna->demand_lock);
+}
+
+void pvr_laguna_demand_pause(struct pvr_device *pvr_dev, bool permanent)
+{
+	struct pvr_laguna_data *laguna = pvr_dev->laguna;
+
+	if (!laguna || !smp_load_acquire(&laguna->demand_ready))
+		return;
+
+	mutex_lock(&laguna->demand_lifecycle);
+	spin_lock(&laguna->demand_lock);
+	laguna->demand_enabled = false;
+	laguna->demand_stopped |= permanent;
+	laguna->demand_deadline = 0;
+	spin_unlock(&laguna->demand_lock);
+
+	/* Callers stop this before FW/clock teardown or DRM unplug. */
+	cancel_delayed_work_sync(&laguna->demand_work);
+	if (laguna->demand_applied) {
+		int ret = dev_pm_qos_update_request(&laguna->demand_request,
+						    PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE);
+
+		if (ret < 0)
+			drm_warn(from_pvr_device(pvr_dev), "Laguna demand clear failed (%d)\n", ret);
+		else
+			laguna->demand_applied = false;
+	}
+	mutex_unlock(&laguna->demand_lifecycle);
+}
+
+void pvr_laguna_demand_resume(struct pvr_device *pvr_dev)
+{
+	struct pvr_laguna_data *laguna = pvr_dev->laguna;
+
+	if (!laguna || !smp_load_acquire(&laguna->demand_ready))
+		return;
+
+	mutex_lock(&laguna->demand_lifecycle);
+	spin_lock(&laguna->demand_lock);
+	if (!laguna->demand_stopped && !READ_ONCE(pvr_dev->lost) &&
+	    !pvr_laguna_is_wedged(pvr_dev))
+		laguna->demand_enabled = true;
+	spin_unlock(&laguna->demand_lock);
+	mutex_unlock(&laguna->demand_lifecycle);
+}
+
+static void pvr_laguna_demand_remove_request(void *arg)
+{
+	struct pvr_laguna_data *laguna = arg;
+
+	dev_pm_qos_remove_request(&laguna->demand_request);
+}
+
+static void pvr_laguna_demand_cleanup(void *arg)
+{
+	struct pvr_laguna_data *laguna = arg;
+
+	pvr_laguna_demand_pause(laguna->pvr_dev, true);
+}
+
+static bool pvr_laguna_demand_register(struct pvr_laguna_data *laguna, struct device *dev)
+{
+	struct dev_pm_opp *opp;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
+		return false;
+
+	opp = dev_pm_opp_find_freq_exact(dev, PVR_LAGUNA_GPU_SOFT_MAX_FREQ_HZ, true);
+	if (IS_ERR(opp))
+		goto disabled;
+	dev_pm_opp_put(opp);
+
+	ret = dev_pm_qos_add_request(dev, &laguna->demand_request,
+				     DEV_PM_QOS_MIN_FREQUENCY, PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE);
+	if (ret < 0)
+		goto disabled;
+	/* devres removes devfreq and its notifier before this request. */
+	ret = devm_add_action_or_reset(dev, pvr_laguna_demand_remove_request, laguna);
+	if (ret)
+		goto disabled;
+
+	spin_lock_init(&laguna->demand_lock);
+	mutex_init(&laguna->demand_lifecycle);
+	INIT_DELAYED_WORK(&laguna->demand_work, pvr_laguna_demand_worker);
+	return true;
+
+disabled:
+	dev_warn(dev, "Laguna render demand disabled (floor=%lu kHz hold=%u ms)\n",
+		 PVR_LAGUNA_DEMAND_KHZ, PVR_LAGUNA_DEMAND_HOLD_MS);
+	return false;
+}
+
 static int pvr_laguna_devfreq_target(struct device *dev, unsigned long *freq,
 				     u32 flags)
 {
@@ -3801,6 +3976,22 @@ static int pvr_laguna_devfreq_target(struct device *dev, unsigned long *freq,
 
 	target_freq = dev_pm_opp_get_freq(opp);
 	dev_pm_opp_put(opp);
+
+	if (smp_load_acquire(&laguna->demand_ready)) {
+		unsigned long min_freq, cap;
+
+		/* The core clamp can pass an off-grid cap with CEIL at equality. */
+		devfreq_get_freq_range(laguna->devfreq, &min_freq, &cap);
+		if (target_freq > cap) {
+			opp = dev_pm_opp_find_freq_floor(dev, &cap);
+			if (IS_ERR(opp)) {
+				err = PTR_ERR(opp);
+				goto out;
+			}
+			target_freq = dev_pm_opp_get_freq(opp);
+			dev_pm_opp_put(opp);
+		}
+	}
 
 	err = clk_set_rate(laguna->pf_state_clk, target_freq);
 	if (!err) {
@@ -3903,10 +4094,12 @@ void pvr_laguna_bind_complete(struct pvr_device *pvr_dev)
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
 	struct thermal_cooling_device *cooling;
 	struct devfreq *df;
+	bool demand_registered;
 
 	if (!laguna->opps_available)
 		return;
 
+	demand_registered = pvr_laguna_demand_register(laguna, dev);
 	pvr_laguna_devfreq_profile.initial_freq =
 		pvr_laguna_get_core_clk_rate(pvr_dev);
 	df = devm_devfreq_add_device(dev, &pvr_laguna_devfreq_profile,
@@ -3926,11 +4119,19 @@ void pvr_laguna_bind_complete(struct pvr_device *pvr_dev)
 			dev_warn(dev, "Laguna GPU thermal cooling failed (%ld)\n",
 				 PTR_ERR(cooling));
 		} else {
-			laguna->cooling = cooling;
-			devm_add_action_or_reset(dev,
-						 pvr_laguna_devfreq_cooling_unregister,
-						 cooling);
+			if (!devm_add_action_or_reset(dev,
+						     	 pvr_laguna_devfreq_cooling_unregister,
+						      cooling))
+				laguna->cooling = cooling;
 		}
+	}
+
+	if (demand_registered && laguna->cooling &&
+	    !devm_add_action_or_reset(dev, pvr_laguna_demand_cleanup, laguna)) {
+		smp_store_release(&laguna->demand_ready, true);
+		pvr_laguna_demand_resume(pvr_dev);
+	} else if (demand_registered) {
+		dev_warn(dev, "Laguna render demand disabled without cooling and cleanup\n");
 	}
 }
 
