@@ -41,6 +41,7 @@ struct pvr_laguna_mmu_retirement {
 
 struct clk;
 struct firmware;
+struct lga_timing_kick;
 struct pvr_device;
 struct pvr_fw_object;
 struct pvr_job;
@@ -327,7 +328,7 @@ u32 pvr_laguna_translate_cccb_cmd_type(u32 rogue_cmd_type);
 u32 pvr_laguna_kccb_used_slot_count_locked(struct pvr_device *pvr_dev);
 int pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 					       struct rogue_fwif_kccb_cmd *cmd,
-					       u32 *kccb_slot, u64 *kick_epoch);
+					       u32 *kccb_slot, u64 *kick_epoch, struct lga_timing_kick *timing);
 bool pvr_laguna_kccb_is_idle(struct pvr_device *pvr_dev);
 void pvr_laguna_fwccb_process(struct pvr_device *pvr_dev);
 void pvr_laguna_init_fw_common_context(struct pvr_queue *queue, void *fw_ctx_map);

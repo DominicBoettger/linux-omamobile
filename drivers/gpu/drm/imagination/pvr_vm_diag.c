@@ -5,6 +5,7 @@
 #include "pvr_device.h"
 #include "pvr_job.h"
 #include "pvr_rogue_heap_config.h"
+#include "pvr_vm.h"
 
 #include <drm/drm_print.h>
 #include <linux/atomic.h>
@@ -20,7 +21,11 @@
 
 static bool laguna_vmtrace;
 module_param(laguna_vmtrace, bool, 0400);
-MODULE_PARM_DESC(laguna_vmtrace, "Capture bounded Quickshell client VM metadata on the first Laguna General-heap MMU fault");
+MODULE_PARM_DESC(laguna_vmtrace, "Capture bounded selected client VM metadata on the first Laguna General-heap MMU fault");
+
+static char *laguna_vmtrace_comm = "quickshell";
+module_param(laguna_vmtrace_comm, charp, 0400);
+MODULE_PARM_DESC(laguna_vmtrace_comm, "Exact group-leader comm to trace, or both for Hyprland and quickshell");
 
 static unsigned long long laguna_vmtrace_va;
 module_param(laguna_vmtrace_va, ullong, 0400);
@@ -53,7 +58,7 @@ static struct vmtrace_event vmtrace_dump[VMTRACE_DUMP];
 static u64 vmtrace_head;
 static bool vmtrace_frozen;
 static struct vmtrace_fault {
-	u64 cookie, va, oldest, newest;
+	u64 cookie, va, oldest, newest, ns;
 	u32 tgid, ctx, job, matches;
 	int mapped, pte;
 } vmtrace_fault;
@@ -70,7 +75,7 @@ static u64 vmtrace_record(struct vmtrace_event event)
 
 	spin_lock_irqsave(&vmtrace_lock, flags);
 	if (!vmtrace_frozen) {
-		event.ns = ktime_get_mono_fast_ns();
+		event.ns = ktime_get_ns();
 		event.seq = ++vmtrace_head;
 		vmtrace_ring[(event.seq - 1) % VMTRACE_RING] = event;
 	}
@@ -88,7 +93,9 @@ void pvr_vm_diag_start(struct pvr_vm_context *vm, struct pvr_device *dev)
 		return;
 
 	get_task_comm(comm, current->group_leader);
-	if (strcmp(comm, "quickshell"))
+	if (strcmp(laguna_vmtrace_comm, "both") ?
+	    strcmp(comm, laguna_vmtrace_comm) :
+	    (strcmp(comm, "Hyprland") && strcmp(comm, "quickshell")))
 		return;
 
 	cookie = atomic64_inc_return(&vmtrace_cookie);
@@ -96,6 +103,7 @@ void pvr_vm_diag_start(struct pvr_vm_context *vm, struct pvr_device *dev)
 	pvr_vm_diag_set_owner(vm, cookie, tgid);
 	vmtrace_record((struct vmtrace_event) {
 		.dev = dev, .vm = cookie, .kind = PVR_VM_DIAG_VM, .a = tgid,
+		.b = pvr_vm_get_page_table_root_addr(vm),
 	});
 }
 
@@ -206,7 +214,7 @@ bool pvr_vm_diag_fault(struct pvr_vm_context *vm, struct pvr_device *dev,
 	vmtrace_fault = (struct vmtrace_fault) {
 		.cookie = cookie, .va = va, .oldest = oldest, .newest = newest,
 		.tgid = pvr_vm_diag_owner(vm), .ctx = ctx, .job = job, .matches = matches,
-		.mapped = mapped, .pte = pte,
+		.mapped = mapped, .pte = pte, .ns = ktime_get_ns(),
 	};
 	spin_unlock_irqrestore(&vmtrace_lock, flags);
 	return true;
@@ -218,9 +226,9 @@ void pvr_vm_diag_print(struct pvr_device *dev)
 	unsigned int i, start = f->matches > VMTRACE_DUMP ? f->matches - VMTRACE_DUMP : 0;
 
 	drm_info(from_pvr_device(dev),
-		 "vmtrace fault vm=%llu tgid=%u ctx=%u job=%u va=%#llx mapped=%d pte=%d oldest=%llu newest=%llu dropped=%u\n",
+		 "vmtrace fault vm=%llu tgid=%u ctx=%u job=%u va=%#llx mapped=%d pte=%d oldest=%llu newest=%llu dropped=%u ns=%llu\n",
 		 f->cookie, f->tgid, f->ctx, f->job, f->va, f->mapped, f->pte,
-		 f->oldest, f->newest, start);
+		 f->oldest, f->newest, start, f->ns);
 	for (i = start; i < f->matches; i++) {
 		const struct vmtrace_event *e = &vmtrace_dump[i % VMTRACE_DUMP];
 
