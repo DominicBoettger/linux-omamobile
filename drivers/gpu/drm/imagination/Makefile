@@ -28,6 +28,7 @@ powervr-y := \
 	pvr_stream_defs.o \
 	pvr_sync.o \
 	pvr_vm.o \
+	pvr_vm_diag.o \
 	pvr_vm_mips.o
 
 powervr-$(CONFIG_DEBUG_FS) += \
