@@ -35,6 +35,9 @@
 #include <soc/google/goog_mba_cpm_iface.h>
 #include <soc/google/lga_gpu_pf_state.h>
 
+#define LGA_TIMING_SOURCE 2
+#include "gpu-timing-ring.inc"
+
 #define LGA_CPM_MAX_DOMAINS		48U
 #define LGA_CPM_MAX_OPPS		32U
 #define LGA_CPM_MBOX_TIMEOUT_MS		3000U
@@ -304,6 +307,28 @@ static void lga_gpu_write_fabric_vote(struct lga_gpu_pf_state *pf, u8 level)
 	writel(0x1U, pf->fabric + LGA_GPU_FABRIC_TRIG_OFF);
 }
 
+static void lga_timing_pf(u32 kind, unsigned long rate, u32 status, int error)
+{
+	struct lga_timing_row row = {
+		.ns = ktime_get_ns(), .kind = kind, .a = rate, .b = status, .status = error,
+	};
+	unsigned long flags;
+
+	/* Cache only existing observations. Deferred requests never replace
+	 * the last observed or invalidated hardware state.
+	 */
+	spin_lock_irqsave(&timing_lock, flags);
+	if (row.ns >= timing_last_pf.ns)
+		timing_last_pf = row;
+	timing_append_locked(&row);
+	spin_unlock_irqrestore(&timing_lock, flags);
+}
+
+static bool lga_timing_pf_ready(u32 status)
+{
+	return (status & LGA_GPU_PFSM_ERR_READY_MASK) == LGA_GPU_PFSM_STATE_READY;
+}
+
 static int lga_gpu_set_rate_hw(struct lga_gpu_pf_state *pf, unsigned long rate)
 {
 	const struct lga_gpu_opp *opp = lga_gpu_find_by_rate(pf, rate);
@@ -317,6 +342,10 @@ static int lga_gpu_set_rate_hw(struct lga_gpu_pf_state *pf, unsigned long rate)
 
 	status = readl(pf->pfsm + LGA_GPU_PFSM_STATUS_OFF);
 	if ((status & LGA_GPU_PFSM_LEVEL_MASK) == opp->level) {
+		if (lga_timing_pf_ready(status))
+			lga_timing_pf(LGA_PFSM_OBSERVED, rate, status, 0);
+		else
+			lga_timing_pf(LGA_PFSM_UNAVAILABLE, 0, status, -EAGAIN);
 		lga_gpu_write_fabric_vote(pf, opp->level);
 		pf->saved_rate = rate;
 		goto out_unlock;
@@ -351,10 +380,13 @@ static int lga_gpu_set_rate_hw(struct lga_gpu_pf_state *pf, unsigned long rate)
 		goto out_unlock;
 	}
 
+	lga_timing_pf(LGA_PFSM_ACK, rate, status, 0);
 	lga_gpu_write_fabric_vote(pf, opp->level);
 	pf->saved_rate = rate;
 
 out_unlock:
+	if (ret)
+		lga_timing_pf(LGA_PFSM_UNAVAILABLE, 0, status, ret);
 	mutex_unlock(&pf->lock);
 	return ret;
 }
@@ -415,6 +447,11 @@ static int lga_gpu_pf_state_set_rate(struct clk_hw *hw, unsigned long rate,
 			return -EINVAL;
 		mutex_lock(&pf->lock);
 		pf->saved_rate = rate;
+		if (timing_enabled())
+			timing_emit(&(struct lga_timing_row) {
+				.ns = ktime_get_ns(), .kind = LGA_PFSM_DEFERRED,
+				.a = rate, .status = rpm_ret,
+			});
 		mutex_unlock(&pf->lock);
 		return 0;
 	}
@@ -508,6 +545,7 @@ static int lga_gpu_pf_state_runtime_suspend(struct device *dev)
 		lga_gpu_write_fabric_vote(pf, min_opp->level);
 		mutex_unlock(&pf->lock);
 	}
+	lga_timing_pf(LGA_PFSM_UNAVAILABLE, 0, 0, 0);
 	return 0;
 }
 
@@ -515,6 +553,7 @@ static int lga_gpu_pf_state_runtime_resume(struct device *dev)
 {
 	struct lga_gpu_pf_state *pf = dev_get_drvdata(dev);
 	const struct lga_gpu_opp *opp;
+	u32 status;
 	u8 cur_level;
 
 	if (pf->saved_rate) {
@@ -527,9 +566,13 @@ static int lga_gpu_pf_state_runtime_resume(struct device *dev)
 	}
 
 	mutex_lock(&pf->lock);
-	cur_level = readl(pf->pfsm + LGA_GPU_PFSM_STATUS_OFF) &
-		    LGA_GPU_PFSM_LEVEL_MASK;
+	status = readl(pf->pfsm + LGA_GPU_PFSM_STATUS_OFF);
+	cur_level = status & LGA_GPU_PFSM_LEVEL_MASK;
 	opp = lga_gpu_find_by_level(pf, cur_level);
+	if (opp && lga_timing_pf_ready(status))
+		lga_timing_pf(LGA_PFSM_OBSERVED, opp->freq_hz, status, 0);
+	else
+		lga_timing_pf(LGA_PFSM_UNAVAILABLE, 0, status, -EAGAIN);
 	if (opp)
 		pf->saved_rate = opp->freq_hz;
 	lga_gpu_write_fabric_vote(pf, cur_level);
@@ -651,15 +694,36 @@ static const struct of_device_id lga_gpu_pf_state_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, lga_gpu_pf_state_of_match);
 
+static void lga_gpu_pf_state_remove(struct platform_device *pdev)
+{
+	lga_timing_pf(LGA_PFSM_UNAVAILABLE, 0, 0, 0);
+}
+
 static struct platform_driver lga_gpu_pf_state_driver = {
 	.probe = lga_gpu_pf_state_probe,
+	.remove = lga_gpu_pf_state_remove,
 	.driver = {
 		.name = "google-lga-gpu-pf-state",
 		.of_match_table = lga_gpu_pf_state_of_match,
 		.pm = pm_ptr(&lga_gpu_pf_state_pm_ops),
 	},
 };
-module_platform_driver(lga_gpu_pf_state_driver);
+static int __init lga_gpu_pf_state_init(void)
+{
+	int ret = platform_driver_register(&lga_gpu_pf_state_driver);
+
+	if (!ret)
+		timing_debugfs_init("laguna_gpu_pfsm_timing");
+	return ret;
+}
+module_init(lga_gpu_pf_state_init);
+
+static void __exit lga_gpu_pf_state_exit(void)
+{
+	timing_debugfs_fini();
+	platform_driver_unregister(&lga_gpu_pf_state_driver);
+}
+module_exit(lga_gpu_pf_state_exit);
 
 MODULE_AUTHOR("Bobby Bones <saariuscrypto@gmail.com>");
 MODULE_DESCRIPTION("Google Laguna (Tensor G5) GPU PFSM clock provider");
