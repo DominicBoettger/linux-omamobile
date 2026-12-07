@@ -15,6 +15,7 @@
 #include "pvr_queue.h"
 #include "pvr_trace.h"
 #include "pvr_vm.h"
+#include "pvr_vm_diag.h"
 
 #include "pvr_rogue_fwif_client.h"
 
@@ -820,6 +821,16 @@ static void pvr_laguna_check_paired_completion(struct pvr_job *job)
 	mutex_unlock(&dev->queues.lock);
 }
 
+static void pvr_queue_diag_group(struct pvr_job *job, bool published)
+{
+	pvr_vm_diag_kick(job, published);
+	if (job->paired_job) {
+		pvr_vm_diag_kick(job->paired_job, published);
+		if (job->paired_job->group_full)
+			pvr_vm_diag_kick(job->paired_job->group_full, published);
+	}
+}
+
 /*
  * The client woff is private to the queue writer until the KCCB kick
  * publishes it. A rejected kick can therefore discard the entire group,
@@ -846,6 +857,7 @@ static int pvr_queue_publish_jobs(struct pvr_job *job)
 	 * publication with active-list insertion before it can inspect jobs.
 	 */
 	mutex_lock(&dev->queues.lock);
+	pvr_queue_diag_group(job, false);
 	if (frag)
 		err = pvr_cccb_send_kccb_combined_kick(dev, &queue->cccb, &frag_queue->cccb,
 						       ctx_addr + queue->ctx_offset,
@@ -874,6 +886,7 @@ static int pvr_queue_publish_jobs(struct pvr_job *job)
 			atomic_add(frag->group_full ? 2 : 1, &frag_queue->in_flight_job_count);
 			pvr_queue_update_active_state_locked(frag_queue);
 		}
+		pvr_queue_diag_group(job, true);
 	}
 	mutex_unlock(&dev->queues.lock);
 	return err;

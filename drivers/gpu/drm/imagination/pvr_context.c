@@ -15,6 +15,7 @@
 #include "pvr_stream.h"
 #include "pvr_stream_defs.h"
 #include "pvr_vm.h"
+#include "pvr_vm_diag.h"
 
 #include <drm/drm_auth.h>
 #include <drm/drm_managed.h>
@@ -445,6 +446,7 @@ int pvr_context_create(struct pvr_file *pvr_file, struct drm_pvr_ioctl_create_co
 	spin_lock(&pvr_dev->ctx_list_lock);
 	list_add_tail(&ctx->file_link, &pvr_file->contexts);
 	spin_unlock(&pvr_dev->ctx_list_lock);
+	pvr_vm_diag_context(ctx, args->handle, args->vm_context_handle);
 
 	return 0;
 

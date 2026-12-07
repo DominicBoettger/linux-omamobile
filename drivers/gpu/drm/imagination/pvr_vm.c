@@ -2,6 +2,7 @@
 /* Copyright (c) 2023 Imagination Technologies Ltd. */
 
 #include "pvr_vm.h"
+#include "pvr_vm_diag.h"
 
 #include "pvr_device.h"
 #include "pvr_drv.h"
@@ -47,6 +48,8 @@ struct pvr_vm_context {
 
 	/** @mmu_ctx: The context for binding to physical memory. */
 	struct pvr_mmu_context *mmu_ctx;
+	u64 diag_cookie;
+	u32 diag_owner;
 
 	/** @gpuvm_mgr: GPUVM object associated with this context. */
 	struct drm_gpuvm gpuvm_mgr;
@@ -78,6 +81,22 @@ struct pvr_vm_context {
 	 */
 	struct drm_gem_object dummy_gem;
 };
+
+u64 pvr_vm_diag_cookie(const struct pvr_vm_context *vm)
+{
+	return vm->diag_cookie;
+}
+
+u32 pvr_vm_diag_owner(const struct pvr_vm_context *vm)
+{
+	return vm->diag_owner;
+}
+
+void pvr_vm_diag_set_owner(struct pvr_vm_context *vm, u64 cookie, u32 tgid)
+{
+	vm->diag_cookie = cookie;
+	vm->diag_owner = tgid;
+}
 
 static inline
 struct pvr_vm_context *to_pvr_vm_context(struct drm_gpuvm *gpuvm)
@@ -149,23 +168,40 @@ dma_addr_t pvr_vm_get_page_table_root_addr(struct pvr_vm_context *vm_ctx)
  * @device_addr: Faulting device-virtual address.
  * @tag: Short diagnostic tag for log context.
  */
-void pvr_vm_dump_va(struct pvr_vm_context *vm_ctx, u64 device_addr,
-		    const char *tag)
+void pvr_vm_dump_va(struct pvr_vm_context *vm_ctx, u64 device_addr, const char *tag,
+		    u32 ctx, u32 job, u64 reported_root)
 {
+	struct drm_gpuva *va;
+	bool captured = false, matched;
+	int pte;
+
 	if (!vm_ctx || !vm_ctx->mmu_ctx)
 		return;
 
+	matched = vm_ctx->diag_cookie &&
+		  pvr_vm_get_page_table_root_addr(vm_ctx) == reported_root;
 	if (!mutex_trylock(&vm_ctx->lock)) {
 		dma_addr_t pc_pa = pvr_vm_get_page_table_root_addr(vm_ctx);
 
 		drm_err(from_pvr_device(vm_ctx->pvr_dev),
 			"Laguna MMU walk [%s]: va=%#llx pc_pa=%pad (vm lock busy)\n",
 			tag, device_addr, &pc_pa);
-		return;
+		if (matched)
+			captured = pvr_vm_diag_fault(vm_ctx, vm_ctx->pvr_dev, device_addr,
+						     ctx, job, -1, -1);
+		goto out;
 	}
 
-	pvr_mmu_dump_va(vm_ctx->mmu_ctx, device_addr, tag);
+	pte = pvr_mmu_dump_va(vm_ctx->mmu_ctx, device_addr, tag);
+	if (matched) {
+		va = drm_gpuva_find_first(&vm_ctx->gpuvm_mgr, device_addr, 1);
+		captured = pvr_vm_diag_fault(vm_ctx, vm_ctx->pvr_dev, device_addr,
+					     ctx, job, va && va->gem.obj, pte);
+	}
 	mutex_unlock(&vm_ctx->lock);
+out:
+	if (captured)
+		pvr_vm_diag_print(vm_ctx->pvr_dev);
 }
 
 /**
@@ -807,6 +843,7 @@ pvr_vm_create_context(struct pvr_device *pvr_dev, bool is_userspace_context)
 	if (is_userspace_context && pvr_dev->laguna) {
 		refcount_set(&vm_ctx->close_users, 1);
 		INIT_WORK(&vm_ctx->close_work, pvr_vm_close_work);
+		pvr_vm_diag_start(vm_ctx, pvr_dev);
 	}
 
 	return vm_ctx;
@@ -1022,6 +1059,7 @@ pvr_vm_map(struct pvr_vm_context *vm_ctx, struct pvr_gem_object *pvr_obj,
 
 	err = pvr_vm_bind_op_exec(&bind_op);
 	pvr_vm_publish_edit(&bind_op);
+	pvr_vm_diag_edit(vm_ctx, PVR_VM_DIAG_MAP, device_addr, size, pvr_obj_offset, err);
 
 	drm_gpuvm_exec_unlock(&vm_exec);
 
@@ -1079,6 +1117,7 @@ pvr_vm_unmap_obj_locked(struct pvr_vm_context *vm_ctx,
 
 	err = pvr_vm_bind_op_exec(&bind_op);
 	pvr_vm_publish_edit(&bind_op);
+	pvr_vm_diag_edit(vm_ctx, PVR_VM_DIAG_UNMAP, device_addr, size, 0, err);
 
 	drm_gpuvm_exec_unlock(&vm_exec);
 

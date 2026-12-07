@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+#include "pvr_vm_diag.h"
+
+#include "pvr_context.h"
+#include "pvr_device.h"
+#include "pvr_job.h"
+#include "pvr_rogue_heap_config.h"
+
+#include <drm/drm_print.h>
+#include <linux/atomic.h>
+#include <linux/ktime.h>
+#include <linux/moduleparam.h>
+#include <linux/sched.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
+
+#define VMTRACE_RING 1024
+#define VMTRACE_DUMP 64
+#define VMTRACE_PAGE_MASK (~0xfffULL)
+
+static bool laguna_vmtrace;
+module_param(laguna_vmtrace, bool, 0400);
+MODULE_PARM_DESC(laguna_vmtrace, "Capture bounded Quickshell client VM metadata on the first Laguna General-heap MMU fault");
+
+static unsigned long long laguna_vmtrace_va;
+module_param(laguna_vmtrace_va, ullong, 0400);
+MODULE_PARM_DESC(laguna_vmtrace_va, "Optional fault page filter for laguna_vmtrace (zero selects any General page)");
+
+struct vmtrace_event {
+	const struct pvr_device *dev;
+	u64 seq, ns, vm;
+	u64 a, b, c;
+	u32 ctx, job, actor;
+	int result;
+	enum pvr_vm_diag_kind kind;
+};
+
+static const char * const vmtrace_names[] = {
+	[PVR_VM_DIAG_VM] = "vm",
+	[PVR_VM_DIAG_MAP] = "map",
+	[PVR_VM_DIAG_UNMAP] = "unmap",
+	[PVR_VM_DIAG_CONTEXT] = "context",
+	[PVR_VM_DIAG_KICK_TRY] = "kick_try",
+	[PVR_VM_DIAG_KICK] = "kick",
+	[PVR_VM_DIAG_FLUSH_BEGIN] = "flush_begin",
+	[PVR_VM_DIAG_FLUSH_END] = "flush_end",
+};
+
+static DEFINE_SPINLOCK(vmtrace_lock);
+static atomic64_t vmtrace_cookie = ATOMIC64_INIT(0);
+static struct vmtrace_event vmtrace_ring[VMTRACE_RING];
+static struct vmtrace_event vmtrace_dump[VMTRACE_DUMP];
+static u64 vmtrace_head;
+static bool vmtrace_frozen;
+static struct vmtrace_fault {
+	u64 cookie, va, oldest, newest;
+	u32 tgid, ctx, job, matches;
+	int mapped, pte;
+} vmtrace_fault;
+
+static bool vmtrace_general(u64 va)
+{
+	return va >= ROGUE_GENERAL_HEAP_BASE &&
+	       va - ROGUE_GENERAL_HEAP_BASE < ROGUE_GENERAL_HEAP_SIZE;
+}
+
+static u64 vmtrace_record(struct vmtrace_event event)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&vmtrace_lock, flags);
+	if (!vmtrace_frozen) {
+		event.ns = ktime_get_mono_fast_ns();
+		event.seq = ++vmtrace_head;
+		vmtrace_ring[(event.seq - 1) % VMTRACE_RING] = event;
+	}
+	spin_unlock_irqrestore(&vmtrace_lock, flags);
+	return event.seq;
+}
+
+void pvr_vm_diag_start(struct pvr_vm_context *vm, struct pvr_device *dev)
+{
+	char comm[TASK_COMM_LEN];
+	u64 cookie;
+	u32 tgid;
+
+	if (!laguna_vmtrace || !dev->laguna || READ_ONCE(vmtrace_frozen))
+		return;
+
+	get_task_comm(comm, current->group_leader);
+	if (strcmp(comm, "quickshell"))
+		return;
+
+	cookie = atomic64_inc_return(&vmtrace_cookie);
+	tgid = task_tgid_nr(current);
+	pvr_vm_diag_set_owner(vm, cookie, tgid);
+	vmtrace_record((struct vmtrace_event) {
+		.dev = dev, .vm = cookie, .kind = PVR_VM_DIAG_VM, .a = tgid,
+	});
+}
+
+void pvr_vm_diag_edit(struct pvr_vm_context *vm, enum pvr_vm_diag_kind kind,
+		     u64 va, u64 size, u64 offset, int result)
+{
+	u64 cookie = pvr_vm_diag_cookie(vm);
+
+	if (!cookie || READ_ONCE(vmtrace_frozen) || !vmtrace_general(va))
+		return;
+
+	vmtrace_record((struct vmtrace_event) {
+		.vm = cookie, .kind = kind, .a = va, .b = size, .c = offset,
+		.result = result, .actor = task_tgid_nr(current),
+	});
+}
+
+void pvr_vm_diag_context(const struct pvr_context *ctx, u32 handle, u32 vm_handle)
+{
+	u64 cookie = pvr_vm_diag_cookie(ctx->vm_ctx);
+
+	if (!cookie || READ_ONCE(vmtrace_frozen))
+		return;
+
+	vmtrace_record((struct vmtrace_event) {
+		.vm = cookie, .kind = PVR_VM_DIAG_CONTEXT, .ctx = ctx->ctx_id,
+		.a = handle, .b = vm_handle, .c = ctx->type,
+	});
+}
+
+void pvr_vm_diag_kick(const struct pvr_job *job, bool published)
+{
+	u64 cookie = pvr_vm_diag_cookie(job->ctx->vm_ctx);
+
+	if (!cookie || READ_ONCE(vmtrace_frozen))
+		return;
+
+	vmtrace_record((struct vmtrace_event) {
+		.vm = cookie, .kind = published ? PVR_VM_DIAG_KICK : PVR_VM_DIAG_KICK_TRY,
+		.ctx = job->ctx->ctx_id, .job = job->id, .a = job->done_fence->seqno,
+		.b = job->fw_ccb_cmd_type, .c = job->kick_epoch,
+	});
+}
+
+u64 pvr_vm_diag_flush_begin(struct pvr_device *dev)
+{
+	if (!laguna_vmtrace || READ_ONCE(vmtrace_frozen) ||
+	    !atomic64_read(&vmtrace_cookie))
+		return 0;
+
+	return vmtrace_record((struct vmtrace_event) {
+		.dev = dev, .kind = PVR_VM_DIAG_FLUSH_BEGIN,
+	});
+}
+
+void pvr_vm_diag_flush_end(struct pvr_device *dev, u64 begin, u32 ticket, u32 flags, int result)
+{
+	if (!begin || READ_ONCE(vmtrace_frozen))
+		return;
+
+	vmtrace_record((struct vmtrace_event) {
+		.dev = dev, .kind = PVR_VM_DIAG_FLUSH_END, .a = begin,
+		.b = ticket, .c = flags, .result = result,
+	});
+}
+
+static bool vmtrace_matches(const struct vmtrace_event *e, struct pvr_device *dev,
+			    u64 cookie, u64 va, u32 ctx, u32 job)
+{
+	if (e->kind == PVR_VM_DIAG_FLUSH_BEGIN || e->kind == PVR_VM_DIAG_FLUSH_END)
+		return e->dev == dev;
+	if (e->vm != cookie)
+		return false;
+	if (e->kind == PVR_VM_DIAG_MAP || e->kind == PVR_VM_DIAG_UNMAP)
+		return va >= e->a && va - e->a < e->b;
+	if (e->kind == PVR_VM_DIAG_KICK || e->kind == PVR_VM_DIAG_KICK_TRY)
+		return e->ctx == ctx && e->job == job;
+	if (e->kind == PVR_VM_DIAG_CONTEXT)
+		return e->ctx == ctx;
+	return true;
+}
+
+bool pvr_vm_diag_fault(struct pvr_vm_context *vm, struct pvr_device *dev,
+		       u64 va, u32 ctx, u32 job, int mapped, int pte)
+{
+	unsigned long flags;
+	u64 cookie = pvr_vm_diag_cookie(vm), oldest, newest, seq;
+	unsigned int matches = 0;
+
+	if (!cookie || !vmtrace_general(va) ||
+	    (laguna_vmtrace_va && ((va ^ laguna_vmtrace_va) & VMTRACE_PAGE_MASK)))
+		return false;
+
+	spin_lock_irqsave(&vmtrace_lock, flags);
+	if (vmtrace_frozen) {
+		spin_unlock_irqrestore(&vmtrace_lock, flags);
+		return false;
+	}
+	WRITE_ONCE(vmtrace_frozen, true);
+	newest = vmtrace_head;
+	oldest = newest > VMTRACE_RING ? newest - VMTRACE_RING + 1 : 1;
+	for (seq = oldest; seq <= newest; seq++) {
+		const struct vmtrace_event *event = &vmtrace_ring[(seq - 1) % VMTRACE_RING];
+
+		if (vmtrace_matches(event, dev, cookie, va, ctx, job))
+			vmtrace_dump[matches++ % VMTRACE_DUMP] = *event;
+	}
+	vmtrace_fault = (struct vmtrace_fault) {
+		.cookie = cookie, .va = va, .oldest = oldest, .newest = newest,
+		.tgid = pvr_vm_diag_owner(vm), .ctx = ctx, .job = job, .matches = matches,
+		.mapped = mapped, .pte = pte,
+	};
+	spin_unlock_irqrestore(&vmtrace_lock, flags);
+	return true;
+}
+
+void pvr_vm_diag_print(struct pvr_device *dev)
+{
+	const struct vmtrace_fault *f = &vmtrace_fault;
+	unsigned int i, start = f->matches > VMTRACE_DUMP ? f->matches - VMTRACE_DUMP : 0;
+
+	drm_info(from_pvr_device(dev),
+		 "vmtrace fault vm=%llu tgid=%u ctx=%u job=%u va=%#llx mapped=%d pte=%d oldest=%llu newest=%llu dropped=%u\n",
+		 f->cookie, f->tgid, f->ctx, f->job, f->va, f->mapped, f->pte,
+		 f->oldest, f->newest, start);
+	for (i = start; i < f->matches; i++) {
+		const struct vmtrace_event *e = &vmtrace_dump[i % VMTRACE_DUMP];
+
+		drm_info(from_pvr_device(dev),
+			 "vmtrace event seq=%llu ns=%llu vm=%llu kind=%s ctx=%u job=%u a=%#llx b=%#llx c=%#llx ret=%d actor=%u\n",
+			 e->seq, e->ns, e->vm, vmtrace_names[e->kind], e->ctx,
+			 e->job, e->a, e->b, e->c, e->result, e->actor);
+	}
+	drm_info(from_pvr_device(dev), "vmtrace end vm=%llu\n", f->cookie);
+}
