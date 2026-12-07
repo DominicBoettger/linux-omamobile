@@ -10,6 +10,7 @@
 #include <linux/types.h>
 
 /* Forward declaration from pvr_device.h. */
+struct lga_timing_kick;
 struct pvr_device;
 
 /* Forward declaration from pvr_gem.h. */
@@ -66,7 +67,7 @@ int pvr_kccb_send_cmd_powered(struct pvr_device *pvr_dev,
 			      u32 *kccb_slot);
 int pvr_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 					struct rogue_fwif_kccb_cmd *cmd,
-					u32 *kccb_slot, u64 *kick_epoch);
+					u32 *kccb_slot, u64 *kick_epoch, struct lga_timing_kick *timing);
 int pvr_kccb_wait_for_completion(struct pvr_device *pvr_dev, u32 slot_nr, u32 timeout,
 				 u32 *rtn_out);
 bool pvr_kccb_is_idle(struct pvr_device *pvr_dev);

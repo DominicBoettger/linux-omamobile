@@ -22,6 +22,7 @@
 #include "pvr_rogue_heap_config.h"
 #include "pvr_vm.h"
 #include "pvr_vm_diag.h"
+#include "gpu-timing-wire.h"
 #include "pvr_volcanic_defs.h"
 
 #include <drm/drm_drv.h>
@@ -1920,7 +1921,7 @@ static int pvr_laguna_translate_kccb_cmd(const struct rogue_fwif_kccb_cmd *in,
 
 static bool pvr_laguna_send_reserved(struct pvr_device *pvr_dev,
 				     const struct pvr_laguna_fwif_kccb_cmd *fw_cmd,
-				     u32 *kccb_slot, u64 *kick_epoch)
+				     u32 *kccb_slot, u64 *kick_epoch, struct lga_timing_kick *timing)
 {
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
 	struct pvr_laguna_fwif_ccb_ctl *ctrl;
@@ -1975,6 +1976,17 @@ static bool pvr_laguna_send_reserved(struct pvr_device *pvr_dev,
 	pvr_fw_mts_schedule(pvr_dev,
 			    PVR_FWIF_DM_GP & ~ROGUE_CR_MTS_SCHEDULE_DM_CLRMSK);
 
+	if (timing) {
+		/* Read only already-published host metadata and the existing FW
+		 * DRAM counter. EXECUTED is global progress, not job start.
+		 */
+		timing->ns = ktime_get_ns();
+		timing->slot = old_woff;
+		timing->rd = rd_offset;
+		timing->next = new_woff;
+		timing->exec = laguna->fwif_osdata ?
+			READ_ONCE(laguna->fwif_osdata->kccb_cmds_executed) : U32_MAX;
+	}
 	sent = true;
 
 out_unlock:
@@ -1984,7 +1996,7 @@ out_unlock:
 
 int pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 					       struct rogue_fwif_kccb_cmd *cmd,
-					       u32 *kccb_slot, u64 *kick_epoch)
+					       u32 *kccb_slot, u64 *kick_epoch, struct lga_timing_kick *timing)
 {
 	struct pvr_laguna_fwif_kccb_cmd fw_cmd;
 	int err = pvr_laguna_translate_kccb_cmd(cmd, &fw_cmd);
@@ -1997,7 +2009,7 @@ int pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 		return err;
 	}
 
-	return pvr_laguna_send_reserved(pvr_dev, &fw_cmd, kccb_slot, kick_epoch) ? 0 : -EIO;
+	return pvr_laguna_send_reserved(pvr_dev, &fw_cmd, kccb_slot, kick_epoch, timing) ? 0 : -EIO;
 }
 
 static bool pvr_laguna_reset_reason_is_guilty(u32 reason)
@@ -2116,7 +2128,7 @@ static bool pvr_laguna_service_freelist(struct pvr_device *dev,
 		reply.cmd_type = PVR_LAGUNA_KCCB_CMD_FREELISTS_RECONSTRUCTION_UPDATE;
 		pvr_free_list_laguna_reconstruct(dev, req, &reply.data.fl_reconstruct, worker_refs);
 	}
-	if (!pvr_laguna_send_reserved(dev, &reply, NULL, NULL))
+	if (!pvr_laguna_send_reserved(dev, &reply, NULL, NULL, NULL))
 		pvr_laguna_schedule_restart(dev);
 	goto relock;
 

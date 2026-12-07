@@ -253,6 +253,7 @@ static void fill_cmd_kick_data(struct pvr_cccb *cccb, u32 ctx_fw_addr,
  * @cctx_fw_addr: FW virtual address for context owning this Client CCB.
  * @hwrt: HWRT data set associated with this kick. May be %NULL.
  * @kick_epoch: Destination for the Laguna client kick generation.
+ * @timing: Optional diagnostic observation of the Laguna doorbell.
  *
  * You must call pvr_kccb_reserve_slot() and wait for the returned fence to
  * signal (if this function didn't return NULL) before calling
@@ -261,7 +262,7 @@ static void fill_cmd_kick_data(struct pvr_cccb *cccb, u32 ctx_fw_addr,
 int
 pvr_cccb_send_kccb_kick(struct pvr_device *pvr_dev,
 			struct pvr_cccb *pvr_cccb, u32 cctx_fw_addr,
-			struct pvr_hwrt_data *hwrt, u64 *kick_epoch)
+			struct pvr_hwrt_data *hwrt, u64 *kick_epoch, struct lga_timing_kick *timing)
 {
 	struct rogue_fwif_kccb_cmd cmd_kick = {
 		.cmd_type = ROGUE_FWIF_KCCB_CMD_KICK,
@@ -272,7 +273,7 @@ pvr_cccb_send_kccb_kick(struct pvr_device *pvr_dev,
 	/* Make sure the writes to the CCCB are flushed before sending the KICK. */
 	wmb();
 
-	return pvr_kccb_send_cmd_reserved_powered(pvr_dev, &cmd_kick, NULL, kick_epoch);
+	return pvr_kccb_send_cmd_reserved_powered(pvr_dev, &cmd_kick, NULL, kick_epoch, timing);
 }
 
 int
@@ -282,7 +283,7 @@ pvr_cccb_send_kccb_combined_kick(struct pvr_device *pvr_dev,
 				 u32 geom_ctx_fw_addr,
 				 u32 frag_ctx_fw_addr,
 				 struct pvr_hwrt_data *hwrt,
-				 bool frag_is_pr, u64 *kick_epoch)
+				 bool frag_is_pr, u64 *kick_epoch, struct lga_timing_kick *timing)
 {
 	struct rogue_fwif_kccb_cmd cmd_kick = {
 		.cmd_type = ROGUE_FWIF_KCCB_CMD_COMBINED_GEOM_FRAG_KICK,
@@ -300,5 +301,5 @@ pvr_cccb_send_kccb_combined_kick(struct pvr_device *pvr_dev,
 	/* Make sure the writes to the CCCB are flushed before sending the KICK. */
 	wmb();
 
-	return pvr_kccb_send_cmd_reserved_powered(pvr_dev, &cmd_kick, NULL, kick_epoch);
+	return pvr_kccb_send_cmd_reserved_powered(pvr_dev, &cmd_kick, NULL, kick_epoch, timing);
 }
