@@ -13,11 +13,15 @@
 #include <linux/moduleparam.h>
 #include <linux/device.h>
 #include <linux/sched.h>
+#include <linux/sort.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 
 #define VMTRACE_RING 1024
-#define VMTRACE_DUMP 64
+#define VMTRACE_EDIT_DUMP 24
+#define VMTRACE_KICK_DUMP 16
+#define VMTRACE_FLUSH_DUMP 24
+#define VMTRACE_DUMP (VMTRACE_EDIT_DUMP + VMTRACE_KICK_DUMP + VMTRACE_FLUSH_DUMP)
 #define VMTRACE_PAGE_MASK (~0xfffULL)
 
 static bool laguna_vmtrace;
@@ -58,13 +62,20 @@ static const char * const vmtrace_names[] = {
 
 static DEFINE_SPINLOCK(vmtrace_lock);
 static atomic64_t vmtrace_cookie = ATOMIC64_INIT(0);
-static struct vmtrace_event vmtrace_ring[VMTRACE_RING];
+struct vmtrace_history {
+	struct vmtrace_event records[VMTRACE_RING];
+	u64 head;
+};
+
+/* A burst of jobs or invalidations must not evict prior VM edits. */
+static struct vmtrace_history vmtrace_edits, vmtrace_activity;
 static struct vmtrace_event vmtrace_dump[VMTRACE_DUMP];
 static u64 vmtrace_head;
 static bool vmtrace_frozen;
 static struct vmtrace_fault {
 	u64 cookie, va, oldest, newest, ns;
-	u32 tgid, ctx, job, matches;
+	u64 edit_oldest, activity_oldest;
+	u32 tgid, ctx, job, matches, dropped;
 	int mapped, pte;
 } vmtrace_fault;
 
@@ -74,15 +85,22 @@ static bool vmtrace_general(u64 va)
 	       va - ROGUE_GENERAL_HEAP_BASE < ROGUE_GENERAL_HEAP_SIZE;
 }
 
+static bool vmtrace_is_edit(enum pvr_vm_diag_kind kind)
+{
+	return kind <= PVR_VM_DIAG_CONTEXT;
+}
+
 static u64 vmtrace_record(struct vmtrace_event event)
 {
+	struct vmtrace_history *history = vmtrace_is_edit(event.kind) ?
+		&vmtrace_edits : &vmtrace_activity;
 	unsigned long flags;
 
 	spin_lock_irqsave(&vmtrace_lock, flags);
 	if (!vmtrace_frozen) {
 		event.ns = ktime_get_ns();
 		event.seq = ++vmtrace_head;
-		vmtrace_ring[(event.seq - 1) % VMTRACE_RING] = event;
+		history->records[history->head++ % VMTRACE_RING] = event;
 	}
 	spin_unlock_irqrestore(&vmtrace_lock, flags);
 	return event.seq;
@@ -225,12 +243,70 @@ static bool vmtrace_matches(const struct vmtrace_event *e, struct pvr_device *de
 	return true;
 }
 
+struct vmtrace_selection {
+	struct vmtrace_event *records;
+	unsigned int capacity;
+	unsigned int found;
+};
+
+static void vmtrace_pick(const struct vmtrace_history *history, struct pvr_device *dev,
+			 u64 cookie, u64 va, u32 ctx, u32 job,
+			 struct vmtrace_selection *edits, struct vmtrace_selection *kicks,
+			 struct vmtrace_selection *flushes)
+{
+	u64 first = history->head - min_t(u64, history->head, VMTRACE_RING);
+
+	for (u64 pos = first; pos < history->head; pos++) {
+		const struct vmtrace_event *event = &history->records[pos % VMTRACE_RING];
+		struct vmtrace_selection *dest;
+
+		if (!vmtrace_matches(event, dev, cookie, va, ctx, job))
+			continue;
+
+		if (vmtrace_is_edit(event->kind))
+			dest = edits;
+		else if (event->kind == PVR_VM_DIAG_KICK || event->kind == PVR_VM_DIAG_KICK_TRY)
+			dest = kicks;
+		else
+			dest = flushes;
+		dest->records[dest->found++ % dest->capacity] = *event;
+	}
+}
+
+static unsigned int vmtrace_pack(struct vmtrace_selection *selection, unsigned int pos)
+{
+	unsigned int count = min(selection->found, selection->capacity);
+
+	memmove(&vmtrace_dump[pos], selection->records, count * sizeof(*vmtrace_dump));
+	return count;
+}
+
+static u64 vmtrace_oldest(const struct vmtrace_history *history)
+{
+	u64 first = history->head - min_t(u64, history->head, VMTRACE_RING);
+
+	return history->head ? history->records[first % VMTRACE_RING].seq : 0;
+}
+
+static int vmtrace_compare(const void *left, const void *right)
+{
+	const struct vmtrace_event *a = left, *b = right;
+
+	return (a->seq > b->seq) - (a->seq < b->seq);
+}
+
 bool pvr_vm_diag_fault(struct pvr_vm_context *vm, struct pvr_device *dev,
 		       u64 va, u32 ctx, u32 job, bool selected, int mapped, int pte)
 {
 	unsigned long flags;
-	u64 cookie = pvr_vm_diag_cookie(vm), oldest, newest, seq;
-	unsigned int matches = 0;
+	u64 cookie = pvr_vm_diag_cookie(vm);
+	struct vmtrace_selection edits = { vmtrace_dump, VMTRACE_EDIT_DUMP };
+	struct vmtrace_selection kicks = { vmtrace_dump + VMTRACE_EDIT_DUMP, VMTRACE_KICK_DUMP };
+	struct vmtrace_selection flushes = {
+		vmtrace_dump + VMTRACE_EDIT_DUMP + VMTRACE_KICK_DUMP, VMTRACE_FLUSH_DUMP,
+	};
+	unsigned int count;
+	u64 edit_oldest, activity_oldest, oldest;
 
 	if (!laguna_vmtrace || !vmtrace_general(va) ||
 	    (laguna_vmtrace_va && ((va ^ laguna_vmtrace_va) & VMTRACE_PAGE_MASK)))
@@ -250,17 +326,21 @@ bool pvr_vm_diag_fault(struct pvr_vm_context *vm, struct pvr_device *dev,
 		return false;
 	}
 	WRITE_ONCE(vmtrace_frozen, true);
-	newest = vmtrace_head;
-	oldest = newest > VMTRACE_RING ? newest - VMTRACE_RING + 1 : 1;
-	for (seq = oldest; seq <= newest; seq++) {
-		const struct vmtrace_event *event = &vmtrace_ring[(seq - 1) % VMTRACE_RING];
-
-		if (vmtrace_matches(event, dev, cookie, va, ctx, job))
-			vmtrace_dump[matches++ % VMTRACE_DUMP] = *event;
-	}
+	vmtrace_pick(&vmtrace_edits, dev, cookie, va, ctx, job, &edits, &kicks, &flushes);
+	vmtrace_pick(&vmtrace_activity, dev, cookie, va, ctx, job, &edits, &kicks, &flushes);
+	count = vmtrace_pack(&edits, 0);
+	count += vmtrace_pack(&kicks, count);
+	count += vmtrace_pack(&flushes, count);
+	edit_oldest = vmtrace_oldest(&vmtrace_edits);
+	activity_oldest = vmtrace_oldest(&vmtrace_activity);
+	oldest = edit_oldest && activity_oldest ? min(edit_oldest, activity_oldest) :
+		max(edit_oldest, activity_oldest);
 	vmtrace_fault = (struct vmtrace_fault) {
-		.cookie = cookie, .va = va, .oldest = oldest, .newest = newest,
-		.tgid = pvr_vm_diag_owner(vm), .ctx = ctx, .job = job, .matches = matches,
+		.cookie = cookie, .va = va,
+		.oldest = oldest ?: 1, .newest = vmtrace_head,
+		.edit_oldest = edit_oldest, .activity_oldest = activity_oldest,
+		.tgid = pvr_vm_diag_owner(vm), .ctx = ctx, .job = job, .matches = count,
+		.dropped = edits.found + kicks.found + flushes.found - count,
 		.mapped = mapped, .pte = pte, .ns = ktime_get_ns(),
 	};
 	spin_unlock_irqrestore(&vmtrace_lock, flags);
@@ -270,14 +350,17 @@ bool pvr_vm_diag_fault(struct pvr_vm_context *vm, struct pvr_device *dev,
 void pvr_vm_diag_print(struct pvr_device *dev)
 {
 	const struct vmtrace_fault *f = &vmtrace_fault;
-	unsigned int i, start = f->matches > VMTRACE_DUMP ? f->matches - VMTRACE_DUMP : 0;
+	unsigned int i;
+
+	/* The successful freezer is the only printer. Producers are stopped. */
+	sort(vmtrace_dump, f->matches, sizeof(*vmtrace_dump), vmtrace_compare, NULL);
 
 	drm_info(from_pvr_device(dev),
-		 "vmtrace fault vm=%llu tgid=%u ctx=%u job=%u va=%#llx mapped=%d pte=%d oldest=%llu newest=%llu dropped=%u ns=%llu\n",
+		 "vmtrace fault vm=%llu tgid=%u ctx=%u job=%u va=%#llx mapped=%d pte=%d oldest=%llu newest=%llu dropped=%u ns=%llu edit_oldest=%llu activity_oldest=%llu\n",
 		 f->cookie, f->tgid, f->ctx, f->job, f->va, f->mapped, f->pte,
-		 f->oldest, f->newest, start, f->ns);
-	for (i = start; i < f->matches; i++) {
-		const struct vmtrace_event *e = &vmtrace_dump[i % VMTRACE_DUMP];
+		 f->oldest, f->newest, f->dropped, f->ns, f->edit_oldest, f->activity_oldest);
+	for (i = 0; i < f->matches; i++) {
+		const struct vmtrace_event *e = &vmtrace_dump[i];
 
 		drm_info(from_pvr_device(dev),
 			 "vmtrace event seq=%llu ns=%llu vm=%llu kind=%s ctx=%u job=%u a=%#llx b=%#llx c=%#llx ret=%d actor=%u\n",
