@@ -422,6 +422,7 @@ pvr_power_device_suspend(struct device *dev)
 		goto err_drm_dev_exit;
 	}
 
+	pvr_laguna_demand_pause(pvr_dev, false);
 	if (READ_ONCE(pvr_dev->fw_dev.initialised)) {
 		err = pvr_power_fw_disable(pvr_dev, false, true);
 		if (err)
@@ -459,6 +460,7 @@ pvr_power_device_resume(struct device *dev)
 			goto err_power_off;
 	}
 
+	pvr_laguna_demand_resume(pvr_dev);
 	drm_dev_exit(idx);
 
 	return 0;
@@ -591,6 +593,8 @@ pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
 		goto err_up_write;
 	}
 
+	pvr_laguna_demand_pause(pvr_dev, false);
+
 	/* Disable IRQs for the duration of the reset. */
 	if (hard_reset || pvr_dev->laguna) {
 		disable_irq(pvr_dev->irq);
@@ -663,6 +667,7 @@ pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
 		pvr_queue_device_post_reset(pvr_dev);
 
 	enable_irq(pvr_dev->irq);
+	pvr_laguna_demand_resume(pvr_dev);
 
 	up_write(&pvr_dev->reset_sem);
 
