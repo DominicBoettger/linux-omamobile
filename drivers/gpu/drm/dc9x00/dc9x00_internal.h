@@ -5,7 +5,10 @@
 #include <linux/types.h>
 
 struct dentry;
+struct drm_bridge;
 struct drm_dsc_config;
+struct drm_display_mode;
+struct mipi_dsi_device;
 struct mipi_dsi_driver;
 struct platform_driver;
 
@@ -26,7 +29,20 @@ int dc9x00_dsc_configure(void __iomem *base, u8 panel_id,
 			 const struct drm_dsc_config *dsc_cfg);
 
 const struct drm_dsc_config *laguna_panel_get_dsc_by_mode(u16 hdisplay, u16 vdisplay);
-void laguna_panel_get_te_info(u16 hdisplay, u16 vdisplay,
+bool laguna_panel_mode_supported(struct mipi_dsi_device *dsi,
+				 const struct drm_display_mode *mode);
+void laguna_panel_set_target_mode(struct mipi_dsi_device *dsi,
+				  const struct drm_display_mode *mode);
+bool dw_dsi2h_can_switch_rate(struct drm_bridge *bridge,
+			      const struct drm_display_mode *from,
+			      const struct drm_display_mode *to);
+int dw_dsi2h_switch_rate(struct drm_bridge *bridge, const struct drm_display_mode *mode,
+			 s64 deadline_ns);
+bool laguna_panel_can_switch_rate(struct mipi_dsi_device *dsi,
+				  const struct drm_display_mode *from,
+				  const struct drm_display_mode *to);
+int laguna_panel_switch_rate(struct mipi_dsi_device *dsi, const struct drm_display_mode *mode);
+void laguna_panel_get_te_info(const struct drm_display_mode *mode,
 			      u32 *te_fps, u32 *te_usec);
 
 void dc9x00_gpu_probe_debugfs_init(struct dentry *root);
