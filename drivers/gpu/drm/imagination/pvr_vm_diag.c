@@ -11,6 +11,7 @@
 #include <linux/atomic.h>
 #include <linux/ktime.h>
 #include <linux/moduleparam.h>
+#include <linux/device.h>
 #include <linux/sched.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -25,7 +26,11 @@ MODULE_PARM_DESC(laguna_vmtrace, "Capture bounded selected client VM metadata on
 
 static char *laguna_vmtrace_comm = "quickshell";
 module_param(laguna_vmtrace_comm, charp, 0400);
-MODULE_PARM_DESC(laguna_vmtrace_comm, "Exact group-leader comm to trace, or both for Hyprland and quickshell");
+MODULE_PARM_DESC(laguna_vmtrace_comm, "Exact creator thread or group-leader comm, or both for Hyprland and quickshell");
+
+static bool laguna_vmtrace_all_vms;
+module_param(laguna_vmtrace_all_vms, bool, 0400);
+MODULE_PARM_DESC(laguna_vmtrace_all_vms, "Collect metadata for all client VMs; freeze only for a selected context");
 
 static unsigned long long laguna_vmtrace_va;
 module_param(laguna_vmtrace_va, ullong, 0400);
@@ -83,19 +88,42 @@ static u64 vmtrace_record(struct vmtrace_event event)
 	return event.seq;
 }
 
-void pvr_vm_diag_start(struct pvr_vm_context *vm, struct pvr_device *dev)
+static bool vmtrace_comm_matches(const char *comm)
+{
+	if (!strcmp(laguna_vmtrace_comm, "both"))
+		return !strcmp(comm, "Hyprland") || !strcmp(comm, "quickshell");
+
+	return !strcmp(comm, laguna_vmtrace_comm);
+}
+
+bool pvr_vm_diag_enabled(const struct pvr_device *dev)
+{
+	return laguna_vmtrace && dev->laguna;
+}
+
+bool pvr_vm_diag_select_task(struct pvr_device *dev)
 {
 	char comm[TASK_COMM_LEN];
+
+	if (!pvr_vm_diag_enabled(dev))
+		return false;
+
+	get_task_comm(comm, current);
+	if (vmtrace_comm_matches(comm))
+		return true;
+
+	get_task_comm(comm, current->group_leader);
+	return vmtrace_comm_matches(comm);
+}
+
+void pvr_vm_diag_start(struct pvr_vm_context *vm, struct pvr_device *dev)
+{
 	u64 cookie;
 	u32 tgid;
 
 	if (!laguna_vmtrace || !dev->laguna || READ_ONCE(vmtrace_frozen))
 		return;
-
-	get_task_comm(comm, current->group_leader);
-	if (strcmp(laguna_vmtrace_comm, "both") ?
-	    strcmp(comm, laguna_vmtrace_comm) :
-	    (strcmp(comm, "Hyprland") && strcmp(comm, "quickshell")))
+	if (!laguna_vmtrace_all_vms && !pvr_vm_diag_select_task(dev))
 		return;
 
 	cookie = atomic64_inc_return(&vmtrace_cookie);
@@ -124,6 +152,17 @@ void pvr_vm_diag_edit(struct pvr_vm_context *vm, enum pvr_vm_diag_kind kind,
 void pvr_vm_diag_context(const struct pvr_context *ctx, u32 handle, u32 vm_handle)
 {
 	u64 cookie = pvr_vm_diag_cookie(ctx->vm_ctx);
+	char thread[TASK_COMM_LEN], leader[TASK_COMM_LEN];
+
+	if (ctx->diag_selected) {
+		get_task_comm(thread, current);
+		get_task_comm(leader, current->group_leader);
+		dev_info_ratelimited(from_pvr_device(ctx->pvr_dev)->dev,
+			"Laguna vmdiag context ctx=%u vm=%llu root=%#llx vm_tgid=%u ctx_tgid=%u tid=%u thread=%s leader=%s\n",
+			ctx->ctx_id, cookie, (u64)pvr_vm_get_page_table_root_addr(ctx->vm_ctx),
+			pvr_vm_diag_owner(ctx->vm_ctx), task_tgid_nr(current),
+			task_pid_nr(current), thread, leader);
+	}
 
 	if (!cookie || READ_ONCE(vmtrace_frozen))
 		return;
@@ -187,14 +226,22 @@ static bool vmtrace_matches(const struct vmtrace_event *e, struct pvr_device *de
 }
 
 bool pvr_vm_diag_fault(struct pvr_vm_context *vm, struct pvr_device *dev,
-		       u64 va, u32 ctx, u32 job, int mapped, int pte)
+		       u64 va, u32 ctx, u32 job, bool selected, int mapped, int pte)
 {
 	unsigned long flags;
 	u64 cookie = pvr_vm_diag_cookie(vm), oldest, newest, seq;
 	unsigned int matches = 0;
 
-	if (!cookie || !vmtrace_general(va) ||
+	if (!laguna_vmtrace || !vmtrace_general(va) ||
 	    (laguna_vmtrace_va && ((va ^ laguna_vmtrace_va) & VMTRACE_PAGE_MASK)))
+		return false;
+	if (laguna_vmtrace_all_vms && !selected)
+		return false;
+	if (!cookie && selected)
+		dev_info_ratelimited(from_pvr_device(dev)->dev,
+			"Laguna vmdiag no-history ctx=%u job=%u va=%#llx selected=%d frozen=%d\n",
+			ctx, job, va, selected, READ_ONCE(vmtrace_frozen));
+	if (!cookie)
 		return false;
 
 	spin_lock_irqsave(&vmtrace_lock, flags);

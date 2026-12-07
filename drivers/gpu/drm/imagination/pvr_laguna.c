@@ -2064,7 +2064,7 @@ pvr_laguna_handle_context_reset(struct pvr_device *pvr_dev,
 
 			pvr_vm_dump_va(ctx->vm_ctx, fault_va, "ctx-reset",
 				       data->server_common_context_id, data->reset_job_ref,
-				       data->pc_address);
+				       data->pc_address, ctx->diag_selected);
 		}
 
 		pvr_context_put_deferred(ctx);
