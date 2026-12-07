@@ -942,6 +942,9 @@ static struct dma_fence *pvr_queue_submit_job(struct drm_sched_job *sched_job)
 	pvr_kccb_fence_put(job->kccb_fence);
 	job->kccb_fence = NULL;
 
+	if (job->paired_job && job->paired_job->group_full)
+		pvr_laguna_demand_hint(pvr_dev);
+
 	err = pvr_queue_publish_jobs(job);
 	if (err) {
 		pvr_job_release_pm_ref(job);
@@ -1052,6 +1055,7 @@ void pvr_queue_device_unplug(struct pvr_device *dev)
 	LIST_HEAD(cancelled);
 
 	drm_dev_unplug(from_pvr_device(dev));
+	pvr_laguna_demand_pause(dev, true);
 	pvr_kccb_disconnect_waiters(dev);
 
 	mutex_lock(&dev->queues.lock);
