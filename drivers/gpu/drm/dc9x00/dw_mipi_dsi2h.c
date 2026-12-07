@@ -498,26 +498,21 @@ static void dw_dsi2h_bridge_mode_set(struct drm_bridge *bridge,
 	laguna_panel_set_target_mode(ctx->dsi_dev, adjusted_mode);
 }
 
-static void dw_dsi2h_bridge_atomic_pre_enable(struct drm_bridge *bridge,
-					      struct drm_atomic_commit *state)
+static void dw_dsi2h_power_down(struct dw_dsi2h *ctx)
 {
-	struct dw_dsi2h *ctx = bridge_to_dsi2h(bridge);
+	writel(0, ctx->regs + DSI2H_PWR_UP);
+	readl(ctx->regs + DSI2H_PWR_UP);
+	phy_power_off(ctx->phy);
+	phy_exit(ctx->phy);
+}
+
+static int dw_dsi2h_start_link(struct dw_dsi2h *ctx, bool *retry)
+{
 	union phy_configure_opts opts = {};
 	u32 phy_sts = 0;
 	int ret;
 
-	mutex_lock(&ctx->lock);
-	ret = pm_runtime_resume_and_get(ctx->dev);
-	if (ret < 0) {
-		dev_err(ctx->dev, "failed to resume DSI2H PD: %d\n", ret);
-		mutex_unlock(&ctx->lock);
-		return;
-	}
-
-	dev_info(ctx->dev, "DSI2H CORE_ID=%#x VERSION=%#x\n",
-		 readl(ctx->regs + DSI2H_CORE_ID),
-		 readl(ctx->regs + DSI2H_VERSION));
-
+	*retry = false;
 	dw_dsi2h_program_regs(ctx);
 
 	opts.mipi_dphy.hs_clk_rate = (unsigned long)ctx->datarate_mbps * 1000000UL;
@@ -526,8 +521,9 @@ static void dw_dsi2h_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 	ret = phy_init(ctx->phy);
 	if (ret) {
 		dev_err(ctx->dev, "phy_init failed: %d\n", ret);
-		goto err_pm;
+		return ret;
 	}
+
 	ret = phy_configure(ctx->phy, &opts);
 	if (ret) {
 		dev_err(ctx->dev, "phy_configure failed: %d\n", ret);
@@ -535,10 +531,11 @@ static void dw_dsi2h_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 	}
 
 	writel(1, ctx->regs + DSI2H_PWR_UP);
-
 	ret = phy_power_on(ctx->phy);
 	if (ret) {
 		dev_err(ctx->dev, "phy_power_on failed: %d\n", ret);
+		writel(0, ctx->regs + DSI2H_PWR_UP);
+		readl(ctx->regs + DSI2H_PWR_UP);
 		goto err_phy_exit;
 	}
 
@@ -549,15 +546,57 @@ static void dw_dsi2h_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 		dw_dsi2h_dump_diag(ctx, "phy_stopstate_timeout");
 	}
 
-	dw_dsi2h_set_op_mode(ctx, DSI2H_MODE_DATA_STREAM);
-	ctx->host_ready = true;
-	mutex_unlock(&ctx->lock);
-	return;
+	ret = dw_dsi2h_set_op_mode(ctx, DSI2H_MODE_DATA_STREAM);
+	if (!ret)
+		ret = dw_dsi2h_wait_cri_idle(ctx);
+	if (!ret)
+		return 0;
+
+	/* No panel transfer has been issued. Reset both halves of the link. */
+	dw_dsi2h_power_down(ctx);
+	*retry = true;
+	return ret;
 
 err_phy_exit:
 	phy_exit(ctx->phy);
-err_pm:
-	pm_runtime_put_sync(ctx->dev);
+	return ret;
+}
+
+static void dw_dsi2h_bridge_atomic_pre_enable(struct drm_bridge *bridge,
+					      struct drm_atomic_commit *state)
+{
+	struct dw_dsi2h *ctx = bridge_to_dsi2h(bridge);
+	bool retry;
+	int ret;
+
+	mutex_lock(&ctx->lock);
+	if (WARN_ON_ONCE(ctx->host_ready))
+		goto out_unlock;
+
+	ret = pm_runtime_resume_and_get(ctx->dev);
+	if (ret < 0) {
+		dev_err(ctx->dev, "failed to resume DSI2H PD: %d\n", ret);
+		goto out_unlock;
+	}
+
+	dev_info(ctx->dev, "DSI2H CORE_ID=%#x VERSION=%#x\n",
+		 readl(ctx->regs + DSI2H_CORE_ID),
+		 readl(ctx->regs + DSI2H_VERSION));
+
+	ret = dw_dsi2h_start_link(ctx, &retry);
+	if (ret && retry) {
+		dev_warn(ctx->dev, "DSI2H not ready before panel commands, restarting link\n");
+		ret = dw_dsi2h_start_link(ctx, &retry);
+	}
+
+	if (ret) {
+		dev_err(ctx->dev, "DSI2H link initialisation failed: %d\n", ret);
+		pm_runtime_put_sync(ctx->dev);
+	} else {
+		ctx->host_ready = true;
+	}
+
+out_unlock:
 	mutex_unlock(&ctx->lock);
 }
 
@@ -580,6 +619,8 @@ static void dw_dsi2h_bridge_atomic_post_disable(struct drm_bridge *bridge,
 	u32 sts;
 
 	mutex_lock(&ctx->lock);
+	if (!ctx->host_ready)
+		goto out_unlock;
 	ctx->host_ready = false;
 	writel(0, ctx->regs + DSI2H_IPI_PIX_PKT_CFG);
 	if (dw_dsi2h_set_op_mode(ctx, DSI2H_MODE_IDLE))
@@ -597,11 +638,9 @@ static void dw_dsi2h_bridge_atomic_post_disable(struct drm_bridge *bridge,
 		writel(0, ctx->regs + DSI2H_CRI_TX_CTRL);
 		writel(DSI2H_MODE_RESET, ctx->regs + DSI2H_MODE_CTRL);
 	}
-	writel(0, ctx->regs + DSI2H_PWR_UP);
-	readl(ctx->regs + DSI2H_PWR_UP);
-	phy_power_off(ctx->phy);
-	phy_exit(ctx->phy);
+	dw_dsi2h_power_down(ctx);
 	pm_runtime_put_sync(ctx->dev);
+out_unlock:
 	mutex_unlock(&ctx->lock);
 }
 
