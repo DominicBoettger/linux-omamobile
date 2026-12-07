@@ -14,6 +14,7 @@
 #define MAX77779_SP_PAGE_CTRL		0x70
 #define MAX77779_SP_RSBM		0x80
 #define RSBM_VALID			BIT(31)
+#define RSBM_NORMAL			(RSBM_VALID | 0x00)
 #define RSBM_BOOTLOADER			(RSBM_VALID | 0xfc)
 
 /* Protects the bound SPMI client and serializes its paged transfers. */
@@ -44,6 +45,7 @@ int rango_reboot_prepare(const char *cmd)
 	const u8 page_zero[2] = {};
 	struct spmi_device *sdev;
 	__le32 previous;
+	u32 prior;
 	int ret, restore;
 
 	if (!cmd || strcmp(cmd, "bootloader"))
@@ -63,20 +65,26 @@ int rango_reboot_prepare(const char *cmd)
 				     (u8 *)&previous, sizeof(previous));
 	if (ret)
 		return ret;
-	if (previous == cpu_to_le32(RSBM_BOOTLOADER))
+	prior = le32_to_cpu(previous);
+	if (prior == RSBM_BOOTLOADER)
 		return 0;
-	if (le32_to_cpu(previous) & RSBM_VALID)
+	/* CP4A ABL writes a valid normal reason on its default boot path. */
+	if ((prior & RSBM_VALID) && prior != RSBM_NORMAL) {
+		dev_warn_ratelimited(&sdev->dev, "RSBM bootloader request refused: prior word 0x%08x\n", prior);
 		return -EBUSY;
+	}
 
+	if (prior == RSBM_NORMAL)
+		dev_info(&sdev->dev, "RSBM bootloader request replacing normal reason 0x%08x\n", prior);
 	ret = rsbm_write_verify(sdev, cpu_to_le32(RSBM_BOOTLOADER));
 	if (!ret)
 		return 0;
 
-	/* A failed write may have reached the PMIC. Restore the invalid word. */
+	/* A failed write may have reached the PMIC. Restore the exact prior word. */
 	restore = rsbm_write_verify(sdev, previous);
 	if (restore) {
-		dev_crit(&sdev->dev, "RSBM restore unverified: prepare %d, restore %d\n",
-			 ret, restore);
+		dev_crit(&sdev->dev, "RSBM restore unverified: prior 0x%08x, prepare %d, restore %d\n",
+			 prior, ret, restore);
 		return -EUCLEAN;
 	}
 
