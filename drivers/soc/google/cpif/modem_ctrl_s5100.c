@@ -502,6 +502,12 @@ exit:
 }
 #endif
 
+static bool s5100_rango_standby(const struct modem_ctl *mc)
+{
+	return mc->variant == MODEM_SEC_5400 && mc->pcie_ch_num == 0 &&
+		of_machine_is_compatible("google,lga-rango");
+}
+
 /* It means initial GPIO level. */
 static int check_link_order = 1;
 static irqreturn_t ap_wakeup_handler(int irq, void *data)
@@ -537,7 +543,7 @@ static irqreturn_t ap_wakeup_handler(int irq, void *data)
 
 	spin_lock_irqsave(&mc->pcie_pm_lock, flags);
 	if (mc->pcie_pm_suspended) {
-		if (gpio_val == 1) {
+		if (gpio_val == 1 && !s5100_rango_standby(mc)) {
 			/* try to block system suspend */
 			if (!cpif_wake_lock_active(mc->ws))
 				cpif_wake_lock(mc->ws);
@@ -2945,8 +2951,25 @@ int s5100_set_outbound_atu(struct modem_ctl *mc, struct cp_btl *btl, loff_t *pos
 
 static int suspend_cp(struct modem_ctl *mc)
 {
+	unsigned long flags;
+	bool wake_deferred;
+
 	if (!mc)
 		return 0;
+
+	if (s5100_rango_standby(mc)) {
+		/* The IRQ core has synchronized the line before this noirq callback.
+		 * The handler may already have disabled its wake capability while
+		 * deferring work to POST_SUSPEND. Abort even if the pulse ended.
+		 */
+		spin_lock_irqsave(&mc->pcie_pm_lock, flags);
+		wake_deferred = mc->pcie_pm_suspended && mc->pcie_pm_resume_wait;
+		spin_unlock_irqrestore(&mc->pcie_pm_lock, flags);
+		if (wake_deferred) {
+			mif_info("abort suspend: CP2AP wake IRQ deferred before noirq\n");
+			return -EBUSY;
+		}
+	}
 
 	do {
 #if IS_ENABLED(CONFIG_CPIF_AP_SUSPEND_DURING_VOICE_CALL)
@@ -3006,12 +3029,35 @@ static int resume_cp(struct modem_ctl *mc)
 	return 0;
 }
 
+static void s5100_replay_wake_irq(struct modem_ctl *mc)
+{
+	struct modem_irq *irq = &mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_WAKEUP];
+	int gpio_val = mc->pcie_pm_resume_gpio_val;
+
+	lockdep_assert_held(&mc->pcie_pm_lock);
+	if (s5100_rango_standby(mc)) {
+		/* CPM CP2AP_WAKEUP has no CSR power domain on Rango. */
+		gpio_val = mif_gpio_get_value(&mc->cp_gpio[CP_GPIO_CP2AP_WAKEUP], false);
+		if (gpio_val < 0) {
+			mif_err("cannot sample CP2AP wake on resume: %d\n", gpio_val);
+			mif_enable_irq(irq);
+			return;
+		}
+	}
+
+	mif_err("cp2ap_wakeup work resume. gpio_val : %d\n", gpio_val);
+	mc->apwake_irq_chip->irq_set_type(irq_get_irq_data(irq->num),
+					 gpio_val == 1 ? IRQF_TRIGGER_LOW : IRQF_TRIGGER_HIGH);
+	mif_enable_irq(irq);
+	queue_work_on(RUNTIME_PM_AFFINITY_CORE, mc->wakeup_wq,
+			gpio_val == 1 ? &mc->wakeup_work : &mc->suspend_work);
+}
+
 static int s5100_pm_notifier(struct notifier_block *notifier,
 				       unsigned long pm_event, void *v)
 {
 	struct modem_ctl *mc;
 	unsigned long flags;
-	int gpio_val;
 
 	mc = container_of(notifier, struct modem_ctl, pm_notifier);
 
@@ -3030,17 +3076,7 @@ static int s5100_pm_notifier(struct notifier_block *notifier,
 		mc->pcie_pm_suspended = false;
 		if (mc->pcie_pm_resume_wait) {
 			mc->pcie_pm_resume_wait = false;
-			gpio_val = mc->pcie_pm_resume_gpio_val;
-
-			mif_err("cp2ap_wakeup work resume. gpio_val : %d\n", gpio_val);
-
-			mc->apwake_irq_chip->irq_set_type(
-				irq_get_irq_data(mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_WAKEUP].num),
-				(gpio_val == 1 ? IRQF_TRIGGER_LOW : IRQF_TRIGGER_HIGH));
-			mif_enable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_WAKEUP]);
-
-			queue_work_on(RUNTIME_PM_AFFINITY_CORE, mc->wakeup_wq,
-				(gpio_val == 1 ? &mc->wakeup_work : &mc->suspend_work));
+			s5100_replay_wake_irq(mc);
 		}
 		spin_unlock_irqrestore(&mc->pcie_pm_lock, flags);
 		break;
