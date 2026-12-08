@@ -3,6 +3,7 @@
 
 #include <drm/drm_drv.h>
 #include <drm/drm_managed.h>
+#include <drm/drm_print.h>
 #include <drm/gpu_scheduler.h>
 #include <linux/overflow.h>
 
@@ -794,6 +795,10 @@ static bool pvr_queue_complete_job(struct pvr_queue *queue, struct pvr_job *job,
 			if (job->done_fence->seqno > queue->host_signaled_seqno)
 				WRITE_ONCE(job->fw_retired, true);
 			else
+				dma_fence_set_error(job->done_fence, -EIO);
+			/* The firmware skipped or reset this job's work. */
+			if (queue->reset_error_seqno &&
+			    job->done_fence->seqno >= queue->reset_error_seqno)
 				dma_fence_set_error(job->done_fence, -EIO);
 		}
 		dma_fence_signal(job->done_fence);
@@ -1728,6 +1733,133 @@ void pvr_queue_device_post_reset(struct pvr_device *pvr_dev)
 	list_for_each_entry(queue, &pvr_dev->queues.idle, node)
 		pvr_queue_start(queue);
 	mutex_unlock(&pvr_dev->queues.lock);
+}
+
+/* First unsignaled published job at or after @from in @queue, or NULL. */
+static struct pvr_job *
+pvr_queue_first_unsignaled(struct pvr_queue *queue, struct pvr_job *from)
+{
+	struct pvr_job *job;
+	bool seen = !from;
+
+	list_for_each_entry(job, &queue->scheduler.pending_list, base.list) {
+		seen |= job == from;
+		if (seen && job->fw_published && !dma_fence_is_signaled(job->done_fence))
+			return job;
+	}
+	return NULL;
+}
+
+static struct pvr_job *pvr_queue_find_job_ref(struct pvr_queue *queue, u32 job_ref)
+{
+	struct pvr_job *job;
+
+	list_for_each_entry(job, &queue->scheduler.pending_list, base.list) {
+		if (job->fw_published && job->id == job_ref)
+			return job;
+	}
+	return NULL;
+}
+
+/* Mark @queue's jobs from the done-fence seqno @seqno on. Keep an earlier mark. */
+static void pvr_queue_mark_reset_locked(struct pvr_queue *queue, u64 seqno)
+{
+	lockdep_assert_held(&queue->ctx->pvr_dev->queues.lock);
+	if (seqno && (!queue->reset_error_seqno || seqno < queue->reset_error_seqno))
+		queue->reset_error_seqno = seqno;
+}
+
+/**
+ * pvr_queue_context_reset() - Record a guilty firmware reset of a context.
+ * @ctx: The context the firmware reset.
+ * @job_ref: Job reference from the reset notification (the job's id).
+ *
+ * The firmware skips the guilty command and keeps processing the context's
+ * client CCB, so every job's update UFO is still written and the jobs are
+ * retired on the normal timeline path. Only record where the errors start:
+ * the guilty job and every later job of the context end with -EIO when the
+ * timeline reaches them. Nothing is signalled here.
+ *
+ * In the guilty job's queue the errors start at that job. In the other
+ * queues of a render context they start at the job paired with it in a
+ * combined kick: for a guilty geometry job its fragment job, for a guilty
+ * fragment job the next geometry job after its partner. If the reference
+ * matches no job in flight, every job of the context still in flight is
+ * marked.
+ */
+void pvr_queue_context_reset(struct pvr_context *ctx, u32 job_ref)
+{
+	struct pvr_device *pvr_dev = ctx->pvr_dev;
+	/* queues is a union: geometry is also the compute or transfer queue. */
+	struct pvr_queue *geom = ctx->type == DRM_PVR_CTX_TYPE_RENDER ? ctx->queues.geometry : NULL;
+	struct pvr_queue *frag = ctx->type == DRM_PVR_CTX_TYPE_RENDER ? ctx->queues.fragment : NULL;
+	struct pvr_queue *queues[] = { ctx->queues.geometry, frag };
+	struct pvr_queue *guilty_queue = NULL;
+	struct pvr_job *guilty = NULL, *job;
+
+	mutex_lock(&pvr_dev->queues.lock);
+	for (u32 i = 0; i < ARRAY_SIZE(queues) && !guilty; i++) {
+		if (!queues[i])
+			continue;
+		spin_lock(&queues[i]->scheduler.job_list_lock);
+		guilty = pvr_queue_find_job_ref(queues[i], job_ref);
+		if (guilty) {
+			guilty_queue = queues[i];
+			pvr_queue_mark_reset_locked(guilty_queue, guilty->done_fence->seqno);
+		}
+		spin_unlock(&queues[i]->scheduler.job_list_lock);
+	}
+
+	for (u32 i = 0; i < ARRAY_SIZE(queues); i++) {
+		struct pvr_queue *queue = queues[i];
+
+		if (!queue || queue == guilty_queue)
+			continue;
+		spin_lock(&queue->scheduler.job_list_lock);
+		if (!guilty) {
+			job = pvr_queue_first_unsignaled(queue, NULL);
+		} else if (queue == frag && guilty_queue == geom) {
+			/* Not paired: the fragment work waits on the geometry
+			 * job and is not marked.
+			 */
+			job = guilty->paired_job;
+			if (job && (!job->fw_published || dma_fence_is_signaled(job->done_fence)))
+				job = NULL;
+		} else if (queue == geom && guilty_queue == frag) {
+			/* A fragment job (or ABI-41 full render) points at its
+			 * geometry job. The marks start after it; if it already
+			 * left the list, at the first geometry job in flight.
+			 */
+			struct pvr_job *partner = NULL;
+
+			list_for_each_entry(job, &queue->scheduler.pending_list, base.list) {
+				if (job == guilty->paired_job) {
+					partner = job;
+					break;
+				}
+			}
+			if (!partner)
+				job = pvr_queue_first_unsignaled(queue, NULL);
+			else if (list_is_last(&partner->base.list, &queue->scheduler.pending_list))
+				job = NULL;
+			else
+				job = pvr_queue_first_unsignaled(queue,
+								 list_next_entry(partner, base.list));
+		} else {
+			job = NULL;
+		}
+		if (job)
+			pvr_queue_mark_reset_locked(queue, job->done_fence->seqno);
+		spin_unlock(&queue->scheduler.job_list_lock);
+	}
+	mutex_unlock(&pvr_dev->queues.lock);
+
+	/* queues is a union: geometry is also the compute or transfer queue. */
+	drm_info(from_pvr_device(pvr_dev),
+		 "Laguna guilty reset ctx=%u type=%u job_ref=%u %s: -EIO from seqno %llu/%llu\n",
+		 ctx->ctx_id, ctx->type, job_ref, guilty ? "in flight" : "not in flight",
+		 ctx->queues.geometry ? ctx->queues.geometry->reset_error_seqno : 0,
+		 frag ? frag->reset_error_seqno : 0);
 }
 
 /**
