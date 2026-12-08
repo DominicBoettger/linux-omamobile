@@ -36,6 +36,9 @@
 #include "../../pci.h"
 #include "pcie-designware.h"
 
+/* PCI header fixups are only dispatched for built-in drivers. */
+#define LGA_PCIE_MODEM_PM_FIXUP (IS_BUILTIN(CONFIG_PCIE_GOOGLE_LGA) && \
+				 IS_ENABLED(CONFIG_PCI_QUIRKS))
 #define LGA_PCIE_S5400_ROM_DEVICE_ID	0xa5a5U
 #define LGA_PCIE_S5400_ROM_MSI_CTRL	(0x50 + PCI_MSI_FLAGS)
 
@@ -1643,7 +1646,7 @@ static int google_lga_pcie_probe(struct platform_device *pdev)
 		if (ret) {
 			lga->suspend_notifier.notifier_call = NULL;
 			dev_warn(dev, "no early modem PCIe sleep refusal: %d\n", ret);
-		} else {
+		} else if (LGA_PCIE_MODEM_PM_FIXUP && lga->on_demand) {
 			ret = device_create_file(dev, &dev_attr_modem_sleep_guard);
 			if (ret)
 				dev_warn(dev, "could not expose modem PCIe sleep guard: %d\n",
@@ -1706,6 +1709,57 @@ static struct platform_driver google_lga_pcie_driver = {
 		.pm = pm_sleep_ptr(&google_lga_pcie_pm_ops),
 	},
 };
+#if IS_ENABLED(CONFIG_PM_SLEEP) && LGA_PCIE_MODEM_PM_FIXUP
+/*
+ * The on-demand link stays down through system-sleep resume. With config
+ * space gated, PCI PM can cache D3cold and on the next resume mark the
+ * downstream endpoint disconnected. The provider and CPIF instead restore
+ * their saved PCI states when CPIF brings up the link. Keep generic system
+ * sleep callbacks off these two devices, leaving runtime PM and the
+ * platform controller's sleep guard in place.
+ */
+static void google_lga_pcie_modem_pm_fixup(struct pci_dev *pdev)
+{
+	struct pci_bus *bus = pdev->bus;
+	struct pci_host_bridge *bridge;
+	struct pci_dev *port;
+	struct google_lga_pcie *lga;
+	struct device *host;
+
+	if (pdev->devfn != PCI_DEVFN(0, 0) || !pci_is_pcie(pdev))
+		return;
+
+	if (pci_is_root_bus(bus)) {
+		port = pdev;
+	} else {
+		if (!pci_is_root_bus(bus->parent) ||
+		    pci_pcie_type(pdev) != PCI_EXP_TYPE_ENDPOINT)
+			return;
+		port = bus->self;
+		if (!port || port->devfn != PCI_DEVFN(0, 0) ||
+		    port->vendor != PCI_VENDOR_ID_SAMSUNG || !pci_is_pcie(port))
+			return;
+	}
+
+	if (pci_pcie_type(port) != PCI_EXP_TYPE_ROOT_PORT)
+		return;
+
+	bridge = pci_find_host_bridge(bus);
+	host = bridge ? bridge->dev.parent : NULL;
+	if (!host || host->driver != &google_lga_pcie_driver.driver)
+		return;
+
+	lga = dev_get_drvdata(host);
+	if (!lga || !lga->rango_modem_rc || !lga->on_demand ||
+	    lga->pci.pp.bridge != bridge)
+		return;
+
+	dev_pm_syscore_device(&pdev->dev, true);
+}
+DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_SAMSUNG, PCI_ANY_ID,
+			 google_lga_pcie_modem_pm_fixup);
+#endif
+
 module_platform_driver(google_lga_pcie_driver);
 
 MODULE_AUTHOR("Bobby Bones <saariuscrypto@gmail.com>");
