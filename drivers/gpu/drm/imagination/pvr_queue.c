@@ -1812,6 +1812,21 @@ void pvr_queue_device_post_reset(struct pvr_device *pvr_dev)
 }
 
 /**
+ * pvr_queue_fault() - Start the timeout handling of a queue now.
+ * @queue: The queue, or NULL.
+ *
+ * The firmware reported a guilty reset of the queue's context. Its jobs will
+ * not complete, so run the timeout handler at once instead of after
+ * %SCHED_TIMEOUT_PERIOD: it fails and signals every pending done fence, and
+ * waiters see the error in milliseconds instead of a minute.
+ */
+void pvr_queue_fault(struct pvr_queue *queue)
+{
+	if (queue)
+		drm_sched_fault(&queue->scheduler);
+}
+
+/**
  * pvr_queue_kill() - Kill a queue.
  * @queue: The queue to kill.
  *

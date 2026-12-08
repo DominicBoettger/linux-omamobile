@@ -2056,8 +2056,17 @@ pvr_laguna_handle_context_reset(struct pvr_device *pvr_dev,
 		 * submit on the same context fails cleanly with -EIO instead of
 		 * re-kicking a reset FW context into hardware (gnoc_error).
 		 */
-		if (pvr_laguna_reset_reason_is_guilty(data->reset_reason))
+		if (pvr_laguna_reset_reason_is_guilty(data->reset_reason)) {
 			atomic_set(&ctx->faulty, 1);
+			/*
+			 * Complete the context's pending jobs with an error now.
+			 * Waiting for the scheduler timeout left client threads
+			 * blocked on these fences for up to a minute.
+			 */
+			pvr_queue_fault(ctx->queues.geometry);
+			if (ctx->type == DRM_PVR_CTX_TYPE_RENDER)
+				pvr_queue_fault(ctx->queues.fragment);
+		}
 
 		if (data->mmu_status[0] & VOLCANIC_CR_MMU_FAULT_STATUS1_FAULT_EN) {
 			u64 fault_va = data->mmu_status[0] &
