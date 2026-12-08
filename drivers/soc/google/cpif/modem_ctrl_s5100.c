@@ -1525,6 +1525,14 @@ static int power_on_cp(struct modem_ctl *mc)
 
 	mif_gpio_set_value(&mc->cp_gpio[CP_GPIO_AP2CP_AP_ACTIVE], 1, 0);
 	mif_gpio_set_value(&mc->cp_gpio[CP_GPIO_AP2CP_DUMP_NOTI], 0, 0);
+	/*
+	 * Probe drives every AP2CP line low, which leaves the active-low
+	 * partial reset asserted. The S5400 vendor driver releases it here,
+	 * before the power-on sequence, so the CP takes a full cold boot.
+	 * The S5300 has no such line.
+	 */
+	if (mc->cp_gpio[CP_GPIO_AP2CP_PARTIAL_RST_N].valid)
+		mif_gpio_set_value(&mc->cp_gpio[CP_GPIO_AP2CP_PARTIAL_RST_N], 1, 0);
 
 	/* Clear shared memory */
 	init_ctrl_msg(&mld->ap2cp_msg);
