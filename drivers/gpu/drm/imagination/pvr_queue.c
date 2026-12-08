@@ -1969,6 +1969,8 @@ void pvr_queue_kill(struct pvr_queue *queue)
  */
 void pvr_queue_destroy(struct pvr_queue *queue, bool cleanup_queue_entity)
 {
+	int err;
+
 	if (!queue)
 		return;
 
@@ -1983,7 +1985,14 @@ void pvr_queue_destroy(struct pvr_queue *queue, bool cleanup_queue_entity)
 	if (WARN_ON(queue->last_queued_job_scheduled_fence))
 		dma_fence_put(queue->last_queued_job_scheduled_fence);
 
-	pvr_queue_cleanup_fw_context(queue);
+	/* The objects below are freed even if the firmware did not confirm
+	 * the cleanup and may still use them; log that case.
+	 */
+	err = pvr_queue_cleanup_fw_context(queue);
+	if (err)
+		drm_warn(from_pvr_device(queue->ctx->pvr_dev),
+			 "FW context %u queue %u cleanup failed (%d), freeing it anyway\n",
+			 queue->ctx->ctx_id, queue->type, err);
 
 	pvr_fw_object_unmap_and_destroy(queue->timeline_ufo.fw_obj);
 	pvr_fw_object_destroy(queue->reg_state_obj);
