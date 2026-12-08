@@ -121,12 +121,18 @@ static void print_mc_state(struct modem_ctl *mc)
 		"%ptRs %s: %ps:GPIO pwr:%d rst:%d phd:%d c2aw:%d a2cw:%d dmp:%d ap_act:%d cp_act:%d wrst:%d",
 		&rt, mc->name, CALLER, pwr, reset, pshold, ap_wakeup, cp_wakeup, dump,
 		ap_status, phone_active, wrst);
+	cpif_trace_lines(mc, CPIF_LINE(pwr, 0) | CPIF_LINE(reset, 1) | CPIF_LINE(pshold, 2) |
+			 CPIF_LINE(ap_wakeup, 3) | CPIF_LINE(cp_wakeup, 4) | CPIF_LINE(dump, 5) |
+			 CPIF_LINE(ap_status, 6) | CPIF_LINE(phone_active, 7) | CPIF_LINE(wrst, 8));
 #else
 	rt = rtc_ktime_to_tm(ktime_get_real());
 	logbuffer_log(mc->log,
 		"%ptRs %s: %ps:GPIO pwr:%d rst:%d phd:%d c2aw:%d a2cw:%d dmp:%d ap_act:%d cp_act:%d",
 		&rt, mc->name, CALLER, pwr, reset, pshold, ap_wakeup, cp_wakeup, dump,
 		ap_status, phone_active);
+	cpif_trace_lines(mc, CPIF_LINE(pwr, 0) | CPIF_LINE(reset, 1) | CPIF_LINE(pshold, 2) |
+			 CPIF_LINE(ap_wakeup, 3) | CPIF_LINE(cp_wakeup, 4) | CPIF_LINE(dump, 5) |
+			 CPIF_LINE(ap_status, 6) | CPIF_LINE(phone_active, 7) | CPIF_LINE(-1, 8));
 #endif
 }
 
@@ -596,6 +602,11 @@ static irqreturn_t cp_active_handler(int irq, void *data)
 	print_mc_state(mc);
 
 	cp_active = mif_gpio_get_value(&mc->cp_gpio[CP_GPIO_CP2AP_CP_ACTIVE], true);
+	if (cp_active == 0) {
+		cpif_trace_init_end(mld, CPIF_TRACE_ACTIVE_LOW, 0);
+		cpif_trace_msi_residual(mld, CPIF_MSI_ACTIVE_LOW);
+		cpif_bootlog_snapshot(mld, CPIF_BOOTLOG_PHONE_ACTIVE_LOW);
+	}
 	mif_err("[PHONE_ACTIVE Handler] state:%s cp_active:%d\n",
 			cp_state_str(mc->phone_state), cp_active);
 
@@ -975,6 +986,7 @@ static void s51xx_pci_free_irq(struct link_device *ld)
 	if (!mc->s51xx_pdev)
 		return;
 
+	cpif_trace_msi_disarm(mld);
 	while (mc->irq_offset > 0) {
 		mc->irq_offset--;
 #if IS_ENABLED(CONFIG_CP_PKTPROC)
@@ -1067,6 +1079,7 @@ static int request_pcie_int(struct link_device *ld, struct platform_device *pdev
 			}
 		}
 #endif
+		cpif_trace_msi_arm(mld, mc->s51xx_pdev, mc->irq_offset);
 		goto out_enable_msi;
 
 err_free_5400_irq:
@@ -1535,10 +1548,12 @@ static int power_shutdown_cp(struct modem_ctl *mc)
 	}
 #endif
 
-	if (mc->variant == MODEM_SEC_5400)
+	if (mc->variant == MODEM_SEC_5400) {
+		cpif_trace_pcie_power(mc);
 		CPIF_TIME_AND_CHECK("pcie_poweroff", PCIE_TIMEOUT_MS,
 			pcie_poweroff(mc->pcie_ch_num);
 		);
+	}
 
 	gpio_power_off_cp(mc);
 	print_mc_state(mc);
@@ -2688,6 +2703,7 @@ static int s5100_poweroff_pcie(struct modem_ctl *mc, bool force_off)
 	mif_gpio_set_value(&mc->cp_gpio[CP_GPIO_AP2CP_WAKEUP], 0, 5);
 	print_mc_state(mc);
 
+	cpif_trace_pcie_power(mc);
 	CPIF_TIME_AND_CHECK("pcie_poweroff", PCIE_TIMEOUT_MS,
 		pcie_poweroff(mc->pcie_ch_num);
 	);
@@ -2786,11 +2802,15 @@ int s5100_poweron_pcie(struct modem_ctl *mc, enum link_mode mode)
 	/* wait Tx done if it is running */
 	spin_unlock_irqrestore(&mc->pcie_tx_lock, flags);
 
-	if (pcie_get_sudden_linkdown_state(mc->pcie_ch_num))
+	if (pcie_get_sudden_linkdown_state(mc->pcie_ch_num)) {
+		cpif_trace_pcie_power(mc);
 		pcie_set_ready_cto_recovery(mc->pcie_ch_num);
+	}
 
-	if (pcie_get_cpl_timeout_state(mc->pcie_ch_num))
+	if (pcie_get_cpl_timeout_state(mc->pcie_ch_num)) {
+		cpif_trace_pcie_power(mc);
 		pcie_set_ready_cto_recovery(mc->pcie_ch_num);
+	}
 
 	pcie_set_msi_ctrl_addr(mc->pcie_ch_num, shm_get_msi_base());
 
@@ -2807,6 +2827,7 @@ int s5100_poweron_pcie(struct modem_ctl *mc, enum link_mode mode)
 		width = boot_on ? 1 : 2;
 	}
 
+	cpif_trace_pcie_power(mc);
 	CPIF_TIME_AND_CHECK("pcie_poweron", PCIE_TIMEOUT_MS,
 		ret = pcie_poweron(mc->pcie_ch_num, speed, width);
 	);
@@ -2873,8 +2894,10 @@ int s5100_poweron_pcie(struct modem_ctl *mc, enum link_mode mode)
 exit:
 	if (mc->variant == MODEM_SEC_5400 &&
 	    (pcie_get_sudden_linkdown_state(mc->pcie_ch_num) ||
-	     pcie_get_cpl_timeout_state(mc->pcie_ch_num)))
+	     pcie_get_cpl_timeout_state(mc->pcie_ch_num))) {
+		cpif_trace_pcie_power(mc);
 		pcie_set_ready_cto_recovery(mc->pcie_ch_num);
+	}
 
 	mif_debug("---\n");
 	mutex_unlock(&mc->pcie_check_lock);

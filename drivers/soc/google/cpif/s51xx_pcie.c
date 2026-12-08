@@ -36,6 +36,7 @@
 #include "modem_utils.h"
 #include "modem_ctrl.h"
 #include "link_device_memory.h"
+#include "link_device.h"
 #include "s51xx_pcie.h"
 
 #define PCIE_ACK_F_ASPM_CONTROL		0x70C
@@ -80,17 +81,20 @@ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
 	u16 cmd;
 
 	if (s51xx_pcie->link_status == 0) {
+		cpif_trace_doorbell(mc, CPIF_TRACE_DB_DISABLED, 0);
 		mif_err_limited("Can't send Interrupt(not enabled)!!!\n");
 		return -EAGAIN;
 	}
 
 	if (pcie_get_cpl_timeout_state(s51xx_pcie->pcie_channel_num)) {
+		cpif_trace_doorbell(mc, CPIF_TRACE_DB_CTO, mc->pcie_cto_retry_cnt);
 		mif_err_limited("Can't send Interrupt(cto_retry_cnt: %d)!!!\n",
 				mc->pcie_cto_retry_cnt);
 		return 0;
 	}
 
 	if (s51xx_check_pcie_link_status(s51xx_pcie->pcie_channel_num) == 0) {
+		cpif_trace_doorbell(mc, CPIF_TRACE_DB_LINK_DOWN, 0);
 		mif_err_limited("Can't send Interrupt(not linked)!!!\n");
 		goto check_cpl_timeout;
 	}
@@ -122,6 +126,7 @@ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
 		} while (cnt < 10);
 
 		if (cnt >= 10) {
+			cpif_trace_doorbell(mc, CPIF_TRACE_DB_CMD_ERROR, cmd);
 			mif_err_limited("BME is not set(cnt=%d)\n", cnt);
 			pcie_register_dump(s51xx_pcie->pcie_channel_num);
 			goto check_cpl_timeout;
@@ -154,6 +159,8 @@ send_doorbell_again:
 
 	if (reg == 0xffffffff) {
 		count++;
+		if (count == 1)
+			cpif_trace_doorbell(mc, CPIF_TRACE_DB_READBACK_ERROR, reg);
 		if (count < 100) {
 			if (!in_interrupt())
 				udelay(1000); /* 1ms */
@@ -165,6 +172,7 @@ send_doorbell_again:
 
 			goto send_doorbell_again;
 		}
+		cpif_trace_doorbell(mc, CPIF_TRACE_DB_RETRIES_EXHAUSTED, count);
 		mif_err("[Need to CHECK] Can't send doorbell int (0x%x)\n", reg);
 		pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &reg);
 		mif_err("Check BAR0 register : %#x\n", reg);
@@ -173,6 +181,7 @@ send_doorbell_again:
 		goto check_cpl_timeout;
 	}
 
+	cpif_trace_doorbell(mc, CPIF_TRACE_DB_READBACK, reg);
 	return 0;
 
 check_cpl_timeout:
