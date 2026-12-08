@@ -111,6 +111,13 @@ struct pvr_queue {
 	/* Highest fence covered by a host write to the 32-bit FW timeline. */
 	u64 host_signaled_seqno;
 
+	/*
+	 * First done-fence seqno that ends with -EIO after a guilty firmware
+	 * reset of the context, 0 if none. Protected by pvr_device.queues.lock,
+	 * applied by pvr_queue_complete_job() just before it signals.
+	 */
+	u64 reset_error_seqno;
+
 	/** @timeline_ufo: Timeline UFO for the context queue. */
 	struct {
 		/** @fw_obj: FW object representing the UFO value. */
@@ -160,6 +167,8 @@ struct pvr_queue *pvr_queue_create(struct pvr_context *ctx,
 				   void *fw_ctx_map);
 
 void pvr_queue_kill(struct pvr_queue *queue);
+
+void pvr_queue_context_reset(struct pvr_context *ctx, u32 job_ref);
 
 void pvr_queue_destroy(struct pvr_queue *queue, bool cleanup_queue_entity);
 
