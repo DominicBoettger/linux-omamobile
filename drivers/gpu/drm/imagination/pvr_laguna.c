@@ -2056,8 +2056,10 @@ pvr_laguna_handle_context_reset(struct pvr_device *pvr_dev,
 		 * submit on the same context fails cleanly with -EIO instead of
 		 * re-kicking a reset FW context into hardware (gnoc_error).
 		 */
-		if (pvr_laguna_reset_reason_is_guilty(data->reset_reason))
+		if (pvr_laguna_reset_reason_is_guilty(data->reset_reason)) {
 			atomic_set(&ctx->faulty, 1);
+			pvr_queue_context_reset(ctx, data->reset_job_ref);
+		}
 
 		if (data->mmu_status[0] & VOLCANIC_CR_MMU_FAULT_STATUS1_FAULT_EN) {
 			u64 fault_va = data->mmu_status[0] &
