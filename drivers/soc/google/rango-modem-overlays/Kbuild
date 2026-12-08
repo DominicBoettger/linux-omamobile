@@ -1,0 +1,2 @@
+obj-m := rango-spmi-overlay.o rango-cpif-memory.o rango-cpif-interface.o
+obj-m += rango-pcie-provider.o
