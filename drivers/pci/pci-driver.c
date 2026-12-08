@@ -4,6 +4,7 @@
  * (C) Copyright 2007 Novell Inc.
  */
 
+#include <linux/rango-reboot.h>
 #include <linux/pci.h>
 #include <linux/module.h>
 #include <linux/init.h>
@@ -349,11 +350,17 @@ static int local_pci_probe(struct drv_dev_and_id *ddi)
 	 * count, in its probe routine and pm_runtime_get_noresume() in
 	 * its remove routine.
 	 */
-	pm_runtime_get_sync(dev);
+	rc = pm_runtime_get_sync(dev);
+	rango_rpm_pci_probe(dev, rc < 0 ? RANGO_PCI_REF_CLEAR : RANGO_PCI_REF_BEGIN);
+
 	pci_dev->driver = pci_drv;
 	rc = pci_drv->probe(pci_dev, ddi->id);
-	if (!rc)
+	if (!rc) {
+		rango_rpm_pci_probe(dev, RANGO_PCI_REF_BOUND);
 		return rc;
+	}
+
+	rango_rpm_pci_probe(dev, RANGO_PCI_REF_CLEAR);
 	if (rc < 0) {
 		pci_dev->driver = NULL;
 		pm_runtime_put_sync(dev);
@@ -523,6 +530,7 @@ static void pci_device_remove(struct device *dev)
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	struct pci_driver *drv = pci_dev->driver;
 
+	rango_rpm_pci_probe(dev, RANGO_PCI_REF_CLEAR);
 	if (drv->remove) {
 		pm_runtime_get_sync(dev);
 		/*
@@ -559,6 +567,10 @@ static void pci_device_shutdown(struct device *dev)
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	struct pci_driver *drv = pci_dev->driver;
 
+	if (!kexec_in_progress && rango_cp_stop_skip_pci_shutdown(dev)) {
+		pci_info(pci_dev, "Rango verified stop, skipping duplicate PCI shutdown\n");
+		return;
+	}
 	pm_runtime_resume(dev);
 
 	if (drv && drv->shutdown)

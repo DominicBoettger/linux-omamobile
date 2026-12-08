@@ -28,6 +28,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/proc_fs.h>
+#include <linux/rango-reboot.h>
 
 #include "of_private.h"
 
@@ -1792,15 +1793,21 @@ out_unlock:
  */
 int of_add_property(struct device_node *np, struct property *prop)
 {
+	bool tracked;
+	int notify_rc = 0;
 	int rc;
 
+	rc = rango_cp_topology_change_begin(&tracked);
+	if (rc)
+		return rc;
 	mutex_lock(&of_mutex);
 	rc = __of_add_property(np, prop);
 	mutex_unlock(&of_mutex);
 
 	if (!rc)
-		of_property_notify(OF_RECONFIG_ADD_PROPERTY, np, prop, NULL);
+		notify_rc = of_property_notify(OF_RECONFIG_ADD_PROPERTY, np, prop, NULL);
 
+	rango_cp_topology_change_end(tracked, notify_rc != 0);
 	return rc;
 }
 EXPORT_SYMBOL_GPL(of_add_property);
@@ -1839,18 +1846,24 @@ int __of_remove_property(struct device_node *np, struct property *prop)
  */
 int of_remove_property(struct device_node *np, struct property *prop)
 {
+	bool tracked;
+	int notify_rc = 0;
 	int rc;
 
 	if (!prop)
 		return -ENODEV;
 
+	rc = rango_cp_topology_change_begin(&tracked);
+	if (rc)
+		return rc;
 	mutex_lock(&of_mutex);
 	rc = __of_remove_property(np, prop);
 	mutex_unlock(&of_mutex);
 
 	if (!rc)
-		of_property_notify(OF_RECONFIG_REMOVE_PROPERTY, np, prop, NULL);
+		notify_rc = of_property_notify(OF_RECONFIG_REMOVE_PROPERTY, np, prop, NULL);
 
+	rango_cp_topology_change_end(tracked, notify_rc != 0);
 	return rc;
 }
 EXPORT_SYMBOL_GPL(of_remove_property);
@@ -1902,18 +1915,24 @@ int __of_update_property(struct device_node *np, struct property *newprop,
 int of_update_property(struct device_node *np, struct property *newprop)
 {
 	struct property *oldprop;
+	bool tracked;
+	int notify_rc = 0;
 	int rc;
 
 	if (!newprop->name)
 		return -EINVAL;
 
+	rc = rango_cp_topology_change_begin(&tracked);
+	if (rc)
+		return rc;
 	mutex_lock(&of_mutex);
 	rc = __of_update_property(np, newprop, &oldprop);
 	mutex_unlock(&of_mutex);
 
 	if (!rc)
-		of_property_notify(OF_RECONFIG_UPDATE_PROPERTY, np, newprop, oldprop);
+		notify_rc = of_property_notify(OF_RECONFIG_UPDATE_PROPERTY, np, newprop, oldprop);
 
+	rango_cp_topology_change_end(tracked, notify_rc != 0);
 	return rc;
 }
 

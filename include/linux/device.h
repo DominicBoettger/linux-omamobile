@@ -845,6 +845,7 @@ __create_dev_flag_accessors(offline, DEV_FLAG_OFFLINE);
  * @kref: Count repeated addition of the same link.
  * @rm_work: Work structure used for removing the link.
  * @supplier_preactivated: Supplier has been made active before consumer probe.
+ * @rango_teardown_tracked: Holds the Rango teardown scope through release work.
  */
 struct device_link {
 	struct device *supplier;
@@ -858,6 +859,7 @@ struct device_link {
 	struct kref kref;
 	struct work_struct rm_work;
 	bool supplier_preactivated; /* Owned by consumer probe. */
+	bool rango_teardown_tracked;
 };
 
 #define kobj_to_dev(__kobj)	container_of_const(__kobj, struct device, kobj)

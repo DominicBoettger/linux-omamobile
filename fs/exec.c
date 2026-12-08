@@ -23,6 +23,7 @@
  * formats.
  */
 
+#include <linux/rango-fd-watch.h>
 #include <linux/kernel_read_file.h>
 #include <linux/slab.h>
 #include <linux/file.h>
@@ -1159,6 +1160,8 @@ int begin_new_exec(struct linux_binprm * bprm)
 	 * Ensure all future errors are fatal.
 	 */
 	bprm->point_of_no_return = true;
+	/* A sibling can replace the group leader during de_thread(). */
+	rango_fd_watch_exec(me);
 
 	/* Make this the only thread in the thread group */
 	retval = de_thread(me);

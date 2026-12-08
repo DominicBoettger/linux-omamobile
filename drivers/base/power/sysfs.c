@@ -6,6 +6,7 @@
 #include <linux/export.h>
 #include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
+#include <linux/rango-reboot.h>
 #include <linux/atomic.h>
 #include <linux/jiffies.h>
 #include "power.h"
@@ -107,14 +108,24 @@ static ssize_t control_show(struct device *dev, struct device_attribute *attr,
 static ssize_t control_store(struct device * dev, struct device_attribute *attr,
 			     const char * buf, size_t n)
 {
+	bool automatic = sysfs_streq(buf, ctrl_auto);
+	bool tracked;
+	int ret;
+
+	if (!automatic && !sysfs_streq(buf, ctrl_on))
+		return -EINVAL;
+
+	ret = rango_cp_user_change_begin(dev, &tracked);
+	if (ret)
+		return ret;
+
 	device_lock(dev);
-	if (sysfs_streq(buf, ctrl_auto))
+	if (automatic)
 		pm_runtime_allow(dev);
-	else if (sysfs_streq(buf, ctrl_on))
-		pm_runtime_forbid(dev);
 	else
-		n = -EINVAL;
+		pm_runtime_forbid(dev);
 	device_unlock(dev);
+	rango_cp_user_change_end(tracked);
 	return n;
 }
 
@@ -192,6 +203,8 @@ static ssize_t autosuspend_delay_ms_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t n)
 {
 	long delay;
+	bool tracked;
+	int ret;
 
 	if (!dev->power.use_autosuspend)
 		return -EIO;
@@ -199,9 +212,14 @@ static ssize_t autosuspend_delay_ms_store(struct device *dev,
 	if (kstrtol(buf, 10, &delay) != 0 || delay != (int) delay)
 		return -EINVAL;
 
+	ret = rango_cp_user_change_begin(dev, &tracked);
+	if (ret)
+		return ret;
+
 	device_lock(dev);
 	pm_runtime_set_autosuspend_delay(dev, delay);
 	device_unlock(dev);
+	rango_cp_user_change_end(tracked);
 	return n;
 }
 

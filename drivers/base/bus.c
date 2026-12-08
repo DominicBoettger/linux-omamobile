@@ -19,6 +19,7 @@
 #include <linux/string.h>
 #include <linux/mutex.h>
 #include <linux/sysfs.h>
+#include <linux/rango-reboot.h>
 #include "base.h"
 #include "power/power.h"
 
@@ -237,12 +238,17 @@ static ssize_t unbind_store(struct device_driver *drv, const char *buf,
 {
 	const struct bus_type *bus = bus_get(drv->bus);
 	struct device *dev;
+	bool tracked;
 	int err = -ENODEV;
 
 	dev = bus_find_device_by_name(bus, NULL, buf);
 	if (dev && dev->driver == drv) {
-		device_driver_detach(dev);
-		err = count;
+		err = rango_cp_user_change_begin(dev, &tracked);
+		if (!err) {
+			device_driver_detach(dev);
+			rango_cp_user_change_end(tracked);
+			err = count;
+		}
 	}
 	put_device(dev);
 	bus_put(bus);

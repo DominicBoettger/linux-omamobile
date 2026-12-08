@@ -18,6 +18,7 @@
 #include <linux/interrupt.h>
 #include <linux/device.h>
 #include <linux/pm_runtime.h>
+#include <linux/rango-reboot.h>
 
 #include "../pci.h"
 #include "portdrv.h"
@@ -216,7 +217,11 @@ static void pcie_pme_work_fn(struct work_struct *work)
 	struct pcie_pme_service_data *data =
 			container_of(work, struct pcie_pme_service_data, work);
 	struct pci_dev *port = data->srv->port;
+	bool tracked;
 	u32 rtsta;
+
+	if (rango_cp_pcie_event_begin(&port->dev, &tracked))
+		return;
 
 	spin_lock_irq(&data->lock);
 
@@ -256,6 +261,7 @@ static void pcie_pme_work_fn(struct work_struct *work)
 		pcie_pme_interrupt_enable(port, true);
 
 	spin_unlock_irq(&data->lock);
+	rango_cp_pcie_event_end(tracked);
 }
 
 /**

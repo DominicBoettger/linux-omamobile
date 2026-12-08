@@ -19,6 +19,8 @@
 #include <linux/errno.h>
 #include <linux/aer.h>
 #include "portdrv.h"
+#include <linux/rango-reboot.h>
+
 #include "../pci.h"
 
 static pci_ers_result_t merge_result(enum pci_ers_result orig,
@@ -215,6 +217,10 @@ pci_ers_result_t pcie_do_recovery(struct pci_dev *dev,
 	struct pci_dev *bridge;
 	pci_ers_result_t status = PCI_ERS_RESULT_CAN_RECOVER;
 	struct pci_host_bridge *host = pci_find_host_bridge(dev->bus);
+	bool tracked;
+
+	if (rango_cp_pcie_event_begin(&dev->dev, &tracked))
+		return PCI_ERS_RESULT_DISCONNECT;
 
 	/*
 	 * If the error was detected by a Root Port, Downstream Port, RCEC,
@@ -281,7 +287,7 @@ pci_ers_result_t pcie_do_recovery(struct pci_dev *dev,
 	pci_walk_bridge(bridge, pci_pm_runtime_put, NULL);
 
 	pci_info(bridge, "device recovery successful\n");
-	return status;
+	goto out;
 
 failed:
 	pci_walk_bridge(bridge, pci_pm_runtime_put, NULL);
@@ -290,6 +296,8 @@ failed:
 
 	pci_info(bridge, "device recovery failed\n");
 
+out:
+	rango_cp_pcie_event_end(tracked);
 	return status;
 }
 EXPORT_SYMBOL_GPL(pcie_do_recovery);

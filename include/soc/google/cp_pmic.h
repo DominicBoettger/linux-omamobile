@@ -6,12 +6,15 @@
 #ifndef _SOC_GOOGLE_CP_PMIC_H
 #define _SOC_GOOGLE_CP_PMIC_H
 
+#include <linux/types.h>
+
 struct device;
 struct device_node;
 struct spmi_device;
 
 int pmic_get_otp(struct device *dev);
 void pmic_warm_reset_sequence(struct device *dev);
+int pmic_rango_warm_reset_checked(struct device *dev, u64 deadline_ns);
 struct device *pmic_get_device(struct device_node *node);
 struct spmi_device *pmic_get_spmi_device(struct device_node *node);
 

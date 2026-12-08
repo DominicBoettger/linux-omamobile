@@ -8,6 +8,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/rango-reboot.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/syscore_ops.h>
@@ -109,6 +110,7 @@ irqreturn_t google_wdt_isr(int irq, void *data)
 	struct google_wdt *wdt = data;
 	u32 interrupt;
 
+	rango_cp_stop_watchdog_bark();
 	spin_lock(&wdt->lock);
 
 	wdt->write(wdt, wdt->key_unlock, GOOGLE_WDT_WDT_KEY);

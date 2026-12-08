@@ -78,6 +78,8 @@ void dw_handle_msi_irq(struct dw_pcie_rp *pp)
 		unsigned long status, pos;
 
 		status = dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS + reg_off);
+		if (i == 0)
+			status &= ~READ_ONCE(pp->stop_msi_bank0);
 		if (!status)
 			continue;
 
@@ -139,6 +141,9 @@ static void dw_pci_bottom_unmask(struct irq_data *d)
 	ctrl = d->hwirq / MAX_MSI_IRQS_PER_CTRL;
 	res = ctrl * MSI_REG_CTRL_BLOCK_SIZE;
 	bit = d->hwirq % MAX_MSI_IRQS_PER_CTRL;
+
+	if (ctrl == 0 && (pp->stop_msi_bank0 & BIT(bit)))
+		return;
 
 	pp->irq_mask[ctrl] &= ~BIT(bit);
 	dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK + res, pp->irq_mask[ctrl]);
@@ -576,6 +581,7 @@ int dw_pcie_host_init(struct dw_pcie_rp *pp)
 	int ret;
 
 	raw_spin_lock_init(&pp->lock);
+	pp->stop_msi_bank0 = 0;
 
 	bridge = devm_pci_alloc_host_bridge(dev, 0);
 	if (!bridge)

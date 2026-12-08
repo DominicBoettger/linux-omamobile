@@ -15,6 +15,7 @@
 #include <linux/errno.h>
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
+#include <linux/rango-reboot.h>
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/aer.h>
@@ -718,6 +719,8 @@ static int pcie_portdrv_probe(struct pci_dev *dev,
 		pm_runtime_mark_last_busy(&dev->dev);
 		pm_runtime_put_autosuspend(&dev->dev);
 		pm_runtime_allow(&dev->dev);
+	} else {
+		rango_rpm_pci_probe(&dev->dev, RANGO_PCI_REF_RETAINED);
 	}
 
 	return 0;

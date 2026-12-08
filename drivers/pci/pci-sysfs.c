@@ -27,6 +27,7 @@
 #include <linux/slab.h>
 #include <linux/vgaarb.h>
 #include <linux/pm_runtime.h>
+#include <linux/rango-reboot.h>
 #include <linux/msi.h>
 #include <linux/of.h>
 #include <linux/aperture.h>
@@ -469,10 +470,18 @@ static ssize_t rescan_store(const struct bus_type *bus, const char *buf, size_t 
 		return -EINVAL;
 
 	if (val) {
+		bool tracked;
+		int ret;
+
+		ret = rango_cp_user_change_begin(NULL, &tracked);
+		if (ret)
+			return ret;
+
 		pci_lock_rescan_remove();
 		while ((b = pci_find_next_bus(b)) != NULL)
 			pci_rescan_bus(b);
 		pci_unlock_rescan_remove();
+		rango_cp_user_change_end(tracked);
 	}
 	return count;
 }
@@ -503,9 +512,17 @@ static ssize_t dev_rescan_store(struct device *dev,
 		return -EINVAL;
 
 	if (val) {
+		bool tracked;
+		int ret;
+
+		ret = rango_cp_user_change_begin(dev, &tracked);
+		if (ret)
+			return ret;
+
 		pci_lock_rescan_remove();
 		pci_rescan_bus(pdev->bus);
 		pci_unlock_rescan_remove();
+		rango_cp_user_change_end(tracked);
 	}
 	return count;
 }
@@ -520,8 +537,18 @@ static ssize_t remove_store(struct device *dev, struct device_attribute *attr,
 	if (kstrtoul(buf, 0, &val) < 0)
 		return -EINVAL;
 
-	if (val && device_remove_file_self(dev, attr))
-		pci_stop_and_remove_bus_device_locked(to_pci_dev(dev));
+	if (val) {
+		bool tracked;
+		int ret;
+
+		ret = rango_cp_user_change_begin(dev, &tracked);
+		if (ret)
+			return ret;
+
+		if (device_remove_file_self(dev, attr))
+			pci_stop_and_remove_bus_device_locked(to_pci_dev(dev));
+		rango_cp_user_change_end(tracked);
+	}
 	return count;
 }
 static DEVICE_ATTR_IGNORE_LOCKDEP(remove, 0220, NULL,
@@ -538,12 +565,20 @@ static ssize_t bus_rescan_store(struct device *dev,
 		return -EINVAL;
 
 	if (val) {
+		bool tracked;
+		int ret;
+
+		ret = rango_cp_user_change_begin(dev, &tracked);
+		if (ret)
+			return ret;
+
 		pci_lock_rescan_remove();
 		if (!pci_is_root_bus(bus) && list_empty(&bus->devices))
 			pci_rescan_bus_bridge_resize(bus->self);
 		else
 			pci_rescan_bus(bus);
 		pci_unlock_rescan_remove();
+		rango_cp_user_change_end(tracked);
 	}
 	return count;
 }
@@ -564,8 +599,15 @@ static ssize_t reset_subordinate_store(struct device *dev,
 		return -EINVAL;
 
 	if (val) {
-		int ret = pci_try_reset_bridge(pdev);
+		bool tracked;
+		int ret;
 
+		ret = rango_cp_user_change_begin(dev, &tracked);
+		if (ret)
+			return ret;
+
+		ret = pci_try_reset_bridge(pdev);
+		rango_cp_user_change_end(tracked);
 		if (ret)
 			return ret;
 	}
@@ -581,14 +623,21 @@ static ssize_t d3cold_allowed_store(struct device *dev,
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	unsigned long val;
+	bool tracked;
+	int ret;
 
 	if (kstrtoul(buf, 0, &val) < 0)
 		return -EINVAL;
+
+	ret = rango_cp_user_change_begin(dev, &tracked);
+	if (ret)
+		return ret;
 
 	pdev->d3cold_allowed = !!val;
 	pci_bridge_d3_update(pdev);
 
 	pm_runtime_resume(dev);
+	rango_cp_user_change_end(tracked);
 
 	return count;
 }
@@ -712,6 +761,8 @@ static ssize_t pci_read_config(struct file *filp, struct kobject *kobj,
 	unsigned int size = 64;
 	loff_t init_off = off;
 	u8 *data = (u8 *) buf;
+	bool tracked;
+	int ret;
 
 	/* Several chips lock up trying to read undefined config space */
 	if (file_ns_capable(filp, &init_user_ns, CAP_SYS_ADMIN))
@@ -727,6 +778,10 @@ static ssize_t pci_read_config(struct file *filp, struct kobject *kobj,
 	} else {
 		size = count;
 	}
+
+	ret = rango_cp_user_change_begin(&dev->dev, &tracked);
+	if (ret)
+		return ret;
 
 	pci_config_pm_runtime_get(dev);
 
@@ -775,6 +830,7 @@ static ssize_t pci_read_config(struct file *filp, struct kobject *kobj,
 	}
 
 	pci_config_pm_runtime_put(dev);
+	rango_cp_user_change_end(tracked);
 
 	return count;
 }
@@ -787,9 +843,14 @@ static ssize_t pci_write_config(struct file *filp, struct kobject *kobj,
 	unsigned int size = count;
 	loff_t init_off = off;
 	u8 *data = (u8 *) buf;
+	bool tracked;
 	int ret;
 
 	ret = security_locked_down(LOCKDOWN_PCI_ACCESS);
+	if (ret)
+		return ret;
+
+	ret = rango_cp_user_change_begin(&dev->dev, &tracked);
 	if (ret)
 		return ret;
 
@@ -800,8 +861,10 @@ static ssize_t pci_write_config(struct file *filp, struct kobject *kobj,
 		add_taint(TAINT_USER, LOCKDEP_STILL_OK);
 	}
 
-	if (off >= dev->cfg_size)
+	if (off >= dev->cfg_size) {
+		rango_cp_user_change_end(tracked);
 		return 0;
+	}
 	if (off + count > dev->cfg_size) {
 		size = dev->cfg_size - off;
 		count = size;
@@ -845,6 +908,7 @@ static ssize_t pci_write_config(struct file *filp, struct kobject *kobj,
 		pci_user_write_config_byte(dev, off, data[off - init_off]);
 
 	pci_config_pm_runtime_put(dev);
+	rango_cp_user_change_end(tracked);
 
 	return count;
 }
@@ -1500,13 +1564,21 @@ static ssize_t pci_read_rom(struct file *filp, struct kobject *kobj,
 	struct pci_dev *pdev = to_pci_dev(kobj_to_dev(kobj));
 	void __iomem *rom;
 	size_t size;
+	bool tracked;
+	ssize_t ret;
 
 	if (!pdev->rom_attr_enabled)
 		return -EINVAL;
 
+	ret = rango_cp_user_change_begin(&pdev->dev, &tracked);
+	if (ret)
+		return ret;
+
 	rom = pci_map_rom(pdev, &size);	/* size starts out as PCI window size */
-	if (!rom || !size)
-		return -EIO;
+	if (!rom || !size) {
+		ret = -EIO;
+		goto out;
+	}
 
 	if (off >= size)
 		count = 0;
@@ -1518,7 +1590,10 @@ static ssize_t pci_read_rom(struct file *filp, struct kobject *kobj,
 	}
 	pci_unmap_rom(pdev, rom);
 
-	return count;
+	ret = count;
+out:
+	rango_cp_user_change_end(tracked);
+	return ret;
 }
 static const BIN_ATTR(rom, 0600, pci_read_rom, pci_write_rom, 0);
 
@@ -1558,6 +1633,7 @@ static ssize_t reset_store(struct device *dev, struct device_attribute *attr,
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	unsigned long val;
+	bool tracked;
 	ssize_t result;
 
 	if (kstrtoul(buf, 0, &val) < 0)
@@ -1566,9 +1642,14 @@ static ssize_t reset_store(struct device *dev, struct device_attribute *attr,
 	if (val != 1)
 		return -EINVAL;
 
+	result = rango_cp_user_change_begin(dev, &tracked);
+	if (result)
+		return result;
+
 	pm_runtime_get_sync(dev);
 	result = pci_reset_function(pdev);
 	pm_runtime_put(dev);
+	rango_cp_user_change_end(tracked);
 	if (result < 0)
 		return result;
 

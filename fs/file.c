@@ -7,6 +7,7 @@
  *  Manage the dynamic fd arrays in the process files_struct.
  */
 
+#include <linux/rango-fd-watch.h>
 #include <linux/syscalls.h>
 #include <linux/export.h>
 #include <linux/fs.h>
@@ -471,6 +472,157 @@ struct files_struct *dup_fd(struct files_struct *oldf, struct fd_range *punch_ho
 	return newf;
 }
 
+/*
+ * One in-kernel Rango stop observer. It borrows identities, never file
+ * references. The caller pins the task and serializes arm with the
+ * actual fd slot. VFS paths only record exact detach or owner changes.
+ */
+static DEFINE_SPINLOCK(rango_fd_watch_lock);
+static struct {
+	struct task_struct *task;
+	struct signal_struct *owner_signal;
+	struct files_struct *files;
+	struct file *file;
+	unsigned int fd;
+	u64 generation;
+	struct rango_fd_watch_sample sample;
+} rango_fd_watch;
+
+int rango_fd_watch_arm(struct task_struct *task, struct files_struct *files,
+		       unsigned int fd, struct file *file, u64 generation)
+{
+	unsigned long flags;
+	int ret = 0;
+
+	if (!task || !files || !file || !generation)
+		return -EINVAL;
+	lockdep_assert_held(&task->alloc_lock);
+	lockdep_assert_held(&files->file_lock);
+
+	spin_lock_irqsave(&rango_fd_watch_lock, flags);
+	if (rango_fd_watch.files) {
+		ret = -EBUSY;
+	} else if (task->files != files || files_lookup_fd_locked(files, fd) != file) {
+		ret = -ESTALE;
+	} else {
+		rango_fd_watch.task = task;
+		rango_fd_watch.owner_signal = task->signal;
+		rango_fd_watch.file = file;
+		rango_fd_watch.fd = fd;
+		rango_fd_watch.generation = generation;
+		rango_fd_watch.sample = (struct rango_fd_watch_sample) {};
+		WRITE_ONCE(rango_fd_watch.files, files);
+	}
+	spin_unlock_irqrestore(&rango_fd_watch_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rango_fd_watch_arm);
+
+/* With rango_fd_watch_lock held. */
+static bool rango_fd_watch_matches(struct files_struct *files, unsigned int fd,
+				   struct file *file, u64 generation)
+{
+	return files && file && generation && rango_fd_watch.files == files &&
+	       rango_fd_watch.fd == fd && rango_fd_watch.file == file &&
+	       rango_fd_watch.generation == generation;
+}
+
+int rango_fd_watch_sample(struct files_struct *files, unsigned int fd,
+			  struct file *file, u64 generation,
+			  struct rango_fd_watch_sample *sample)
+{
+	unsigned long flags;
+	int ret = -ESTALE;
+
+	if (!sample)
+		return -EINVAL;
+	*sample = (struct rango_fd_watch_sample) {};
+	spin_lock_irqsave(&rango_fd_watch_lock, flags);
+	if (rango_fd_watch_matches(files, fd, file, generation)) {
+		*sample = rango_fd_watch.sample;
+		ret = 0;
+	}
+	spin_unlock_irqrestore(&rango_fd_watch_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rango_fd_watch_sample);
+
+static void rango_fd_watch_clear(void)
+{
+	WRITE_ONCE(rango_fd_watch.files, NULL);
+	rango_fd_watch.task = NULL;
+	rango_fd_watch.owner_signal = NULL;
+	rango_fd_watch.file = NULL;
+	rango_fd_watch.generation = 0;
+}
+
+void rango_fd_watch_disarm(struct files_struct *files, unsigned int fd,
+			   struct file *file, u64 generation)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&rango_fd_watch_lock, flags);
+	if (rango_fd_watch_matches(files, fd, file, generation))
+		rango_fd_watch_clear();
+	spin_unlock_irqrestore(&rango_fd_watch_lock, flags);
+}
+EXPORT_SYMBOL_GPL(rango_fd_watch_disarm);
+
+void rango_fd_watch_disarm_generation(u64 generation)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&rango_fd_watch_lock, flags);
+	if (generation && generation == rango_fd_watch.generation)
+		rango_fd_watch_clear();
+	spin_unlock_irqrestore(&rango_fd_watch_lock, flags);
+}
+
+/* Called under file_lock, or when freeing the last reference to the table. */
+static void rango_fd_watch_detach(struct files_struct *files, unsigned int fd,
+				 struct file *file)
+{
+	unsigned long flags;
+
+	if (READ_ONCE(rango_fd_watch.files) != files)
+		return;
+	spin_lock_irqsave(&rango_fd_watch_lock, flags);
+	if (rango_fd_watch.files == files && rango_fd_watch.fd == fd &&
+	    rango_fd_watch.file == file && !rango_fd_watch.sample.detached) {
+		/* A foreign CLONE_FILES sharer cannot close on behalf of rfsd. */
+		if (rango_fd_watch.owner_signal != current->signal)
+			rango_fd_watch.sample.owner_changed = true;
+		rango_fd_watch.sample.detached_ns = ktime_get_boottime_ns();
+		rango_fd_watch.sample.detached = true;
+	}
+	spin_unlock_irqrestore(&rango_fd_watch_lock, flags);
+}
+
+void rango_fd_watch_owner_change(struct task_struct *tsk, struct files_struct *old)
+{
+	unsigned long flags;
+
+	lockdep_assert_held(&tsk->alloc_lock);
+	if (!old || READ_ONCE(rango_fd_watch.files) != old)
+		return;
+	spin_lock_irqsave(&rango_fd_watch_lock, flags);
+	if (rango_fd_watch.files == old && rango_fd_watch.task == tsk)
+		rango_fd_watch.sample.owner_changed = true;
+	spin_unlock_irqrestore(&rango_fd_watch_lock, flags);
+}
+
+void rango_fd_watch_exec(struct task_struct *tsk)
+{
+	unsigned long flags;
+
+	if (!READ_ONCE(rango_fd_watch.files))
+		return;
+	spin_lock_irqsave(&rango_fd_watch_lock, flags);
+	if (rango_fd_watch.owner_signal == tsk->signal)
+		rango_fd_watch.sample.owner_changed = true;
+	spin_unlock_irqrestore(&rango_fd_watch_lock, flags);
+}
+
 static struct fdtable *close_files(struct files_struct * files)
 {
 	/*
@@ -491,6 +643,7 @@ static struct fdtable *close_files(struct files_struct * files)
 			if (set & 1) {
 				struct file *file = fdt->fd[i];
 				if (file) {
+					rango_fd_watch_detach(files, i, file);
 					filp_close(file, files);
 					cond_resched();
 				}
@@ -521,6 +674,9 @@ void exit_files(struct task_struct *tsk)
 
 	if (files) {
 		task_lock(tsk);
+		/* Normal owner exit can be the expected final close after OFF. */
+		if (!(READ_ONCE(tsk->flags) & PF_EXITING))
+			rango_fd_watch_owner_change(tsk, files);
 		tsk->files = NULL;
 		task_unlock(tsk);
 		put_files_struct(files);
@@ -724,6 +880,7 @@ struct file *file_close_fd_locked(struct files_struct *files, unsigned fd)
 	fd = array_index_nospec(fd, fdt->max_fds);
 	file = rcu_dereference_raw(fdt->fd[fd]);
 	if (file) {
+		rango_fd_watch_detach(files, fd, file);
 		rcu_assign_pointer(fdt->fd[fd], NULL);
 		__put_unused_fd(files, fd);
 	}
@@ -859,6 +1016,7 @@ SYSCALL_DEFINE3(close_range, unsigned int, fd, unsigned int, max_fd,
 		 * the new file descriptor table and drop the old one.
 		 */
 		task_lock(me);
+		rango_fd_watch_owner_change(me, fds);
 		me->files = cur_fds;
 		task_unlock(me);
 		put_files_struct(fds);
@@ -911,6 +1069,7 @@ void do_close_on_exec(struct files_struct *files)
 			file = fdt->fd[fd];
 			if (!file)
 				continue;
+			rango_fd_watch_detach(files, fd, file);
 			rcu_assign_pointer(fdt->fd[fd], NULL);
 			__put_unused_fd(files, fd);
 			spin_unlock(&files->file_lock);
@@ -1328,6 +1487,8 @@ __releases(&files->file_lock)
 	if (!tofree && fd_is_open(fd, fdt))
 		goto Ebusy;
 	get_file(file);
+	if (tofree != file)
+		rango_fd_watch_detach(files, fd, tofree);
 	rcu_assign_pointer(fdt->fd[fd], file);
 	__set_open_fd(fd, fdt, flags & O_CLOEXEC);
 	spin_unlock(&files->file_lock);

@@ -9,6 +9,45 @@
 #include <linux/errno.h>
 #include <linux/types.h>
 
+struct device;
+struct pci_dev;
+
+struct device_driver;
+struct module;
+
+#define RANGO_PCIE_MAX_RPM_DEVICES	16
+
+enum rango_pcie_rpm_action {
+	RANGO_PCIE_RPM_CAPTURE,
+	RANGO_PCIE_RPM_SEAL,
+	RANGO_PCIE_RPM_RECHECK,
+	RANGO_PCIE_RPM_PREFLIGHT,
+	RANGO_PCIE_RPM_ACCOUNT_PREFLIGHT,
+	RANGO_PCIE_RPM_ACCOUNT_SEAL,
+	RANGO_PCIE_RPM_ACCOUNT_RECHECK,
+	RANGO_PCIE_RPM_ACCOUNT_RELINK_DOWN,
+	RANGO_PCIE_RPM_ACCOUNT_CONTAIN_DOWN,
+	RANGO_PCIE_RPM_ACCOUNT_CONTAIN_RECHECK,
+};
+
+/* Caller owns the initialized snapshot and the binding fence. */
+struct rango_pcie_rpm_topology {
+	struct device *devs[RANGO_PCIE_MAX_RPM_DEVICES];
+	const struct device_driver *drivers[RANGO_PCIE_MAX_RPM_DEVICES];
+	struct module *owners[RANGO_PCIE_MAX_RPM_DEVICES];
+	unsigned int count;
+	unsigned int pm_blocker_index;
+	int pm_blocker_usage;
+	int pm_blocker_children;
+	bool pm_blocker_sampled;
+	bool pm_blocker_pci_probe_ref;
+	bool pm_blocker_forbid_ref;
+	bool accounted_preflight;
+	bool accounted_sealed;
+	u16 sealed_active_mask;
+	u8 expected_refs[RANGO_PCIE_MAX_RPM_DEVICES];
+};
+
 #define GPCIE_NUM_LINK_SPEEDS	4
 
 enum google_pcie_callback_type {
@@ -48,6 +87,21 @@ typedef void (*google_pcie_callback_func)(enum google_pcie_callback_type type,
 
 int google_pcie_rc_poweron(int num);
 int google_pcie_rc_poweroff(int num);
+int google_pcie_rango_poweroff_bound(struct device *dev, u64 deadline_ns);
+int google_pcie_rango_relink_poweroff(struct device *dev, struct pci_dev *ep,
+				     bool crash_reset, u64 deadline_ns);
+int google_pcie_rango_relink_poweron(struct device *dev, struct pci_dev *ep,
+				     bool boot_rom, u64 msi_addr, u64 deadline_ns);
+int google_pcie_rango_get_stop_devices(struct pci_dev **endpoint, struct device **provider);
+int google_pcie_rango_stop_gate(struct device *dev, bool freeze);
+int google_pcie_rango_check_isolated(struct device *dev);
+int google_pcie_rango_rpm_topology(struct device *provider, struct pci_dev *ep,
+				   struct rango_pcie_rpm_topology *topology,
+				   enum rango_pcie_rpm_action action, u64 deadline_ns);
+void google_pcie_rango_rpm_put(struct rango_pcie_rpm_topology *topology);
+
+int google_pcie_rango_mask_msi(struct device *dev, struct pci_dev *ep, u64 deadline_ns,
+				u32 *target, u32 *readback);
 void google_pcie_rc_prepare_for_forced_poweroff(int num);
 int google_pcie_poweron_withspeed(int num, unsigned int speed);
 int google_pcie_set_msi_ctrl_addr(int num, u64 msi_ctrl_addr);
@@ -74,6 +128,56 @@ static inline int google_pcie_rc_poweron(int num)
 }
 
 static inline int google_pcie_rc_poweroff(int num)
+{
+	return -ENODEV;
+}
+
+static inline int google_pcie_rango_stop_gate(struct device *dev, bool freeze)
+{
+	return -ENODEV;
+}
+
+static inline int google_pcie_rango_check_isolated(struct device *dev)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int google_pcie_rango_poweroff_bound(struct device *dev, u64 deadline_ns)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int google_pcie_rango_relink_poweroff(struct device *dev, struct pci_dev *ep,
+						    bool crash_reset, u64 deadline_ns)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int google_pcie_rango_relink_poweron(struct device *dev, struct pci_dev *ep,
+						   bool boot_rom, u64 msi_addr, u64 deadline_ns)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int google_pcie_rango_get_stop_devices(struct pci_dev **endpoint,
+						     struct device **provider)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int google_pcie_rango_rpm_topology(struct device *provider, struct pci_dev *ep,
+						 struct rango_pcie_rpm_topology *topology,
+						 enum rango_pcie_rpm_action action, u64 deadline_ns)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void google_pcie_rango_rpm_put(struct rango_pcie_rpm_topology *topology)
+{
+}
+
+static inline int google_pcie_rango_mask_msi(struct device *dev, struct pci_dev *ep,
+						u64 deadline_ns, u32 *target, u32 *readback)
 {
 	return -ENODEV;
 }

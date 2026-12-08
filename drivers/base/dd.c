@@ -28,6 +28,7 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/pinctrl/devinfo.h>
+#include <linux/rango-reboot.h>
 #include <linux/slab.h>
 
 #include "base.h"
@@ -542,7 +543,12 @@ static void driver_sysfs_remove(struct device *dev)
  */
 int device_bind_driver(struct device *dev)
 {
+	bool rango_tracked;
 	int ret;
+
+	ret = rango_modem_probe_begin(dev, true, &rango_tracked);
+	if (ret)
+		return ret;
 
 	ret = driver_sysfs_add(dev);
 	if (!ret) {
@@ -551,6 +557,7 @@ int device_bind_driver(struct device *dev)
 	}
 	else
 		bus_notify(dev, BUS_NOTIFY_DRIVER_NOT_BOUND);
+	rango_modem_probe_end(rango_tracked);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(device_bind_driver);
@@ -826,6 +833,7 @@ EXPORT_SYMBOL_GPL(wait_for_device_probe);
 
 static int __driver_probe_device(const struct device_driver *drv, struct device *dev)
 {
+	bool rango_tracked;
 	int ret = 0;
 
 	if (dev->p->dead || !device_is_registered(dev))
@@ -857,6 +865,10 @@ static int __driver_probe_device(const struct device_driver *drv, struct device 
 	dev_dbg(dev, "bus: '%s': %s: matched device with driver %s\n",
 		drv->bus->name, __func__, drv->name);
 
+	ret = rango_modem_probe_begin(dev, true, &rango_tracked);
+	if (ret)
+		return ret;
+
 	pm_runtime_get_suppliers(dev);
 	if (dev->parent)
 		pm_runtime_get_sync(dev->parent);
@@ -872,6 +884,7 @@ static int __driver_probe_device(const struct device_driver *drv, struct device 
 		pm_runtime_put(dev->parent);
 
 	pm_runtime_put_suppliers(dev);
+	rango_modem_probe_end(rango_tracked);
 	return ret;
 }
 
@@ -1032,6 +1045,7 @@ static int __device_attach_driver(struct device_driver *drv, void *_data)
 static void __device_attach_async_helper(void *_dev, async_cookie_t cookie)
 {
 	struct device *dev = _dev;
+	bool rango_tracked;
 	struct device_attach_data data = {
 		.dev		= dev,
 		.check_async	= true,
@@ -1049,6 +1063,9 @@ static void __device_attach_async_helper(void *_dev, async_cookie_t cookie)
 	if (dev->p->dead || dev->driver)
 		goto out_unlock;
 
+	if (rango_modem_probe_begin(dev, false, &rango_tracked))
+		goto out_unlock;
+
 	if (dev->parent)
 		pm_runtime_get_sync(dev->parent);
 
@@ -1059,6 +1076,7 @@ static void __device_attach_async_helper(void *_dev, async_cookie_t cookie)
 
 	if (dev->parent)
 		pm_runtime_put(dev->parent);
+	rango_modem_probe_end(rango_tracked);
 out_unlock:
 	device_unlock(dev);
 
@@ -1069,15 +1087,20 @@ static int __device_attach(struct device *dev, bool allow_async)
 {
 	int ret = 0;
 	bool async = false;
+	bool rango_tracked;
 
 	device_lock(dev);
-	if (dev->p->dead) {
+	if (dev->p->dead)
 		goto out_unlock;
-	} else if (dev->driver) {
-		if (device_is_bound(dev)) {
-			ret = 1;
-			goto out_unlock;
-		}
+	if (dev->driver && device_is_bound(dev)) {
+		ret = 1;
+		goto out_unlock;
+	}
+	ret = rango_modem_probe_begin(dev, false, &rango_tracked);
+	if (ret)
+		goto out_unlock;
+
+	if (dev->driver) {
 		ret = device_bind_driver(dev);
 		if (ret == 0)
 			ret = 1;
@@ -1115,6 +1138,7 @@ static int __device_attach(struct device *dev, bool allow_async)
 		if (dev->parent)
 			pm_runtime_put(dev->parent);
 	}
+	rango_modem_probe_end(rango_tracked);
 out_unlock:
 	device_unlock(dev);
 	if (async)
@@ -1366,12 +1390,15 @@ void device_release_driver_internal(struct device *dev,
 				    const struct device_driver *drv,
 				    struct device *parent)
 {
+	bool tracked = rango_cp_teardown_begin(dev);
+
 	__device_driver_lock(dev, parent);
 
 	if (!drv || drv == dev->driver)
 		__device_release_driver(dev, parent);
 
 	__device_driver_unlock(dev, parent);
+	rango_cp_teardown_end(tracked);
 }
 
 /**

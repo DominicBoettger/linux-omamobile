@@ -7,12 +7,15 @@
 #include <linux/device.h>
 #include <linux/device/driver.h>
 #include <linux/err.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/regmap.h>
 #include <linux/s5910.h>
 #include <linux/slab.h>
 #include <linux/spmi.h>
+
+#include "rango-s5910-stop.h"
 
 #define S5910_REG_DCXO_LPM_MODE		0x020e
 #define S5910_SEQ_CELLS_PER_STEP	3
@@ -156,6 +159,95 @@ static int s5910_run_sequence(struct device *dev, const char *name,
 
 	return 0;
 }
+
+/*
+ * CP4A Rango DT shutdown steps. The timing and full-byte comparisons are
+ * Stock-derived. This path makes one checked attempt at each step.
+ */
+static const struct s5910_seq_step rango_off_steps[] = {
+	{    0, 0x0215, 0x0f },
+	{ 1000, 0x020e, 0x04 },
+	{    0, 0x0240, 0x10 },
+};
+
+static int s5910_rango_run_off(struct s5910_info *info, u64 deadline_ns,
+			      struct s5910_stop_result *result)
+{
+	const struct s5910_seq *seq = &info->off_seq;
+	unsigned int i, readback;
+	u64 now;
+	int ret;
+
+	if (seq->count != ARRAY_SIZE(rango_off_steps))
+		return -EINVAL;
+	for (i = 0; i < seq->count; i++) {
+		const struct s5910_seq_step *step = &seq->steps[i];
+		const struct s5910_seq_step *expected = &rango_off_steps[i];
+
+		if (step->delay_ms != expected->delay_ms ||
+		    step->reg != expected->reg || step->val != expected->val)
+			return -EINVAL;
+	}
+	now = ktime_get_boottime_ns();
+	if (deadline_ns <= now || deadline_ns - now <= NSEC_PER_SEC)
+		return -ETIMEDOUT;
+
+	for (i = 0; i < seq->count; i++) {
+		const struct s5910_seq_step *step = &seq->steps[i];
+
+		now = ktime_get_boottime_ns();
+		if (deadline_ns <= now ||
+		    deadline_ns - now <= (u64)step->delay_ms * NSEC_PER_MSEC)
+			return -ETIMEDOUT;
+		if (step->delay_ms)
+			msleep(step->delay_ms);
+		if (ktime_get_boottime_ns() >= deadline_ns)
+			return -ETIMEDOUT;
+		ret = regmap_write(info->regmap, step->reg, step->val);
+		if (ret)
+			return ret;
+		result->written |= BIT(i);
+		if (ktime_get_boottime_ns() >= deadline_ns)
+			return -ETIMEDOUT;
+		ret = regmap_read(info->regmap, step->reg, &readback);
+		if (ret)
+			return ret;
+		if (readback != step->val)
+			return -EIO;
+		result->verified |= BIT(i);
+	}
+	return ktime_get_boottime_ns() < deadline_ns ? 0 : -ETIMEDOUT;
+}
+
+static struct spmi_driver s5910_driver;
+
+/*
+ * The caller pins the device and excludes CPIF clock-on producers until
+ * stop admission is consumed. The device lock excludes S5910 unbind
+ * only during this call.
+ */
+int s5910_rango_shutdown_checked(struct device *dev, u64 deadline_ns,
+				struct s5910_stop_result *result)
+{
+	struct s5910_info *info;
+	int ret = -ENODEV;
+
+	if (!result)
+		return -EINVAL;
+	*result = (struct s5910_stop_result) {};
+	if (!dev || !of_machine_is_compatible("google,lga-rango"))
+		return -ENODEV;
+	if (!device_trylock(dev))
+		return -EAGAIN;
+	if (dev->driver == &s5910_driver.driver) {
+		info = dev_get_drvdata(dev);
+		if (info && info->regmap)
+			ret = s5910_rango_run_off(info, deadline_ns, result);
+	}
+	device_unlock(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(s5910_rango_shutdown_checked);
 
 int s5910_shutdown_sequence(struct device *dev)
 {

@@ -13,5 +13,5 @@ obj-$(CONFIG_SPMI_SMARTDV)	+= spmi-smartdv.o
 
 # reboot(2) needs the Rango preparation routine built into the kernel.
 ifeq ($(CONFIG_SPMI_SMARTDV),y)
-obj-y				+= spmi-max77779-reboot.o
+obj-y				+= spmi-max77779-reboot.o rango-cp-stop.o
 endif

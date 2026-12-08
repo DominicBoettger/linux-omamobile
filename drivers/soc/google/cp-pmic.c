@@ -7,6 +7,7 @@
 #include <linux/device.h>
 #include <linux/device/driver.h>
 #include <linux/err.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/regmap.h>
@@ -119,7 +120,19 @@ static const struct attribute_group cp_pmic_attr_group = {
 	.attrs = cp_pmic_attrs,
 };
 
-void pmic_warm_reset_sequence(struct device *dev)
+static struct spmi_driver cp_pmic_driver;
+
+static bool cp_pmic_reset_has_time(u64 deadline_ns, u64 allowance_ns)
+{
+	u64 now;
+
+	if (!deadline_ns)
+		return true;
+	now = ktime_get_boottime_ns();
+	return deadline_ns > now && deadline_ns - now > allowance_ns;
+}
+
+static int cp_pmic_warm_reset(struct device *dev, u64 deadline_ns)
 {
 	struct cp_pmic_info *info = dev ? dev_get_drvdata(dev) : NULL;
 	size_t i;
@@ -127,34 +140,66 @@ void pmic_warm_reset_sequence(struct device *dev)
 	if (!info || !info->regmap) {
 		if (dev)
 			dev_err(dev, "CP PMIC state not available\n");
-		return;
+		return -ENODEV;
 	}
+	if (deadline_ns && (!info->warm_reset_seq || !info->warm_reset_count))
+		return -ENODATA;
 
 	for (i = 0; i < info->warm_reset_count; i++) {
 		const struct cp_pmic_reg_entry *entry = &info->warm_reset_seq[i];
+		const int attempts = deadline_ns ? 1 : CP_PMIC_RETRY_COUNT;
+		const u64 delay_ns = (u64)entry->delay_ms * NSEC_PER_MSEC;
 		int retry;
 		int ret = -EIO;
 
-		for (retry = 0; retry < CP_PMIC_RETRY_COUNT; retry++) {
+		if (!cp_pmic_reset_has_time(deadline_ns, delay_ns))
+			return -ETIMEDOUT;
+		for (retry = 0; retry < attempts; retry++) {
 			ret = regmap_write(info->regmap, entry->reg, entry->val);
 			if (!ret)
 				break;
-			fsleep(2000);
+			if (!deadline_ns)
+				fsleep(2000);
 		}
 
 		if (ret) {
 			dev_err(dev, "warm reset write %#x=%#x failed: %d\n",
 				entry->reg, entry->val, ret);
-			return;
+			return ret;
 		}
 
+		if (!cp_pmic_reset_has_time(deadline_ns, delay_ns))
+			return -ETIMEDOUT;
 		if (entry->delay_ms)
 			msleep(entry->delay_ms);
 	}
 
+	if (!cp_pmic_reset_has_time(deadline_ns, 0))
+		return -ETIMEDOUT;
 	dev_info(dev, "CP PMIC warm reset sequence completed\n");
+	return 0;
+}
+
+void pmic_warm_reset_sequence(struct device *dev)
+{
+	cp_pmic_warm_reset(dev, 0);
 }
 EXPORT_SYMBOL_GPL(pmic_warm_reset_sequence);
+
+int pmic_rango_warm_reset_checked(struct device *dev, u64 deadline_ns)
+{
+	int ret = -ENODEV;
+
+	if (!dev || !deadline_ns || !of_machine_is_compatible("google,lga-rango"))
+		return -EINVAL;
+	if (!device_trylock(dev))
+		return -EAGAIN;
+	if (device_is_registered(dev) && dev->driver == &cp_pmic_driver.driver)
+		ret = cp_pmic_warm_reset(dev, deadline_ns);
+	device_unlock(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pmic_rango_warm_reset_checked);
 
 int pmic_get_otp(struct device *dev)
 {

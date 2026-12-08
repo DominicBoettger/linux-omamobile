@@ -9,6 +9,7 @@
  */
 
 #include <linux/acpi.h>
+#include <linux/cleanup.h>
 #include <linux/kernel.h>
 #include <linux/delay.h>
 #include <linux/dmi.h>
@@ -35,6 +36,7 @@
 #include <linux/aer.h>
 #include <linux/bitfield.h>
 #include <linux/suspend.h>
+#include <linux/rango-reboot.h>
 #include "pci.h"
 
 DEFINE_MUTEX(pci_slot_mutex);
@@ -2256,6 +2258,27 @@ int __weak pcibios_set_pcie_reset_state(struct pci_dev *dev,
 	return -EINVAL;
 }
 
+struct rango_pci_reset_guard {
+	bool tracked;
+	int error;
+};
+
+/*
+ * A nested reset keeps the whole outer save, reset and restore sequence
+ * accounted for. A failed stop before the event cutoff leaves recovery
+ * available, including resets issued by native AER.
+ */
+DEFINE_CLASS(rango_pci_reset, struct rango_pci_reset_guard,
+	     rango_cp_topology_change_end(_T.tracked, false),
+	     ({
+		struct rango_pci_reset_guard state = {};
+
+		/* The Laguna modem root complex owns domain zero on Rango. */
+		if (!pci_domain_nr(dev->bus))
+			state.error = rango_cp_topology_change_begin(&state.tracked);
+		state;
+	     }), struct pci_dev *dev)
+
 /**
  * pci_set_pcie_reset_state - set reset state for device dev
  * @dev: the PCIe device reset
@@ -2265,6 +2288,10 @@ int __weak pcibios_set_pcie_reset_state(struct pci_dev *dev,
  */
 int pci_set_pcie_reset_state(struct pci_dev *dev, enum pcie_reset_state state)
 {
+	CLASS(rango_pci_reset, reset)(dev);
+	if (reset.error)
+		return reset.error;
+
 	return pcibios_set_pcie_reset_state(dev, state);
 }
 EXPORT_SYMBOL_GPL(pci_set_pcie_reset_state);
@@ -4409,6 +4436,10 @@ int pcie_flr(struct pci_dev *dev)
 {
 	int ret;
 
+	CLASS(rango_pci_reset, reset)(dev);
+	if (reset.error)
+		return reset.error;
+
 	if (!pci_dev_config_accessible(dev, "FLR"))
 		return -ENOTTY;
 
@@ -4915,6 +4946,10 @@ void __weak pcibios_reset_secondary_bus(struct pci_dev *dev)
  */
 int pci_bridge_secondary_bus_reset(struct pci_dev *dev)
 {
+	CLASS(rango_pci_reset, reset)(dev);
+	if (reset.error)
+		return reset.error;
+
 	if (!dev->block_cfg_access)
 		pci_warn_once(dev, "unlocked secondary bus reset via: %pS\n",
 			      __builtin_return_address(0));
@@ -5195,6 +5230,10 @@ int __pci_reset_function_locked(struct pci_dev *dev)
 	might_sleep();
 	device_lock_assert(&dev->dev);
 
+	CLASS(rango_pci_reset, reset)(dev);
+	if (reset.error)
+		return reset.error;
+
 	/*
 	 * A reset method returns -ENOTTY if it doesn't support this device and
 	 * we should try the next method.
@@ -5279,6 +5318,10 @@ int pci_reset_function(struct pci_dev *dev)
 	if (!pci_reset_supported(dev))
 		return -ENOTTY;
 
+	CLASS(rango_pci_reset, reset)(dev);
+	if (reset.error)
+		return reset.error;
+
 	/*
 	 * If there's no upstream bridge, no locking is needed since there is
 	 * no upstream bridge configuration to hold consistent.
@@ -5330,6 +5373,10 @@ int pci_reset_function_locked(struct pci_dev *dev)
 	if (!pci_reset_supported(dev))
 		return -ENOTTY;
 
+	CLASS(rango_pci_reset, reset)(dev);
+	if (reset.error)
+		return reset.error;
+
 	pci_dev_save_and_disable(dev);
 
 	rc = __pci_reset_function_locked(dev);
@@ -5352,6 +5399,10 @@ int pci_try_reset_function(struct pci_dev *dev)
 
 	if (!pci_reset_supported(dev))
 		return -ENOTTY;
+
+	CLASS(rango_pci_reset, reset)(dev);
+	if (reset.error)
+		return reset.error;
 
 	if (!pci_dev_trylock(dev))
 		return -EAGAIN;
@@ -5717,6 +5768,10 @@ static int pci_reset_bridge(struct pci_dev *bridge, bool restore)
 	if (!bus)
 		return -ENOTTY;
 
+	CLASS(rango_pci_reset, reset)(bridge);
+	if (reset.error)
+		return reset.error;
+
 	mutex_lock(&pci_slot_mutex);
 	if (list_empty(&bus->slots))
 		goto bus_reset;
@@ -5780,6 +5835,10 @@ EXPORT_SYMBOL_GPL(pci_probe_reset_bus);
  */
 int pci_reset_bus(struct pci_dev *pdev)
 {
+	CLASS(rango_pci_reset, reset)(pdev);
+	if (reset.error)
+		return reset.error;
+
 	return (!pci_probe_reset_slot(pdev->slot)) ?
 	    pci_try_reset_slot(pdev->slot) : pci_try_reset_bus(pdev->bus);
 }

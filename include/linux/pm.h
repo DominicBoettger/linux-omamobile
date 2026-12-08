@@ -728,6 +728,11 @@ struct dev_pm_info {
 	void (*set_latency_tolerance)(struct device *, s32);
 	struct dev_pm_qos	*qos;
 	bool			detach_power_off:1;	/* Owned by the driver core */
+#if defined(CONFIG_PM) && defined(CONFIG_SPMI_SMARTDV)
+	bool			rango_rpm_sealed;	/* Protected by lock */
+	u16			rango_rpm_in_flight;	/* Protected by lock */
+	u8			rango_pci_probe_ref;	/* Protected by lock */
+#endif
 };
 
 extern int dev_pm_get_subsys_data(struct device *dev);

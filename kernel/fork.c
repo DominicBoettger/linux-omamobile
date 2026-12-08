@@ -12,6 +12,7 @@
  * management can be a bitch. See 'mm/memory.c': 'copy_page_range()'
  */
 
+#include <linux/rango-fd-watch.h>
 #include <linux/anon_inodes.h>
 #include <linux/slab.h>
 #include <linux/sched/autogroup.h>
@@ -3327,6 +3328,7 @@ int ksys_unshare(unsigned long unshare_flags)
 
 		if (new_fd) {
 			guard(task_lock)(current);
+			rango_fd_watch_owner_change(current, current->files);
 			swap(current->files, new_fd);
 		}
 
@@ -3379,6 +3381,7 @@ int unshare_files(void)
 
 	old = task->files;
 	task_lock(task);
+	rango_fd_watch_owner_change(task, old);
 	task->files = copy;
 	task_unlock(task);
 	put_files_struct(old);

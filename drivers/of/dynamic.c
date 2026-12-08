@@ -16,6 +16,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/proc_fs.h>
+#include <linux/rango-reboot.h>
 
 #include "of_private.h"
 
@@ -250,7 +251,12 @@ static void __of_attach_node(struct device_node *np)
 int of_attach_node(struct device_node *np)
 {
 	struct of_reconfig_data rd;
+	bool tracked;
+	int ret;
 
+	ret = rango_cp_topology_change_begin(&tracked);
+	if (ret)
+		return ret;
 	memset(&rd, 0, sizeof(rd));
 	rd.dn = np;
 
@@ -258,8 +264,9 @@ int of_attach_node(struct device_node *np)
 	__of_attach_node(np);
 	mutex_unlock(&of_mutex);
 
-	of_reconfig_notify(OF_RECONFIG_ATTACH_NODE, &rd);
+	ret = of_reconfig_notify(OF_RECONFIG_ATTACH_NODE, &rd);
 
+	rango_cp_topology_change_end(tracked, ret != 0);
 	return 0;
 }
 
@@ -304,7 +311,12 @@ void __of_detach_node(struct device_node *np)
 int of_detach_node(struct device_node *np)
 {
 	struct of_reconfig_data rd;
+	bool tracked;
+	int ret;
 
+	ret = rango_cp_topology_change_begin(&tracked);
+	if (ret)
+		return ret;
 	memset(&rd, 0, sizeof(rd));
 	rd.dn = np;
 
@@ -312,8 +324,9 @@ int of_detach_node(struct device_node *np)
 	__of_detach_node(np);
 	mutex_unlock(&of_mutex);
 
-	of_reconfig_notify(OF_RECONFIG_DETACH_NODE, &rd);
+	ret = of_reconfig_notify(OF_RECONFIG_DETACH_NODE, &rd);
 
+	rango_cp_topology_change_end(tracked, ret != 0);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(of_detach_node);
@@ -790,12 +803,17 @@ static int __of_changeset_apply(struct of_changeset *ocs)
  */
 int of_changeset_apply(struct of_changeset *ocs)
 {
+	bool tracked;
 	int ret;
 
+	ret = rango_cp_topology_change_begin(&tracked);
+	if (ret)
+		return ret;
 	mutex_lock(&of_mutex);
 	ret = __of_changeset_apply(ocs);
 	mutex_unlock(&of_mutex);
 
+	rango_cp_topology_change_end(tracked, ret != 0);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(of_changeset_apply);
@@ -884,12 +902,17 @@ static int __of_changeset_revert(struct of_changeset *ocs)
  */
 int of_changeset_revert(struct of_changeset *ocs)
 {
+	bool tracked;
 	int ret;
 
+	ret = rango_cp_topology_change_begin(&tracked);
+	if (ret)
+		return ret;
 	mutex_lock(&of_mutex);
 	ret = __of_changeset_revert(ocs);
 	mutex_unlock(&of_mutex);
 
+	rango_cp_topology_change_end(tracked, ret != 0);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(of_changeset_revert);

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <linux/rango-reboot.h>
 #include <linux/pci.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -60,6 +61,8 @@ static void pci_destroy_dev(struct pci_dev *dev)
 
 void pci_remove_bus(struct pci_bus *bus)
 {
+	bool tracked = rango_cp_teardown_begin_pci_bus(bus);
+
 	pci_proc_detach_bus(bus);
 
 	down_write(&pci_bus_sem);
@@ -71,6 +74,7 @@ void pci_remove_bus(struct pci_bus *bus)
 
 	pcibios_remove_bus(bus);
 	device_unregister(&bus->dev);
+	rango_cp_teardown_end(tracked);
 }
 EXPORT_SYMBOL(pci_remove_bus);
 
@@ -125,9 +129,13 @@ static void pci_remove_bus_device(struct pci_dev *dev)
  */
 void pci_stop_and_remove_bus_device(struct pci_dev *dev)
 {
+	bool tracked;
+
 	lockdep_assert_held(&pci_rescan_remove_lock);
+	tracked = rango_cp_teardown_begin(&dev->dev);
 	pci_stop_bus_device(dev);
 	pci_remove_bus_device(dev);
+	rango_cp_teardown_end(tracked);
 }
 EXPORT_SYMBOL(pci_stop_and_remove_bus_device);
 
@@ -143,10 +151,12 @@ void pci_stop_root_bus(struct pci_bus *bus)
 {
 	struct pci_dev *child, *tmp;
 	struct pci_host_bridge *host_bridge;
+	bool tracked;
 
 	if (!pci_is_root_bus(bus))
 		return;
 
+	tracked = rango_cp_teardown_begin_pci_bus(bus);
 	host_bridge = to_pci_host_bridge(bus->bridge);
 	list_for_each_entry_safe_reverse(child, tmp,
 					 &bus->devices, bus_list)
@@ -156,6 +166,7 @@ void pci_stop_root_bus(struct pci_bus *bus)
 
 	/* stop the host bridge */
 	device_release_driver(&host_bridge->dev);
+	rango_cp_teardown_end(tracked);
 }
 EXPORT_SYMBOL_GPL(pci_stop_root_bus);
 
@@ -163,10 +174,12 @@ void pci_remove_root_bus(struct pci_bus *bus)
 {
 	struct pci_dev *child, *tmp;
 	struct pci_host_bridge *host_bridge;
+	bool tracked;
 
 	if (!pci_is_root_bus(bus))
 		return;
 
+	tracked = rango_cp_teardown_begin_pci_bus(bus);
 	host_bridge = to_pci_host_bridge(bus->bridge);
 	list_for_each_entry_safe(child, tmp,
 				 &bus->devices, bus_list)
@@ -183,5 +196,6 @@ void pci_remove_root_bus(struct pci_bus *bus)
 
 	/* remove the host bridge */
 	device_del(&host_bridge->dev);
+	rango_cp_teardown_end(tracked);
 }
 EXPORT_SYMBOL_GPL(pci_remove_root_bus);

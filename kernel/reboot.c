@@ -733,6 +733,7 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
 {
 	struct pid_namespace *pid_ns = task_active_pid_ns(current);
 	char buffer[256];
+	u64 rango_shutdown_generation = 0;
 	int ret = 0;
 
 	/* We only trust the superuser with rebooting the system. */
@@ -797,12 +798,14 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
 
 		/* Rango's firmware needs a verified reason before shutdown. */
 		if (of_machine_is_compatible("google,lga-rango")) {
-			ret = rango_reboot_prepare(buffer);
+			ret = rango_reboot_prepare(buffer, &rango_shutdown_generation);
 			if (ret)
 				break;
 		}
 
+		rango_cp_stop_shutdown_enter(rango_shutdown_generation);
 		kernel_restart(buffer);
+		rango_cp_stop_shutdown_leave(rango_shutdown_generation);
 		break;
 
 #ifdef CONFIG_KEXEC_CORE

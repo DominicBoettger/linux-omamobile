@@ -5,6 +5,7 @@
 #include <linux/init.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/rango-cp-stop.h>
 #include <linux/rango-reboot.h>
 #include <linux/spmi.h>
 #include <linux/string.h>
@@ -14,6 +15,7 @@
 #define MAX77779_SP_PAGE_CTRL		0x70
 #define MAX77779_SP_RSBM		0x80
 #define RSBM_VALID			BIT(31)
+#define RSBM_NORMAL			(RSBM_VALID | 0x00)
 #define RSBM_BOOTLOADER			(RSBM_VALID | 0xfc)
 
 /* Protects the bound SPMI client and serializes its paged transfers. */
@@ -39,20 +41,24 @@ static int rsbm_write_verify(struct spmi_device *sdev, __le32 value)
 }
 
 /* Called under system_transition_mutex before kernel_restart(). */
-int rango_reboot_prepare(const char *cmd)
+int rango_reboot_prepare(const char *cmd, u64 *verified_generation)
 {
 	const u8 page_zero[2] = {};
 	struct spmi_device *sdev;
 	__le32 previous;
+	u64 committed_generation;
+	u32 prior;
 	int ret, restore;
 
+	*verified_generation = 0;
 	if (!cmd || strcmp(cmd, "bootloader"))
 		return -EINVAL;
 
 	guard(mutex)(&rsbm_lock);
 	sdev = rsbm_client;
-	if (!sdev)
-		return -ENODEV;
+	ret = rango_cp_stop_reboot_begin(!!sdev, &committed_generation);
+	if (ret)
+		return ret;
 
 	ret = spmi_ext_register_write(sdev, MAX77779_SP_PAGE_CTRL,
 				      page_zero, sizeof(page_zero));
@@ -63,24 +69,40 @@ int rango_reboot_prepare(const char *cmd)
 				     (u8 *)&previous, sizeof(previous));
 	if (ret)
 		return ret;
-	if (previous == cpu_to_le32(RSBM_BOOTLOADER))
-		return 0;
-	if (le32_to_cpu(previous) & RSBM_VALID)
+	prior = le32_to_cpu(previous);
+	if (prior == RSBM_BOOTLOADER) {
+		ret = rango_cp_stop_reboot_confirm(committed_generation);
+		if (!ret)
+			*verified_generation = committed_generation;
+		return ret;
+	}
+	/* CP4A ABL writes a valid normal reason on its default boot path. */
+	if ((prior & RSBM_VALID) && prior != RSBM_NORMAL) {
+		dev_warn_ratelimited(&sdev->dev, "RSBM bootloader request refused: prior word 0x%08x\n", prior);
 		return -EBUSY;
+	}
 
+	if (prior == RSBM_NORMAL)
+		dev_info(&sdev->dev, "RSBM bootloader request replacing normal reason 0x%08x\n", prior);
 	ret = rsbm_write_verify(sdev, cpu_to_le32(RSBM_BOOTLOADER));
 	if (!ret)
-		return 0;
+		ret = rango_cp_stop_reboot_confirm(committed_generation);
+	if (!ret)
+		goto verified;
 
-	/* A failed write may have reached the PMIC. Restore the invalid word. */
+	/* A failed write or veto after readback requires restoring the prior word. */
 	restore = rsbm_write_verify(sdev, previous);
 	if (restore) {
-		dev_crit(&sdev->dev, "RSBM restore unverified: prepare %d, restore %d\n",
-			 ret, restore);
+		dev_crit(&sdev->dev, "RSBM restore unverified: prior 0x%08x, prepare %d, restore %d\n",
+			 prior, ret, restore);
 		return -EUCLEAN;
 	}
 
 	return ret;
+
+verified:
+	*verified_generation = committed_generation;
+	return 0;
 }
 
 static int rsbm_probe(struct spmi_device *sdev)

@@ -8,6 +8,7 @@
  * Copyright (c) 2006 Novell, Inc.
  */
 
+#include <linux/rango-reboot.h>
 #include <linux/acpi.h>
 #include <linux/blkdev.h>
 #include <linux/cleanup.h>
@@ -342,6 +343,46 @@ int device_links_read_lock_held(void)
 	return srcu_read_lock_held(&device_links_srcu);
 }
 
+#ifdef CONFIG_SPMI_SMARTDV
+bool rango_cp_has_linked_modem_consumer(const struct device *supplier)
+{
+	const struct device *seen[32] = { supplier };
+	unsigned int count = 1, edges = 0, pos, i;
+	struct device_link *link;
+	bool affected = true;
+	int idx;
+
+	/* An over-budget walk cannot be used to exclude a supplier. */
+	idx = device_links_read_lock();
+	for (pos = 0; pos < count; pos++) {
+		dev_for_each_link_to_consumer(link, seen[pos]) {
+			const struct device *consumer = link->consumer;
+			u32 flags = READ_ONCE(link->flags);
+
+			if (++edges > 256)
+				goto out;
+			if ((flags & DL_FLAG_SYNC_STATE_ONLY) ||
+			    !(flags & (DL_FLAG_MANAGED | DL_FLAG_PM_RUNTIME)))
+				continue;
+			if (rango_cp_modem_supplier_target(consumer))
+				goto out;
+			for (i = 0; i < count; i++)
+				if (seen[i] == consumer)
+					break;
+			if (i != count)
+				continue;
+			if (count == ARRAY_SIZE(seen))
+				goto out;
+			seen[count++] = consumer;
+		}
+	}
+	affected = false;
+out:
+	device_links_read_unlock(idx);
+	return affected;
+}
+#endif
+
 static void device_link_synchronize_removal(void)
 {
 	synchronize_srcu(&device_links_srcu);
@@ -580,6 +621,7 @@ ATTRIBUTE_GROUPS(devlink);
 static void device_link_release_fn(struct work_struct *work)
 {
 	struct device_link *link = container_of(work, struct device_link, rm_work);
+	bool tracked = link->rango_teardown_tracked;
 
 	/* Ensure that all references to the link object have been dropped. */
 	device_link_synchronize_removal();
@@ -600,11 +642,16 @@ static void device_link_release_fn(struct work_struct *work)
 	put_device(link->consumer);
 	put_device(link->supplier);
 	kfree(link);
+	rango_cp_teardown_end(tracked);
 }
 
 static void devlink_dev_release(struct device *dev)
 {
 	struct device_link *link = to_devlink(dev);
+
+	/* A failed link registration can get here without __device_link_del(). */
+	if (!link->rango_teardown_tracked)
+		link->rango_teardown_tracked = rango_cp_teardown_begin(link->consumer);
 
 	INIT_WORK(&link->rm_work, device_link_release_fn);
 	/*
@@ -803,9 +850,12 @@ postcore_initcall(devlink_class_init);
  * and NULL will be returned if that is not the case.  The consumer device need
  * not be registered, however.
  */
+DEFINE_FREE(rango_link_change, bool, rango_cp_topology_change_end(_T, false))
+
 struct device_link *device_link_add(struct device *consumer,
 				    struct device *supplier, u32 flags)
 {
+	bool tracked __free(rango_link_change) = false;
 	struct device_link *link;
 
 	if (!consumer || !supplier || consumer == supplier ||
@@ -814,6 +864,9 @@ struct device_link *device_link_add(struct device *consumer,
 	    (flags & DL_FLAG_AUTOPROBE_CONSUMER &&
 	     flags & (DL_FLAG_AUTOREMOVE_CONSUMER |
 		      DL_FLAG_AUTOREMOVE_SUPPLIER)))
+		return NULL;
+
+	if (rango_cp_topology_change_begin(&tracked))
 		return NULL;
 
 	if (flags & DL_FLAG_PM_RUNTIME && flags & DL_FLAG_RPM_ACTIVE) {
@@ -1006,6 +1059,8 @@ EXPORT_SYMBOL_GPL(device_link_add);
 static void __device_link_del(struct kref *kref)
 {
 	struct device_link *link = container_of(kref, struct device_link, kref);
+
+	link->rango_teardown_tracked = rango_cp_teardown_begin(link->consumer);
 
 	dev_dbg(link->consumer, "Dropping the link to %s\n",
 		dev_name(link->supplier));
@@ -1814,16 +1869,20 @@ static void fw_devlink_parse_fwtree(struct fwnode_handle *fwnode)
 
 static void fw_devlink_relax_link(struct device_link *link)
 {
+	bool tracked;
+
 	if (!device_link_test(link, DL_FLAG_INFERRED))
 		return;
 
 	if (device_link_flag_is_sync_state_only(link->flags))
 		return;
 
+	tracked = rango_cp_teardown_begin(link->consumer);
 	pm_runtime_drop_link(link);
 	link->flags = DL_FLAG_MANAGED | FW_DEVLINK_FLAGS_PERMISSIVE;
 	dev_dbg(link->consumer, "Relaxing link with %s\n",
 		dev_name(link->supplier));
+	rango_cp_teardown_end(tracked);
 }
 
 static int fw_devlink_no_driver(struct device *dev, void *data)
@@ -3923,6 +3982,7 @@ void device_del(struct device *dev)
 	struct kobject *glue_dir = NULL;
 	struct class_interface *class_intf;
 	unsigned int noio_flag;
+	bool tracked = rango_cp_teardown_begin(dev);
 
 	device_lock(dev);
 	kill_device(dev);
@@ -3986,6 +4046,7 @@ void device_del(struct device *dev)
 	cleanup_glue_dir(dev, glue_dir);
 	memalloc_noio_restore(noio_flag);
 	put_device(parent);
+	rango_cp_teardown_end(tracked);
 }
 EXPORT_SYMBOL_GPL(device_del);
 
@@ -4671,13 +4732,20 @@ static int device_move_class_links(struct device *dev,
 int device_move(struct device *dev, struct device *new_parent,
 		enum dpm_order dpm_order)
 {
-	int error;
 	struct device *old_parent;
 	struct kobject *new_parent_kobj;
+	bool tracked, moved = false;
+	int error;
 
 	dev = get_device(dev);
 	if (!dev)
 		return -EINVAL;
+
+	error = rango_cp_topology_change_begin(&tracked);
+	if (error) {
+		put_device(dev);
+		return error;
+	}
 
 	device_pm_lock();
 	new_parent = get_device(new_parent);
@@ -4696,6 +4764,7 @@ int device_move(struct device *dev, struct device *new_parent,
 		put_device(new_parent);
 		goto out;
 	}
+	moved = true;
 	old_parent = dev->parent;
 	dev->parent = new_parent;
 	if (old_parent)
@@ -4746,6 +4815,7 @@ int device_move(struct device *dev, struct device *new_parent,
 	put_device(old_parent);
 out:
 	device_pm_unlock();
+	rango_cp_topology_change_end(tracked, moved && error);
 	put_device(dev);
 	return error;
 }

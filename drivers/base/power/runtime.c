@@ -11,6 +11,7 @@
 #include <linux/export.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/rango-reboot.h>
 #include <linux/rculist.h>
 #include <trace/events/rpm.h>
 
@@ -472,6 +473,229 @@ static int rpm_callback(int (*cb)(struct device *), struct device *dev)
 	return retval;
 }
 
+#ifdef CONFIG_SPMI_SMARTDV
+static bool rango_rpm_is_sealed(struct device *dev)
+{
+	lockdep_assert_held(&dev->power.lock);
+	return dev->power.rango_rpm_sealed;
+}
+
+static int rango_rpm_enter_locked(struct device *dev)
+{
+	if (rango_rpm_is_sealed(dev))
+		return -ESHUTDOWN;
+	if (dev->power.rango_rpm_in_flight == U16_MAX)
+		return -EBUSY;
+
+	dev->power.rango_rpm_in_flight++;
+	return 0;
+}
+
+static void rango_rpm_leave_locked(struct device *dev)
+{
+	lockdep_assert_held(&dev->power.lock);
+	dev->power.rango_rpm_in_flight--;
+}
+
+enum rango_pci_probe_ref_state {
+	RANGO_PCI_PROBE_REF_NONE,
+	RANGO_PCI_PROBE_REF_ACQUIRED,
+	RANGO_PCI_PROBE_REF_DECLARED,
+	RANGO_PCI_PROBE_REF_BOUND,
+};
+
+void rango_rpm_pci_probe(struct device *dev, enum rango_rpm_pci_probe_event event)
+{
+	unsigned long flags;
+
+	if (!rango_cp_modem_device(dev))
+		return;
+
+	spin_lock_irqsave(&dev->power.lock, flags);
+	switch (event) {
+	case RANGO_PCI_REF_BEGIN:
+		dev->power.rango_pci_probe_ref = RANGO_PCI_PROBE_REF_ACQUIRED;
+		break;
+	case RANGO_PCI_REF_RETAINED:
+		if (dev->power.rango_pci_probe_ref == RANGO_PCI_PROBE_REF_ACQUIRED)
+			dev->power.rango_pci_probe_ref = RANGO_PCI_PROBE_REF_DECLARED;
+		break;
+	case RANGO_PCI_REF_BOUND:
+		dev->power.rango_pci_probe_ref =
+			dev->power.rango_pci_probe_ref == RANGO_PCI_PROBE_REF_DECLARED ?
+			RANGO_PCI_PROBE_REF_BOUND : RANGO_PCI_PROBE_REF_NONE;
+		break;
+	case RANGO_PCI_REF_CLEAR:
+		dev->power.rango_pci_probe_ref = RANGO_PCI_PROBE_REF_NONE;
+		break;
+	}
+	spin_unlock_irqrestore(&dev->power.lock, flags);
+}
+EXPORT_SYMBOL_GPL(rango_rpm_pci_probe);
+
+static bool rango_rpm_quiet_locked(struct device *dev, int usage, int children,
+				  int expected_usage, int expected_children)
+{
+	lockdep_assert_held(&dev->power.lock);
+	return !dev->power.rango_rpm_in_flight &&
+	       (dev->power.runtime_status == RPM_SUSPENDED ||
+		dev->power.runtime_status == RPM_ACTIVE) &&
+	       !dev->power.runtime_error && !dev->power.idle_notification &&
+	       !dev->power.request_pending && dev->power.request == RPM_REQ_NONE &&
+	       !dev->power.deferred_resume && !dev->power.needs_force_resume &&
+	       !dev->power.timer_expires && !hrtimer_active(&dev->power.suspend_timer) &&
+	       usage == expected_usage && children == expected_children;
+}
+
+static void rango_rpm_read_locked(struct device *dev, struct rango_rpm_readiness *readiness)
+{
+	lockdep_assert_held(&dev->power.lock);
+	readiness->usage = atomic_read(&dev->power.usage_count);
+	readiness->active_children = atomic_read(&dev->power.child_count);
+	readiness->sampled = true;
+	readiness->pci_probe_ref = dev->power.rango_pci_probe_ref == RANGO_PCI_PROBE_REF_BOUND;
+	readiness->forbid_ref = !dev->power.runtime_auto;
+	readiness->active = dev->power.runtime_status == RPM_ACTIVE;
+}
+
+/* Snapshot only: check current eligibility before touching the CP. */
+int rango_rpm_preflight(struct device *dev, bool drop_provider_ref, u64 deadline_ns,
+			 struct rango_rpm_readiness *readiness)
+{
+	unsigned long flags;
+	int ret = 0;
+
+	*readiness = (struct rango_rpm_readiness) {};
+	if (!dev || !rango_cp_modem_device(dev))
+		return -EOPNOTSUPP;
+	if (!deadline_ns || ktime_get_boottime_ns() >= deadline_ns)
+		return -ETIMEDOUT;
+	if (!spin_trylock_irqsave(&dev->power.lock, flags))
+		return -EAGAIN;
+
+	if (ktime_get_boottime_ns() >= deadline_ns) {
+		ret = -ETIMEDOUT;
+		goto unlock;
+	}
+
+	rango_rpm_read_locked(dev, readiness);
+	if (dev->power.rango_rpm_sealed ||
+	    !rango_rpm_quiet_locked(dev, readiness->usage, readiness->active_children,
+				    drop_provider_ref, 0) ||
+	    (drop_provider_ref && (dev->power.runtime_status != RPM_ACTIVE ||
+				   dev->power.disable_depth || __dev_pm_qos_resume_latency(dev) == 0)))
+		ret = -EBUSY;
+unlock:
+	spin_unlock_irqrestore(&dev->power.lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rango_rpm_preflight);
+
+/*
+ * Caller pins the device and excludes binding changes. The device's physical
+ * power-off must have been checked separately. No wait, wake, or callback.
+ */
+int rango_rpm_fence(struct device *dev, bool seal, u64 deadline_ns)
+{
+	unsigned long flags;
+	int ret = 0;
+
+	if (!dev || !rango_cp_modem_device(dev))
+		return -EOPNOTSUPP;
+	if (!deadline_ns || ktime_get_boottime_ns() >= deadline_ns)
+		return -ETIMEDOUT;
+	if (!spin_trylock_irqsave(&dev->power.lock, flags))
+		return -EAGAIN;
+
+	if (ktime_get_boottime_ns() >= deadline_ns) {
+		ret = -ETIMEDOUT;
+	} else if (!seal && !dev->power.rango_rpm_sealed) {
+		ret = -ESTALE;
+	} else if (!rango_rpm_quiet_locked(dev, atomic_read(&dev->power.usage_count),
+					   atomic_read(&dev->power.child_count), 0, 0)) {
+		ret = -EBUSY;
+	} else if (seal) {
+		dev->power.rango_rpm_sealed = true;
+	}
+
+	spin_unlock_irqrestore(&dev->power.lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rango_rpm_fence);
+
+/* Generic shutdown may already have taken a no-resume usage reference. */
+bool rango_rpm_shutdown_sealed(struct device *dev)
+{
+	unsigned long flags;
+	bool sealed;
+
+	spin_lock_irqsave(&dev->power.lock, flags);
+	sealed = rango_rpm_is_sealed(dev);
+	spin_unlock_irqrestore(&dev->power.lock, flags);
+	return sealed;
+}
+
+/*
+ * The provider owns the validated cohort and has checked local isolation
+ * before SEAL/RECHECK. Do not normalize the PM state or drop tracked refs.
+ */
+int rango_rpm_accounted(struct device *dev, const struct rango_rpm_accounting *account,
+			u64 deadline_ns, struct rango_rpm_readiness *readiness)
+{
+	unsigned long flags;
+	int expected_usage, ret = 0;
+	bool preflight = account->action == RANGO_RPM_ACCOUNT_PREFLIGHT;
+	bool provider = account->role == RANGO_RPM_ACCOUNT_PROVIDER;
+	u8 refs;
+
+	*readiness = (struct rango_rpm_readiness) {};
+	if (!dev || !rango_cp_modem_device(dev))
+		return -EOPNOTSUPP;
+	if ((unsigned int)account->action > RANGO_RPM_ACCOUNT_RELINK_DOWN ||
+	    (unsigned int)account->role > RANGO_RPM_ACCOUNT_PROVIDER ||
+	    account->active_children > INT_MAX)
+		return -EINVAL;
+	if (ktime_get_boottime_ns() >= deadline_ns)
+		return -ETIMEDOUT;
+	if (!spin_trylock_irqsave(&dev->power.lock, flags))
+		return -EAGAIN;
+
+	if (ktime_get_boottime_ns() >= deadline_ns) {
+		ret = -ETIMEDOUT;
+		goto unlock;
+	}
+
+	rango_rpm_read_locked(dev, readiness);
+	refs = (readiness->pci_probe_ref ? RANGO_RPM_REF_PCI : 0) |
+	       (readiness->forbid_ref ? RANGO_RPM_REF_FORBID : 0);
+	expected_usage = readiness->pci_probe_ref + readiness->forbid_ref + (preflight && provider);
+
+	if ((account->action == RANGO_RPM_ACCOUNT_RECHECK) != dev->power.rango_rpm_sealed ||
+	    (!preflight && refs != account->expected_refs)) {
+		ret = -ESTALE;
+	} else if ((account->role != RANGO_RPM_ACCOUNT_PCI_DRIVER && refs) ||
+		   ((expected_usage || account->active_children) && !readiness->active) ||
+		   (provider && (!pm_runtime_enabled(dev) ||
+				 (preflight && !account->active_children &&
+				  __dev_pm_qos_resume_latency(dev) == 0))) ||
+		   !rango_rpm_quiet_locked(dev, readiness->usage, readiness->active_children,
+					    expected_usage, account->active_children)) {
+		ret = -EBUSY;
+	} else if (account->action == RANGO_RPM_ACCOUNT_SEAL) {
+		dev->power.rango_rpm_sealed = true;
+	}
+
+unlock:
+	spin_unlock_irqrestore(&dev->power.lock, flags);
+	return ret;
+}
+
+#else
+static inline bool rango_rpm_is_sealed(struct device *dev) { return false; }
+static inline int rango_rpm_enter_locked(struct device *dev) { return 0; }
+static inline void rango_rpm_leave_locked(struct device *dev) {}
+#endif
+
 /**
  * rpm_idle - Notify device bus type if the device can be suspended.
  * @dev: Device to notify the bus type about.
@@ -485,7 +709,7 @@ static int rpm_callback(int (*cb)(struct device *), struct device *dev)
  *
  * This function must be called under dev->power.lock with interrupts disabled.
  */
-static int rpm_idle(struct device *dev, int rpmflags)
+static int rpm_do_idle(struct device *dev, int rpmflags)
 {
 	int (*callback)(struct device *);
 	int retval;
@@ -559,6 +783,19 @@ static int rpm_idle(struct device *dev, int rpmflags)
 	return retval ? retval : rpm_suspend(dev, rpmflags | RPM_AUTO);
 }
 
+static int rpm_idle(struct device *dev, int rpmflags)
+{
+	int ret;
+
+	ret = rango_rpm_enter_locked(dev);
+	if (ret)
+		return ret;
+
+	ret = rpm_do_idle(dev, rpmflags);
+	rango_rpm_leave_locked(dev);
+	return ret;
+}
+
 /**
  * rpm_suspend - Carry out runtime suspend of given device.
  * @dev: Device to suspend.
@@ -580,7 +817,7 @@ static int rpm_idle(struct device *dev, int rpmflags)
  *
  * This function must be called under dev->power.lock with interrupts disabled.
  */
-static int rpm_suspend(struct device *dev, int rpmflags)
+static int rpm_do_suspend(struct device *dev, int rpmflags)
 	__releases(&dev->power.lock) __acquires(&dev->power.lock)
 {
 	int (*callback)(struct device *);
@@ -766,6 +1003,20 @@ static int rpm_suspend(struct device *dev, int rpmflags)
 	goto out;
 }
 
+static int rpm_suspend(struct device *dev, int rpmflags)
+	__releases(&dev->power.lock) __acquires(&dev->power.lock)
+{
+	int ret;
+
+	ret = rango_rpm_enter_locked(dev);
+	if (ret)
+		return ret;
+
+	ret = rpm_do_suspend(dev, rpmflags);
+	rango_rpm_leave_locked(dev);
+	return ret;
+}
+
 /**
  * rpm_resume - Carry out runtime resume of given device.
  * @dev: Device to resume.
@@ -783,7 +1034,7 @@ static int rpm_suspend(struct device *dev, int rpmflags)
  *
  * This function must be called under dev->power.lock with interrupts disabled.
  */
-static int rpm_resume(struct device *dev, int rpmflags)
+static int rpm_do_resume(struct device *dev, int rpmflags)
 	__releases(&dev->power.lock) __acquires(&dev->power.lock)
 {
 	int (*callback)(struct device *);
@@ -967,6 +1218,20 @@ static int rpm_resume(struct device *dev, int rpmflags)
 	return retval;
 }
 
+static int rpm_resume(struct device *dev, int rpmflags)
+	__releases(&dev->power.lock) __acquires(&dev->power.lock)
+{
+	int ret;
+
+	ret = rango_rpm_enter_locked(dev);
+	if (ret)
+		return ret;
+
+	ret = rpm_do_resume(dev, rpmflags);
+	rango_rpm_leave_locked(dev);
+	return ret;
+}
+
 /**
  * pm_runtime_work - Universal runtime PM work function.
  * @work: Work structure used for scheduling the execution of this function.
@@ -1051,6 +1316,11 @@ int pm_schedule_suspend(struct device *dev, unsigned int delay)
 	int retval;
 
 	spin_lock_irqsave(&dev->power.lock, flags);
+
+	if (rango_rpm_is_sealed(dev)) {
+		retval = -ESHUTDOWN;
+		goto out;
+	}
 
 	if (!delay) {
 		retval = rpm_suspend(dev, RPM_ASYNC);
@@ -1231,7 +1501,9 @@ static int pm_runtime_get_conditional(struct device *dev, bool ign_usage_count)
 	int retval;
 
 	spin_lock_irqsave(&dev->power.lock, flags);
-	if (dev->power.disable_depth > 0) {
+	if (rango_rpm_is_sealed(dev)) {
+		retval = 0;
+	} else if (dev->power.disable_depth > 0) {
 		retval = -EINVAL;
 	} else if (dev->power.runtime_status != RPM_ACTIVE) {
 		retval = 0;
@@ -1321,6 +1593,11 @@ int __pm_runtime_set_status(struct device *dev, unsigned int status)
 		return -EINVAL;
 
 	spin_lock_irqsave(&dev->power.lock, flags);
+	error = rango_rpm_enter_locked(dev);
+	if (error) {
+		spin_unlock_irqrestore(&dev->power.lock, flags);
+		return error;
+	}
 
 	/*
 	 * Prevent PM-runtime from being enabled for the device or return an
@@ -1328,8 +1605,10 @@ int __pm_runtime_set_status(struct device *dev, unsigned int status)
 	 */
 	if (dev->power.runtime_error || dev->power.disable_depth)
 		dev->power.disable_depth++;
-	else
+	else {
 		error = -EAGAIN;
+		rango_rpm_leave_locked(dev);
+	}
 
 	spin_unlock_irqrestore(&dev->power.lock, flags);
 
@@ -1407,6 +1686,12 @@ int __pm_runtime_set_status(struct device *dev, unsigned int status)
 	}
 
 	pm_runtime_enable(dev);
+
+#ifdef CONFIG_SPMI_SMARTDV
+	spin_lock_irqsave(&dev->power.lock, flags);
+	rango_rpm_leave_locked(dev);
+	spin_unlock_irqrestore(&dev->power.lock, flags);
+#endif
 
 	return error;
 }
@@ -1842,6 +2127,11 @@ void pm_runtime_init(struct device *dev)
 
 	dev->power.disable_depth = 1;
 	atomic_set(&dev->power.usage_count, 0);
+#ifdef CONFIG_SPMI_SMARTDV
+	dev->power.rango_rpm_sealed = false;
+	dev->power.rango_rpm_in_flight = 0;
+	dev->power.rango_pci_probe_ref = RANGO_PCI_PROBE_REF_NONE;
+#endif
 
 	dev->power.runtime_error = 0;
 
@@ -2007,7 +2297,7 @@ static pm_callback_t get_callback(struct device *dev, size_t cb_offset)
  * system-wide PM transitions to sleep states.  It assumes that the analogous
  * pm_runtime_force_resume() will be used to resume the device.
  */
-int pm_runtime_force_suspend(struct device *dev)
+static int rpm_do_force_suspend(struct device *dev)
 {
 	int (*callback)(struct device *);
 	int ret;
@@ -2046,6 +2336,29 @@ err:
 	pm_runtime_enable(dev);
 	return ret;
 }
+
+int pm_runtime_force_suspend(struct device *dev)
+{
+#ifdef CONFIG_SPMI_SMARTDV
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&dev->power.lock, flags);
+	ret = rango_rpm_enter_locked(dev);
+	spin_unlock_irqrestore(&dev->power.lock, flags);
+	if (ret)
+		return ret;
+
+	ret = rpm_do_force_suspend(dev);
+
+	spin_lock_irqsave(&dev->power.lock, flags);
+	rango_rpm_leave_locked(dev);
+	spin_unlock_irqrestore(&dev->power.lock, flags);
+	return ret;
+#else
+	return rpm_do_force_suspend(dev);
+#endif
+}
 EXPORT_SYMBOL_GPL(pm_runtime_force_suspend);
 
 #ifdef CONFIG_PM_SLEEP
@@ -2069,7 +2382,7 @@ EXPORT_SYMBOL_GPL(pm_runtime_force_suspend);
  *
  * Typically, this function may be invoked from a system resume callback.
  */
-int pm_runtime_force_resume(struct device *dev)
+static int rpm_do_force_resume(struct device *dev)
 {
 	int (*callback)(struct device *);
 	int ret = 0;
@@ -2105,6 +2418,29 @@ out:
 
 	pm_runtime_enable(dev);
 	return ret;
+}
+
+int pm_runtime_force_resume(struct device *dev)
+{
+#ifdef CONFIG_SPMI_SMARTDV
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&dev->power.lock, flags);
+	ret = rango_rpm_enter_locked(dev);
+	spin_unlock_irqrestore(&dev->power.lock, flags);
+	if (ret)
+		return ret;
+
+	ret = rpm_do_force_resume(dev);
+
+	spin_lock_irqsave(&dev->power.lock, flags);
+	rango_rpm_leave_locked(dev);
+	spin_unlock_irqrestore(&dev->power.lock, flags);
+	return ret;
+#else
+	return rpm_do_force_resume(dev);
+#endif
 }
 EXPORT_SYMBOL_GPL(pm_runtime_force_resume);
 

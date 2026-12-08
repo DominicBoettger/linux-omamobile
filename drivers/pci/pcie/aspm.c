@@ -22,6 +22,7 @@
 #include <linux/pm.h>
 #include <linux/init.h>
 #include <linux/printk.h>
+#include <linux/rango-reboot.h>
 #include <linux/slab.h>
 #include <linux/time.h>
 
@@ -1646,6 +1647,8 @@ static int pcie_aspm_set_policy(const char *val,
 {
 	int i;
 	struct pcie_link_state *link;
+	bool tracked;
+	int ret;
 
 	if (aspm_disabled)
 		return -EPERM;
@@ -1654,6 +1657,10 @@ static int pcie_aspm_set_policy(const char *val,
 		return i;
 	if (i == aspm_policy)
 		return 0;
+
+	ret = rango_cp_user_change_begin(NULL, &tracked);
+	if (ret)
+		return ret;
 
 	down_read(&pci_bus_sem);
 	mutex_lock(&aspm_lock);
@@ -1664,6 +1671,7 @@ static int pcie_aspm_set_policy(const char *val,
 	}
 	mutex_unlock(&aspm_lock);
 	up_read(&pci_bus_sem);
+	rango_cp_user_change_end(tracked);
 	return 0;
 }
 
@@ -1719,9 +1727,15 @@ static ssize_t aspm_attr_store_common(struct device *dev,
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct pcie_link_state *link = pcie_aspm_get_link(pdev);
 	bool state_enable;
+	bool tracked;
+	int ret;
 
 	if (kstrtobool(buf, &state_enable) < 0)
 		return -EINVAL;
+
+	ret = rango_cp_user_change_begin(dev, &tracked);
+	if (ret)
+		return ret;
 
 	down_read(&pci_bus_sem);
 	mutex_lock(&aspm_lock);
@@ -1741,6 +1755,7 @@ static ssize_t aspm_attr_store_common(struct device *dev,
 
 	mutex_unlock(&aspm_lock);
 	up_read(&pci_bus_sem);
+	rango_cp_user_change_end(tracked);
 
 	return len;
 }
@@ -1778,9 +1793,15 @@ static ssize_t clkpm_store(struct device *dev,
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct pcie_link_state *link = pcie_aspm_get_link(pdev);
 	bool state_enable;
+	bool tracked;
+	int ret;
 
 	if (kstrtobool(buf, &state_enable) < 0)
 		return -EINVAL;
+
+	ret = rango_cp_user_change_begin(dev, &tracked);
+	if (ret)
+		return ret;
 
 	down_read(&pci_bus_sem);
 	mutex_lock(&aspm_lock);
@@ -1790,6 +1811,7 @@ static ssize_t clkpm_store(struct device *dev,
 
 	mutex_unlock(&aspm_lock);
 	up_read(&pci_bus_sem);
+	rango_cp_user_change_end(tracked);
 
 	return len;
 }

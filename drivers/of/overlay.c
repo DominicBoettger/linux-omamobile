@@ -20,6 +20,7 @@
 #include <linux/libfdt.h>
 #include <linux/err.h>
 #include <linux/idr.h>
+#include <linux/rango-reboot.h>
 
 #include "of_private.h"
 
@@ -1012,6 +1013,7 @@ int of_overlay_fdt_apply(const void *overlay_fdt, u32 overlay_fdt_size,
 	void *new_fdt;
 	void *new_fdt_align;
 	void *overlay_mem;
+	bool tracked;
 	int ret;
 	u32 size;
 	struct overlay_changeset *ovcs;
@@ -1033,9 +1035,14 @@ int of_overlay_fdt_apply(const void *overlay_fdt, u32 overlay_fdt_size,
 	if (overlay_fdt_size < size)
 		return -EINVAL;
 
+	ret = rango_cp_topology_change_begin(&tracked);
+	if (ret)
+		return ret;
 	ovcs = kzalloc_obj(*ovcs);
-	if (!ovcs)
-		return -ENOMEM;
+	if (!ovcs) {
+		ret = -ENOMEM;
+		goto out_end;
+	}
 
 	of_overlay_mutex_lock();
 	mutex_lock(&of_mutex);
@@ -1094,6 +1101,9 @@ err_free_ovcs:
 out_unlock:
 	mutex_unlock(&of_mutex);
 	of_overlay_mutex_unlock();
+out_end:
+	/* A returned ID on error may describe a partially installed overlay. */
+	rango_cp_topology_change_end(tracked, ret && *ret_ovcs_id);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(of_overlay_fdt_apply);
@@ -1212,6 +1222,8 @@ static int overlay_removal_is_ok(struct overlay_changeset *remove_ovcs)
 int of_overlay_remove(int *ovcs_id)
 {
 	struct overlay_changeset *ovcs;
+	bool tracked = false;
+	bool reverting = false;
 	int ret, ret_apply, ret_tmp;
 
 	if (*ovcs_id == 0)
@@ -1223,6 +1235,9 @@ int of_overlay_remove(int *ovcs_id)
 		goto out;
 	}
 
+	ret = rango_cp_topology_change_begin(&tracked);
+	if (ret)
+		goto out;
 	mutex_lock(&of_mutex);
 
 	ovcs = idr_find(&ovcs_idr, *ovcs_id);
@@ -1242,6 +1257,7 @@ int of_overlay_remove(int *ovcs_id)
 		goto err_unlock;
 
 	ret_apply = 0;
+	reverting = true;
 	ret = __of_changeset_revert_entries(&ovcs->cset, &ret_apply);
 	if (ret) {
 		if (ret_apply)
@@ -1277,6 +1293,7 @@ err_unlock:
 	mutex_unlock(&of_mutex);
 
 out:
+	rango_cp_topology_change_end(tracked, reverting && ret);
 	pr_debug("%s() err=%d\n", __func__, ret);
 
 	return ret;
@@ -1293,15 +1310,20 @@ EXPORT_SYMBOL_GPL(of_overlay_remove);
 int of_overlay_remove_all(void)
 {
 	struct overlay_changeset *ovcs, *ovcs_n;
+	bool tracked;
 	int ret;
 
+	ret = rango_cp_topology_change_begin(&tracked);
+	if (ret)
+		return ret;
 	/* the tail of list is guaranteed to be safe to remove */
 	list_for_each_entry_safe_reverse(ovcs, ovcs_n, &ovcs_list, ovcs_list) {
 		ret = of_overlay_remove(&ovcs->id);
 		if (ret)
-			return ret;
+			break;
 	}
 
-	return 0;
+	rango_cp_topology_change_end(tracked, false);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(of_overlay_remove_all);
