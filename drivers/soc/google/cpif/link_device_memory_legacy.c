@@ -1,7 +1,72 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <linux/of.h>
+#include <linux/sched.h>
 #include "include/legacy.h"
 #include "modem_utils.h"
 #include "link_device.h"
+
+/* Diagnostic-only ownership. A prepared ticket fences the ring before hardware changes. */
+static bool rango_dump_rx_gate;
+module_param(rango_dump_rx_gate, bool, 0444);
+
+bool rango_dump_rx_legacy_enter(struct mem_link_device *mld)
+{
+	if (!mld->rango_dump_rx_gate_enabled)
+		return true;
+
+	return atomic_inc_unless_negative(&mld->rango_dump_rx_users);
+}
+
+void rango_dump_rx_legacy_leave(struct mem_link_device *mld)
+{
+	if (mld->rango_dump_rx_gate_enabled)
+		atomic_dec_return_release(&mld->rango_dump_rx_users);
+}
+
+int rango_dump_rx_claim(struct mem_link_device *mld)
+{
+	struct modem_ctl *mc = mld->link_dev.mc;
+
+	if (!mld->rango_dump_rx_gate_enabled)
+		return -EOPNOTSUPP;
+	if (!mc || READ_ONCE(mc->phone_state) != STATE_CRASH_EXIT)
+		return -ESTALE;
+
+	/* One-way reservation. A successful claim excludes all legacy users. */
+	if (atomic_cmpxchg(&mld->rango_dump_rx_users, 0, -1))
+		return -EBUSY;
+
+	return 0;
+}
+
+int rango_dump_rx_reserve_prepare(struct mem_link_device *mld)
+{
+	int ret = rango_dump_rx_claim(mld);
+
+	if (!ret)
+		smp_store_release(&mld->rango_dump_prepare_owner, current);
+	return ret;
+}
+
+bool rango_dump_rx_prepared_by_current(struct mem_link_device *mld)
+{
+	return smp_load_acquire(&mld->rango_dump_prepare_owner) == current &&
+	       atomic_read(&mld->rango_dump_rx_users) == -1;
+}
+
+void rango_dump_rx_finish_prepare(struct mem_link_device *mld)
+{
+	/* A held reservation stays closed through terminal stop, even on failure. */
+	cmpxchg(&mld->rango_dump_prepare_owner, current, NULL);
+}
+
+int rango_dump_rx_take(struct mem_link_device *mld)
+{
+	if (!rango_dump_rx_prepared_by_current(mld))
+		return rango_dump_rx_claim(mld);
+
+	return cmpxchg(&mld->rango_dump_prepare_owner, current, NULL) == current ? 0 : -ESTALE;
+}
 
 /* sysfs */
 static ssize_t region_show(struct device *dev,
@@ -95,7 +160,12 @@ int create_legacy_link_device(struct mem_link_device *mld)
 	struct link_device *ld = &mld->link_dev;
 	int ret = 0;
 
-	bl->ld = &mld->link_dev;
+	bl->ld = ld;
+	atomic_set(&mld->rango_dump_rx_users, 0);
+	mld->rango_dump_prepare_owner = NULL;
+	mld->rango_dump_rx_gate_enabled = rango_dump_rx_gate &&
+		ld->link_type == LINKDEV_PCIE && ld->protocol == PROTOCOL_SIT &&
+		of_machine_is_compatible("google,lga-rango");
 
 	/* magic code and access enable fields */
 	bl->magic = (u32 __iomem *)(mld->base);
@@ -225,7 +295,7 @@ int create_legacy_link_device(struct mem_link_device *mld)
 	return 0;
 }
 
-int init_legacy_link(struct legacy_link_device *bl)
+static int __init_legacy_link(struct legacy_link_device *bl)
 {
 	unsigned int magic;
 	unsigned int mem_access;
@@ -266,6 +336,27 @@ int init_legacy_link(struct legacy_link_device *bl)
 		return -EACCES;
 
 	return 0;
+}
+
+int rango_dump_init_legacy_owned(struct mem_link_device *mld)
+{
+	if (!rango_dump_rx_prepared_by_current(mld))
+		return -EPERM;
+
+	return __init_legacy_link(&mld->legacy_link_dev);
+}
+
+int init_legacy_link(struct legacy_link_device *bl)
+{
+	struct mem_link_device *mld = to_mem_link_device(bl->ld);
+	int ret;
+
+	if (!rango_dump_rx_legacy_enter(mld))
+		return -ESHUTDOWN;
+
+	ret = __init_legacy_link(bl);
+	rango_dump_rx_legacy_leave(mld);
+	return ret;
 }
 
 int xmit_to_legacy_link(struct mem_link_device *mld, u8 ch,

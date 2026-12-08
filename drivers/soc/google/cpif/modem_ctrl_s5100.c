@@ -42,6 +42,7 @@
 #include "link_device_memory.h"
 #include "s51xx_pcie.h"
 #include "modem_variation.h"
+#include "rango-cp4a-bl2.h"
 
 #if IS_ENABLED(CONFIG_LINK_DEVICE_PCIE_IOMMU)
 #include "link_device_pcie_iommu.h"
@@ -121,12 +122,18 @@ static void print_mc_state(struct modem_ctl *mc)
 		"%ptRs %s: %ps:GPIO pwr:%d rst:%d phd:%d c2aw:%d a2cw:%d dmp:%d ap_act:%d cp_act:%d wrst:%d",
 		&rt, mc->name, CALLER, pwr, reset, pshold, ap_wakeup, cp_wakeup, dump,
 		ap_status, phone_active, wrst);
+	cpif_trace_lines(mc, CPIF_LINE(pwr, 0) | CPIF_LINE(reset, 1) | CPIF_LINE(pshold, 2) |
+			 CPIF_LINE(ap_wakeup, 3) | CPIF_LINE(cp_wakeup, 4) | CPIF_LINE(dump, 5) |
+			 CPIF_LINE(ap_status, 6) | CPIF_LINE(phone_active, 7) | CPIF_LINE(wrst, 8));
 #else
 	rt = rtc_ktime_to_tm(ktime_get_real());
 	logbuffer_log(mc->log,
 		"%ptRs %s: %ps:GPIO pwr:%d rst:%d phd:%d c2aw:%d a2cw:%d dmp:%d ap_act:%d cp_act:%d",
 		&rt, mc->name, CALLER, pwr, reset, pshold, ap_wakeup, cp_wakeup, dump,
 		ap_status, phone_active);
+	cpif_trace_lines(mc, CPIF_LINE(pwr, 0) | CPIF_LINE(reset, 1) | CPIF_LINE(pshold, 2) |
+			 CPIF_LINE(ap_wakeup, 3) | CPIF_LINE(cp_wakeup, 4) | CPIF_LINE(dump, 5) |
+			 CPIF_LINE(ap_status, 6) | CPIF_LINE(phone_active, 7) | CPIF_LINE(-1, 8));
 #endif
 }
 
@@ -203,6 +210,11 @@ static void ap2cp_wakeup_work(struct work_struct *work)
 {
 	struct modem_ctl *mc = container_of(work, struct modem_ctl, ap2cp_wakeup_work);
 
+	CLASS(rango_user, work_scope)(&mc->work_gate);
+
+	if (!work_scope)
+		return;
+
 	s5100_try_gpio_cp_wakeup(mc);
 }
 
@@ -230,6 +242,11 @@ static void cp2ap_wakeup_work(struct work_struct *work)
 	static ktime_t cp2ap_wakeup_time;
 	unsigned long flags;
 
+	CLASS(rango_user, work_scope)(&mc->work_gate);
+
+	if (!work_scope)
+		return;
+
 	if (mc->phone_state == STATE_CRASH_EXIT)
 		return;
 
@@ -252,6 +269,11 @@ static void cp2ap_suspend_work(struct work_struct *work)
 	struct modem_ctl *mc = container_of(work, struct modem_ctl, suspend_work);
 	static ktime_t cp2ap_suspend_time;
 	unsigned long flags;
+
+	CLASS(rango_user, work_scope)(&mc->work_gate);
+
+	if (!work_scope)
+		return;
 
 	if (mc->phone_state == STATE_CRASH_EXIT)
 		return;
@@ -461,6 +483,11 @@ static void voice_call_on_work(struct work_struct *work)
 {
 	struct modem_ctl *mc = container_of(work, struct modem_ctl, call_on_work);
 
+	CLASS(rango_user, work_scope)(&mc->work_gate);
+
+	if (!work_scope)
+		return;
+
 	mutex_lock(&mc->pcie_check_lock);
 	if (!mc->pcie_voice_call_on)
 		goto exit;
@@ -482,6 +509,11 @@ exit:
 static void voice_call_off_work(struct work_struct *work)
 {
 	struct modem_ctl *mc = container_of(work, struct modem_ctl, call_off_work);
+
+	CLASS(rango_user, work_scope)(&mc->work_gate);
+
+	if (!work_scope)
+		return;
 
 	mutex_lock(&mc->pcie_check_lock);
 	if (mc->pcie_voice_call_on)
@@ -507,9 +539,17 @@ static int check_link_order = 1;
 static irqreturn_t ap_wakeup_handler(int irq, void *data)
 {
 	struct modem_ctl *mc = data;
-	int gpio_val = mif_gpio_get_value(&mc->cp_gpio[CP_GPIO_CP2AP_WAKEUP], true);
+	int gpio_val;
 	unsigned long flags;
 
+	CLASS(rango_user, irq_scope)(&mc->rx_gate);
+
+	if (!irq_scope) {
+		mif_disable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_WAKEUP]);
+		return IRQ_HANDLED;
+	}
+
+	gpio_val = mif_gpio_get_value(&mc->cp_gpio[CP_GPIO_CP2AP_WAKEUP], true);
 	mif_disable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_WAKEUP]);
 
 #if !IS_ENABLED(CONFIG_CP_WRESET_WA)
@@ -575,9 +615,17 @@ static irqreturn_t cp_active_handler(int irq, void *data)
 	struct legacy_ipc_device *ipc_dev;
 	int i;
 
+	CLASS(rango_user, irq_scope)(mc ? &mc->rx_gate : NULL);
+
 	if (mc == NULL) {
 		mif_err_limited("modem_ctl is NOT initialized - IGNORING interrupt\n");
-		goto irq_done;
+		disable_irq_nosync(irq);
+		return IRQ_HANDLED;
+	}
+
+	if (!irq_scope) {
+		mif_disable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_CP_ACTIVE]);
+		return IRQ_HANDLED;
 	}
 
 	ld = get_current_link(mc->iod);
@@ -596,6 +644,11 @@ static irqreturn_t cp_active_handler(int irq, void *data)
 	print_mc_state(mc);
 
 	cp_active = mif_gpio_get_value(&mc->cp_gpio[CP_GPIO_CP2AP_CP_ACTIVE], true);
+	if (cp_active == 0) {
+		cpif_trace_init_end(mld, CPIF_TRACE_ACTIVE_LOW, 0);
+		cpif_trace_msi_residual(mld, CPIF_MSI_ACTIVE_LOW);
+		cpif_bootlog_snapshot(mld, CPIF_BOOTLOG_PHONE_ACTIVE_LOW);
+	}
 	mif_err("[PHONE_ACTIVE Handler] state:%s cp_active:%d\n",
 			cp_state_str(mc->phone_state), cp_active);
 
@@ -647,8 +700,16 @@ irq_done:
 static irqreturn_t cp_wrst_handler(int irq, void *data)
 {
 	struct modem_ctl *mc = data;
-	int gpio_val = mif_gpio_get_value(&mc->cp_gpio[CP_GPIO_CP2AP_CP_WRST_N], true);
+	int gpio_val;
 
+	CLASS(rango_user, irq_scope)(&mc->rx_gate);
+
+	if (!irq_scope) {
+		mif_disable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_CP_WRST_N]);
+		return IRQ_HANDLED;
+	}
+
+	gpio_val = mif_gpio_get_value(&mc->cp_gpio[CP_GPIO_CP2AP_CP_WRST_N], true);
 	mif_disable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_CP_WRST_N]);
 
 	if (gpio_val == 0) {
@@ -975,6 +1036,7 @@ static void s51xx_pci_free_irq(struct link_device *ld)
 	if (!mc->s51xx_pdev)
 		return;
 
+	cpif_trace_msi_disarm(mld);
 	while (mc->irq_offset > 0) {
 		mc->irq_offset--;
 #if IS_ENABLED(CONFIG_CP_PKTPROC)
@@ -1067,6 +1129,7 @@ static int request_pcie_int(struct link_device *ld, struct platform_device *pdev
 			}
 		}
 #endif
+		cpif_trace_msi_arm(mld, mc->s51xx_pdev, mc->irq_offset);
 		goto out_enable_msi;
 
 err_free_5400_irq:
@@ -1250,7 +1313,9 @@ static int register_pcie(struct link_device *ld)
 
 	msleep(200);
 
-	s5100_poweron_pcie(mc, LINK_MODE_MIN_SPEED_BOOTING);
+	err = s5100_poweron_pcie(mc, LINK_MODE_MIN_SPEED_BOOTING);
+	if (err)
+		return err;
 
 	if (is_registered == 0) {
 		/* initialize the pci_dev for modem_ctl */
@@ -1388,6 +1453,23 @@ static void gpio_power_preset_cp(struct modem_ctl *mc)
 	print_mc_state(mc);
 }
 
+static void s5100_clear_boot_msi_fields(struct mem_link_device *mld, u32 *boot_stage,
+					u32 *sub_boot_stage)
+{
+	CLEAR_MSI_REG_FIELD(mld, boot_stage);
+	*boot_stage = ioread32(mld->msi_reg_base +
+		offsetof(struct msi_reg_type, boot_stage));
+	CLEAR_MSI_REG_FIELD(mld, sub_boot_stage);
+	*sub_boot_stage = ioread32(mld->msi_reg_base +
+		offsetof(struct msi_reg_type, sub_boot_stage));
+
+	CLEAR_MSI_REG_FIELD(mld, flag_cafe);
+	CLEAR_MSI_REG_FIELD(mld, otp_version);
+	CLEAR_MSI_REG_FIELD(mld, db_loop_cnt);
+	CLEAR_MSI_REG_FIELD(mld, db_received);
+	CLEAR_MSI_REG_FIELD(mld, boot_size);
+}
+
 static void clear_boot_stage(struct modem_ctl *mc)
 {
 	struct link_device *ld = get_current_link(mc->iod);
@@ -1404,18 +1486,7 @@ static void clear_boot_stage(struct modem_ctl *mc)
 			}
 		}
 
-		CLEAR_MSI_REG_FIELD(mld, boot_stage);
-		boot_stage = ioread32(mld->msi_reg_base +
-			offsetof(struct msi_reg_type, boot_stage));
-		CLEAR_MSI_REG_FIELD(mld, sub_boot_stage);
-		sub_boot_stage = ioread32(mld->msi_reg_base +
-			offsetof(struct msi_reg_type, sub_boot_stage));
-
-		CLEAR_MSI_REG_FIELD(mld, flag_cafe);
-		CLEAR_MSI_REG_FIELD(mld, otp_version);
-		CLEAR_MSI_REG_FIELD(mld, db_loop_cnt);
-		CLEAR_MSI_REG_FIELD(mld, db_received);
-		CLEAR_MSI_REG_FIELD(mld, boot_size);
+		s5100_clear_boot_msi_fields(mld, &boot_stage, &sub_boot_stage);
 
 		mif_info("Clear boot_stage, sub_boot_stage to %X, %X\n",
 			 boot_stage, sub_boot_stage);
@@ -1535,10 +1606,12 @@ static int power_shutdown_cp(struct modem_ctl *mc)
 	}
 #endif
 
-	if (mc->variant == MODEM_SEC_5400)
+	if (mc->variant == MODEM_SEC_5400) {
+		cpif_trace_pcie_power(mc);
 		CPIF_TIME_AND_CHECK("pcie_poweroff", PCIE_TIMEOUT_MS,
 			pcie_poweroff(mc->pcie_ch_num);
 		);
+	}
 
 	gpio_power_off_cp(mc);
 	print_mc_state(mc);
@@ -1867,39 +1940,79 @@ static int check_cp_status(struct modem_ctl *mc, unsigned int count, bool check_
 	return 0;
 }
 
-static int check_boot_status(struct modem_ctl *mc, unsigned int count, bool check_bl1)
+static int rango_dump_stage_wait(struct rango_cp4a_bl2_proof *proof,
+				const struct mem_link_device *mld, bool check_bl1,
+				unsigned int min_us, unsigned int max_us)
 {
-	struct link_device *ld = get_current_link(mc->bootd);
-	struct mem_link_device *mld = to_mem_link_device(ld);
+	u64 now;
+	int ret;
+
+	ret = rango_cp4a_bl2_check_poll(proof, mld, check_bl1);
+	if (ret)
+		return ret;
+	now = ktime_get_boottime_ns();
+	if (now >= proof->deadline_ns ||
+	    proof->deadline_ns - now <= (u64)max_us * NSEC_PER_USEC)
+		return -ETIMEDOUT;
+	usleep_range(min_us, max_us);
+	return rango_cp4a_bl2_check_poll(proof, mld, check_bl1);
+}
+
+static int check_boot_status_scoped(struct modem_ctl *mc, struct mem_link_device *mld,
+				    unsigned int count, bool check_bl1,
+				    struct rango_cp4a_bl2_proof *proof)
+{
+	const u32 expected = check_bl1 ? BOOT_STAGE_BL1_DOWNLOAD_DONE_MASK :
+					 BOOT_STAGE_5400_DONE_MASK;
 	bool check_done = false;
-	int cnt = 0;
+	unsigned int cnt = 0;
 	u32 val, otp_ver, sub_boot_stage;
+	int ret;
 
 	do {
-		/* ensure that CP updates the value */
-		msleep(20);
+		/* Ensure that CP updates the value, within the private prep deadline. */
+		if (proof) {
+			ret = rango_dump_stage_wait(proof, mld, check_bl1, 20000, 20500);
+			if (ret)
+				return ret;
+		} else {
+			msleep(20);
+		}
 
 		val = ioread32(mld->msi_reg_base +
 			offsetof(struct msi_reg_type, boot_stage));
+		if (proof) {
+			if (val != expected)
+				continue;
+			/* Bind the evidence to this accepted sample, before any reread. */
+			if (!cnt) {
+				ret = rango_dump_stage_wait(proof, mld, check_bl1, 10000, 10500);
+				if (ret)
+					return ret;
+			}
+			return rango_cp4a_bl2_note(proof, check_bl1 ? RANGO_BL2_DONE1 :
+						  RANGO_BL2_DONE2, &val);
+		}
 		otp_ver = ioread32(mld->msi_reg_base +
 			offsetof(struct msi_reg_type, otp_version));
 		sub_boot_stage = ioread32(mld->msi_reg_base +
 			offsetof(struct msi_reg_type, sub_boot_stage));
-		mif_info_limited("boot_stage: %X sub_boot_stage: %X otp_version: %X (cnt %d)\n",
+		mif_info_limited("boot_stage: %X sub_boot_stage: %X otp_version: %X (cnt %u)\n",
 			val, sub_boot_stage, otp_ver, cnt);
-		if (val == (check_bl1 ? BOOT_STAGE_BL1_DOWNLOAD_DONE_MASK
-				: BOOT_STAGE_5400_DONE_MASK)) {
+		if (val == expected) {
 			check_done = true;
 			break;
 		}
 	} while (++cnt < count);
 
+	if (proof)
+		return -ETIMEDOUT;
 	if (!check_done) {
-		mif_err("ERR! boot_stage == 0x%X (cnt %d)\n", val, cnt);
+		mif_err("ERR! boot_stage == 0x%X (cnt %u)\n", val, cnt);
 		goto status_error;
 	}
 
-	mif_info("boot_stage == 0x%X (cnt %d)\n", val, cnt);
+	mif_info("boot_stage == 0x%X (cnt %u)\n", val, cnt);
 	if (cnt == 0)
 		msleep(10);
 
@@ -1912,6 +2025,577 @@ status_error:
 		print_doorbell_region(mc);
 	}
 	return -EFAULT;
+}
+
+static int check_boot_status(struct modem_ctl *mc, unsigned int count, bool check_bl1)
+{
+	struct link_device *ld = get_current_link(mc->bootd);
+
+	return check_boot_status_scoped(mc, to_mem_link_device(ld), count, check_bl1, NULL);
+}
+
+int s5100_rango_check_dump_stage(struct rango_cp4a_bl2_proof *proof, bool check_bl1)
+{
+	struct modem_ctl *mc;
+	struct link_device *ld;
+	int ret;
+
+	if (!proof)
+		return -EINVAL;
+	ret = rango_cp4a_bl2_check_poll(proof, proof->mld, check_bl1);
+	if (ret)
+		return ret;
+	mc = proof->mc;
+	ld = mc->bootd ? get_current_link(mc->bootd) : NULL;
+	if (ld != &proof->mld->link_dev)
+		ret = -ESTALE;
+	else
+		ret = check_boot_status_scoped(mc, proof->mld, 200, check_bl1, proof);
+	if (ret)
+		proof->phase = RANGO_BL2_FAILED;
+	return ret;
+}
+
+#ifdef PIXEL_IOMMU
+static int s5100_rango_relink_has_time(const struct rango_cp4a_bl2_proof *proof, u64 needed_ns)
+{
+	u64 now = ktime_get_boottime_ns();
+
+	if (now >= proof->deadline_ns || proof->deadline_ns - now <= needed_ns)
+		return -ETIMEDOUT;
+	return 0;
+}
+#endif
+
+#if defined(PIXEL_IOMMU) && IS_REACHABLE(CONFIG_CP_PMIC)
+static int s5100_rango_reset_line(const struct rango_cp4a_bl2_proof *proof,
+				 struct gpio_desc *desc, int value, unsigned int delay_us)
+{
+	unsigned int tolerance = delay_us ? 1000 : 0;
+	int initial, ret;
+
+	ret = s5100_rango_relink_has_time(proof, (u64)(delay_us + tolerance) * NSEC_PER_USEC);
+	if (ret)
+		return ret;
+	initial = gpiod_get_raw_value_cansleep(desc);
+	if (initial < 0)
+		return initial;
+	ret = gpiod_set_raw_value_cansleep(desc, value);
+	if (ret)
+		return ret;
+	if (delay_us && initial != value) {
+		ret = s5100_rango_relink_has_time(proof, (u64)(delay_us + tolerance) * NSEC_PER_USEC);
+		if (ret)
+			return ret;
+		usleep_range(delay_us, delay_us + tolerance);
+	}
+	ret = gpiod_get_raw_value_cansleep(desc);
+	if (ret != value)
+		return ret < 0 ? ret : -EIO;
+	return s5100_rango_relink_has_time(proof, 0);
+}
+#endif
+
+int s5100_rango_warm_dump_reset(struct rango_cp4a_bl2_proof *proof, struct device *provider,
+			       struct rango_pcie_rpm_topology *topology, bool *changed)
+{
+#if defined(PIXEL_IOMMU) && IS_REACHABLE(CONFIG_CP_PMIC)
+	enum { DUMP_NOTI, PM_WRST, AP_WRST, CP_WRST, AP_ACTIVE };
+	const unsigned int lines[] = {
+		[DUMP_NOTI] = CP_GPIO_AP2CP_DUMP_NOTI,
+		[PM_WRST] = CP_GPIO_AP2CP_PM_WRST_N,
+		[AP_WRST] = CP_GPIO_AP2CP_CP_WRST_N,
+		[CP_WRST] = CP_GPIO_CP2AP_CP_WRST_N,
+		[AP_ACTIVE] = CP_GPIO_AP2CP_AP_ACTIVE,
+	};
+	struct gpio_desc *desc[ARRAY_SIZE(lines)];
+	struct modem_ctl *mc;
+	unsigned int i;
+	int ret;
+
+	if (!proof || !provider || !topology || !changed || !topology->count ||
+	    !topology->accounted_preflight || topology->devs[0] != provider)
+		return -EINVAL;
+	ret = rango_cp4a_bl2_check_msi(proof, proof->mld, RANGO_BL2_INITIAL_DOWN);
+	if (ret)
+		return ret;
+	mc = proof->mc;
+	if (IS_ENABLED(CONFIG_CP_WRESET_WA) || IS_ENABLED(CONFIG_LINK_DEVICE_PCIE_GPIO_WA) ||
+	    READ_ONCE(mc->s5100_cp_reset_required) || !mc->pmic_dev)
+		return -EOPNOTSUPP;
+	if (!mutex_trylock(&mc->pcie_onoff_lock))
+		return -EAGAIN;
+	if (!mutex_trylock(&mc->pcie_check_lock)) {
+		ret = -EAGAIN;
+		goto unlock_onoff;
+	}
+
+	ret = -ESTALE;
+	if (!cpif_pcie_is_google() || READ_ONCE(mc->pcie_powered_on) || !mc->bootd ||
+	    get_current_link(mc->bootd) != &proof->mld->link_dev)
+		goto unlock_check;
+	ret = google_pcie_rango_rpm_topology(provider, proof->ep, topology,
+					     RANGO_PCIE_RPM_ACCOUNT_RELINK_DOWN, proof->deadline_ns);
+	if (ret)
+		goto unlock_check;
+
+	for (i = 0; i < ARRAY_SIZE(lines); i++) {
+		desc[i] = mc->cp_gpio[lines[i]].desc;
+		if (!mc->cp_gpio[lines[i]].valid || IS_ERR_OR_NULL(desc[i])) {
+			ret = -ENXIO;
+			goto unlock_check;
+		}
+		ret = gpiod_get_direction(desc[i]);
+		if (ret != (i == CP_WRST)) {
+			ret = ret < 0 ? ret : -EOPNOTSUPP;
+			goto unlock_check;
+		}
+	}
+
+	ret = gpiod_get_raw_value_cansleep(desc[AP_WRST]);
+	if (ret != 1) {
+		ret = ret < 0 ? ret : -EIO;
+		goto unlock_check;
+	}
+	ret = rango_cp4a_bl2_check_msi(proof, proof->mld, RANGO_BL2_INITIAL_DOWN);
+	if (ret)
+		goto unlock_check;
+	/* The programmed delays alone can consume 20 poll intervals + 55 ms. */
+	ret = s5100_rango_relink_has_time(proof, 80ULL * NSEC_PER_MSEC);
+	if (ret)
+		goto unlock_check;
+
+	*changed = true;
+	ret = s5100_rango_reset_line(proof, desc[DUMP_NOTI], 1, 0);
+	if (!ret)
+		ret = s5100_rango_reset_line(proof, desc[PM_WRST], 1, 5000);
+	if (!ret)
+		ret = s5100_rango_reset_line(proof, desc[AP_WRST], 0, 0);
+	if (ret)
+		goto unlock_check;
+
+	proof->cp_wrst_low_seen = false;
+	for (i = 0; i < 20; i++) {
+		int level = gpiod_get_raw_value_cansleep(desc[CP_WRST]);
+
+		if (level < 0) {
+			ret = level;
+			goto unlock_check;
+		}
+		if (level == 0) {
+			proof->cp_wrst_low_seen = true;
+			break;
+		}
+		ret = s5100_rango_relink_has_time(proof, 1100ULL * NSEC_PER_USEC);
+		if (ret)
+			goto unlock_check;
+		usleep_range(1000, 1100);
+	}
+
+	/* A low CP mirror is an observation. The recorded C200 warm case
+	 * exhausted these polls and still completed the subsequent BL1.
+	 */
+	ret = s5100_rango_reset_line(proof, desc[PM_WRST], 0, 5000);
+	if (!ret)
+		ret = s5100_rango_reset_line(proof, desc[AP_WRST], 1, 45000);
+	if (!ret)
+		ret = pmic_rango_warm_reset_checked(mc->pmic_dev, proof->deadline_ns);
+	if (!ret)
+		ret = s5100_rango_reset_line(proof, desc[AP_ACTIVE], 1, 0);
+	if (ret)
+		goto unlock_check;
+	ret = google_pcie_rango_rpm_topology(provider, proof->ep, topology,
+					     RANGO_PCIE_RPM_ACCOUNT_RELINK_DOWN, proof->deadline_ns);
+	if (!ret)
+		ret = rango_cp4a_bl2_check_msi(proof, proof->mld, RANGO_BL2_INITIAL_DOWN);
+	if (!ret)
+		proof->phase = RANGO_BL2_WARM_RESET;
+
+unlock_check:
+	mutex_unlock(&mc->pcie_check_lock);
+unlock_onoff:
+	mutex_unlock(&mc->pcie_onoff_lock);
+	if (ret)
+		proof->phase = RANGO_BL2_FAILED;
+	return ret;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+int s5100_rango_drop_dump_link(struct rango_cp4a_bl2_proof *proof, struct device *provider,
+			      struct rango_pcie_rpm_topology *topology, bool *changed)
+{
+#ifdef PIXEL_IOMMU
+	struct mem_link_device *mld;
+	struct modem_ctl *mc;
+	struct gpio_desc *ap_wake;
+	enum rango_cp4a_bl2_phase expected;
+	unsigned long flags;
+	bool initial;
+	int ret;
+
+	if (!proof || !provider || !topology || !changed || !topology->count ||
+	    !topology->accounted_preflight || topology->devs[0] != provider)
+		return -EINVAL;
+
+	mld = proof->mld;
+	initial = proof->phase == RANGO_BL2_CLEAR1;
+	expected = initial ? RANGO_BL2_CLEAR1 : RANGO_BL2_CLEAR2;
+	ret = rango_cp4a_bl2_check_msi(proof, mld, expected);
+	if (ret)
+		return ret;
+	mc = proof->mc;
+	if (!mutex_trylock(&mc->pcie_onoff_lock))
+		return -EAGAIN;
+	if (!mutex_trylock(&mc->pcie_check_lock)) {
+		ret = -EAGAIN;
+		goto unlock_onoff;
+	}
+
+	ret = -ENOLINK;
+	if (!cpif_pcie_is_google() || !mc->bootd || get_current_link(mc->bootd) != &mld->link_dev ||
+	    !READ_ONCE(mc->pcie_registered) || !READ_ONCE(mc->pcie_powered_on) ||
+	    (!initial && s51xx_check_pcie_link_status(mc->pcie_ch_num) != 1))
+		goto unlock_check;
+	ap_wake = mc->cp_gpio[CP_GPIO_AP2CP_WAKEUP].desc;
+	if (!mc->cp_gpio[CP_GPIO_AP2CP_WAKEUP].valid || IS_ERR_OR_NULL(ap_wake)) {
+		ret = -ENXIO;
+		goto unlock_check;
+	}
+	if (!initial) {
+		ret = s5100_rango_relink_has_time(proof, (PCIE_TIMEOUT_MS + 37ULL) * NSEC_PER_MSEC);
+		if (ret)
+			goto unlock_check;
+
+		/* Match the stock dislink settle before testing the pending TX and wake. */
+		usleep_range(30000, 31000);
+		ret = rango_cp4a_bl2_check_msi(proof, mld, expected);
+		if (ret)
+			goto unlock_check;
+		ret = mif_gpio_get_value(&mc->cp_gpio[CP_GPIO_CP2AP_WAKEUP], false);
+		if (ret > 0)
+			ret = -EBUSY;
+		if (ret)
+			goto unlock_check;
+
+		spin_lock_irqsave(&mc->pcie_tx_lock, flags);
+		ret = mc->reserve_doorbell_int || check_mem_link_tx_pending(mld) ? -EBUSY : 0;
+		spin_unlock_irqrestore(&mc->pcie_tx_lock, flags);
+		if (ret)
+			goto unlock_check;
+	}
+	ret = s5100_rango_relink_has_time(proof, (PCIE_TIMEOUT_MS + 6ULL) * NSEC_PER_MSEC);
+	if (ret)
+		goto unlock_check;
+
+	*changed = true;
+	set_pcie_msi_int(&mld->link_dev, false);
+	ret = s5100_rango_relink_has_time(proof, (PCIE_TIMEOUT_MS + 6ULL) * NSEC_PER_MSEC);
+	if (ret)
+		goto unlock_check;
+	ret = gpiod_set_raw_value_cansleep(ap_wake, 0);
+	if (ret)
+		goto unlock_check;
+	usleep_range(5000, 6000);
+	ret = gpiod_get_raw_value_cansleep(ap_wake);
+	if (ret > 0)
+		ret = -EIO;
+	if (ret)
+		goto unlock_check;
+	ret = rango_cp4a_bl2_check_msi(proof, mld, expected);
+	if (ret)
+		goto unlock_check;
+	ret = s5100_rango_relink_has_time(proof, PCIE_TIMEOUT_MS * (u64)NSEC_PER_MSEC);
+	if (ret)
+		goto unlock_check;
+
+	ret = google_pcie_rango_relink_poweroff(provider, proof->ep, initial, proof->deadline_ns);
+	if (ret)
+		goto unlock_check;
+	spin_lock_irqsave(&mc->pcie_tx_lock, flags);
+	WRITE_ONCE(mc->pcie_powered_on, false);
+	reinit_completion(&mc->pcie_power_on_cmpl);
+	spin_unlock_irqrestore(&mc->pcie_tx_lock, flags);
+
+	ret = google_pcie_rango_rpm_topology(provider, proof->ep, topology,
+					     RANGO_PCIE_RPM_ACCOUNT_RELINK_DOWN, proof->deadline_ns);
+	if (!ret)
+		ret = s51xx_rango_iommu_drop_for_relink(mc, proof->ep, proof->deadline_ns);
+	if (!ret && initial) {
+		ret = rango_cp4a_bl2_check_msi(proof, mld, expected);
+		if (!ret)
+			proof->phase = RANGO_BL2_INITIAL_DOWN;
+	}
+unlock_check:
+	mutex_unlock(&mc->pcie_check_lock);
+unlock_onoff:
+	mutex_unlock(&mc->pcie_onoff_lock);
+	if (ret) {
+		proof->phase = RANGO_BL2_FAILED;
+		return ret;
+	}
+
+	if (initial)
+		return 0;
+	return rango_cp4a_bl2_wait_wakeup(proof, provider, topology);
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+int s5100_rango_restore_dump_link(struct rango_cp4a_bl2_proof *proof, struct device *provider,
+				 struct rango_pcie_rpm_topology *topology, bool *changed)
+{
+#ifdef PIXEL_IOMMU
+	struct mem_link_device *mld;
+	struct modem_ctl *mc;
+	struct gpio_desc *ap_wake;
+	enum rango_cp4a_bl2_phase expected, done;
+	unsigned long flags;
+	bool boot_rom;
+	int ret;
+
+	if (!proof || !provider || !topology || !changed || !topology->count ||
+	    !topology->accounted_preflight || topology->devs[0] != provider)
+		return -EINVAL;
+	mld = proof->mld;
+	boot_rom = proof->phase == RANGO_BL2_WARM_RESET;
+	expected = boot_rom ? RANGO_BL2_WARM_RESET : RANGO_BL2_WAKE;
+	done = boot_rom ? RANGO_BL2_ROM_READY : RANGO_BL2_RELINKED;
+	ret = rango_cp4a_bl2_check_msi(proof, mld, expected);
+	if (ret)
+		return ret;
+	mc = proof->mc;
+	if (!mutex_trylock(&mc->pcie_onoff_lock))
+		return -EAGAIN;
+	if (!mutex_trylock(&mc->pcie_check_lock)) {
+		ret = -EAGAIN;
+		goto unlock_onoff;
+	}
+
+	ret = -ESTALE;
+	if (!cpif_pcie_is_google() || !mc->bootd || get_current_link(mc->bootd) != &mld->link_dev ||
+	    !READ_ONCE(mc->pcie_registered) || READ_ONCE(mc->pcie_powered_on) ||
+	    READ_ONCE(mc->rango_iommu_fault) || !mld->msi_irq_base || mld->msi_irq_enabled)
+		goto unlock_check;
+	ret = google_pcie_rango_rpm_topology(provider, proof->ep, topology,
+					     RANGO_PCIE_RPM_ACCOUNT_RELINK_DOWN, proof->deadline_ns);
+	if (ret)
+		goto unlock_check;
+	if (boot_rom) {
+		/* The dump-ring owner must publish the stock magic before
+		 * ROM is powered. Match register_pcie's stock settle.
+		 */
+		ret = -ENODATA;
+		if (!mld->dpram_magic || !mld->legacy_link_dev.magic ||
+		    ioread32(mld->legacy_link_dev.magic) != mld->link_dev.magic_dump)
+			goto unlock_check;
+		ret = s5100_rango_relink_has_time(proof, (PCIE_TIMEOUT_MS + 201ULL) * NSEC_PER_MSEC);
+		if (ret)
+			goto unlock_check;
+		usleep_range(200000, 201000);
+		*changed = true;
+	} else {
+		ret = mif_gpio_get_value(&mc->cp_gpio[CP_GPIO_CP2AP_WAKEUP], false);
+		if (ret != 1) {
+			ret = ret < 0 ? ret : -EAGAIN;
+			goto unlock_check;
+		}
+		ap_wake = mc->cp_gpio[CP_GPIO_AP2CP_WAKEUP].desc;
+		if (!mc->cp_gpio[CP_GPIO_AP2CP_WAKEUP].valid || IS_ERR_OR_NULL(ap_wake)) {
+			ret = -ENXIO;
+			goto unlock_check;
+		}
+		ret = s5100_rango_relink_has_time(proof, (PCIE_TIMEOUT_MS + 6ULL) * NSEC_PER_MSEC);
+		if (ret)
+			goto unlock_check;
+
+		*changed = true;
+		ret = gpiod_set_raw_value_cansleep(ap_wake, 1);
+		if (ret)
+			goto unlock_check;
+		usleep_range(5000, 6000);
+		ret = gpiod_get_raw_value_cansleep(ap_wake);
+		if (ret != 1) {
+			ret = ret < 0 ? ret : -EIO;
+			goto unlock_check;
+		}
+	}
+	ret = rango_cp4a_bl2_check_msi(proof, mld, expected);
+	if (ret)
+		goto unlock_check;
+	ret = s5100_rango_relink_has_time(proof, PCIE_TIMEOUT_MS * (u64)NSEC_PER_MSEC);
+	if (ret)
+		goto unlock_check;
+
+	ret = google_pcie_rango_relink_poweron(provider, proof->ep, boot_rom, shm_get_msi_base(),
+					       proof->deadline_ns);
+	if (ret)
+		goto unlock_check;
+	spin_lock_irqsave(&mc->pcie_tx_lock, flags);
+	WRITE_ONCE(mc->pcie_powered_on, true);
+	spin_unlock_irqrestore(&mc->pcie_tx_lock, flags);
+
+	if (!device_trylock(&proof->ep->dev)) {
+		ret = -EAGAIN;
+		goto unlock_check;
+	}
+	if (!device_is_registered(&proof->ep->dev) || proof->ep->driver != &mc->pci_driver ||
+	    proof->ep != READ_ONCE(mc->s51xx_pdev)) {
+		ret = -ESTALE;
+	} else {
+		ret = s51xx_rango_iommu_restore_relink(mc, boot_rom, proof->deadline_ns);
+		if (!ret)
+			ret = s51xx_rango_restore_relink(proof->ep, boot_rom, proof->deadline_ns);
+	}
+	device_unlock(&proof->ep->dev);
+	if (ret)
+		goto unlock_check;
+
+	ret = rango_cp4a_bl2_check_msi(proof, mld, expected);
+	if (ret)
+		goto unlock_check;
+	/* The reserved dump-ring path and the ROM acceptance both poll. */
+	if (!boot_rom && !rango_dump_rx_prepared_by_current(mld))
+		set_pcie_msi_int(&mld->link_dev, true);
+	ret = rango_cp4a_bl2_note(proof, done, NULL);
+	if (!ret && !boot_rom && !rango_dump_rx_prepared_by_current(mld))
+		complete_all(&mc->pcie_power_on_cmpl);
+unlock_check:
+	mutex_unlock(&mc->pcie_check_lock);
+unlock_onoff:
+	mutex_unlock(&mc->pcie_onoff_lock);
+	if (ret)
+		proof->phase = RANGO_BL2_FAILED;
+	return ret;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+int s5100_rango_clear_first_stage(struct rango_cp4a_bl2_proof *proof, bool *changed)
+{
+	u32 cleared, sub_stage;
+	int ret;
+
+	if (!proof || !changed)
+		return -EINVAL;
+	ret = rango_cp4a_bl2_check_msi(proof, proof->mld, RANGO_BL2_IDLE);
+	if (ret)
+		return ret;
+	if (!(proof->mld->attrs & LINK_ATTR_XMIT_BTDLR_PCIE))
+		return -EOPNOTSUPP;
+
+	*changed = true;
+	s5100_clear_boot_msi_fields(proof->mld, &cleared, &sub_stage);
+	if (sub_stage) {
+		proof->phase = RANGO_BL2_FAILED;
+		return -EBADMSG;
+	}
+	return rango_cp4a_bl2_note(proof, RANGO_BL2_CLEAR1, &cleared);
+}
+
+static u32 s5100_clear_download_stage(struct mem_link_device *mld)
+{
+	void __iomem *stage = mld->msi_reg_base + offsetof(struct msi_reg_type, boot_stage);
+
+	iowrite32(0, stage);
+	return ioread32(stage);
+}
+
+int s5100_rango_clear_dump_stage(struct rango_cp4a_bl2_proof *proof, bool *changed)
+{
+	struct modem_ctl *mc;
+	u32 cleared;
+	int ret;
+
+	if (!proof || !changed)
+		return -EINVAL;
+	ret = rango_cp4a_bl2_check_msi(proof, proof->mld, RANGO_BL2_DONE2);
+	if (ret)
+		return ret;
+
+	mc = proof->mc;
+	if (!mc->bootd || get_current_link(mc->bootd) != &proof->mld->link_dev)
+		return -ESTALE;
+
+	*changed = true;
+	cleared = s5100_clear_download_stage(proof->mld);
+	return rango_cp4a_bl2_note(proof, RANGO_BL2_CLEAR2, &cleared);
+}
+
+static void s5100_publish_boot_img(struct mem_link_device *mld, unsigned long addr, u32 size)
+{
+	iowrite32(PADDR_LO(addr),
+		  mld->msi_reg_base + offsetof(struct msi_reg_type, img_addr_lo));
+	iowrite32(PADDR_HI(addr),
+		  mld->msi_reg_base + offsetof(struct msi_reg_type, img_addr_hi));
+	iowrite32(size, mld->msi_reg_base + offsetof(struct msi_reg_type, img_size));
+}
+
+/* The caller holds the map lock from the verified copy through this write. */
+int s5100_rango_kick_dump_image(struct rango_cp4a_bl2_proof *proof, bool bl1,
+			       u32 offset, u32 size)
+{
+	struct mem_link_device *mld = proof->mld;
+	struct modem_ctl *mc = proof->mc;
+	struct s51xx_pcie *pcie;
+	enum rango_cp4a_bl2_phase expected = bl1 ? RANGO_BL2_ROM_READY : RANGO_BL2_DONE1;
+	u16 command;
+	int ret;
+
+	lockdep_assert_held(&mld->vmap_lock);
+	ret = rango_cp4a_bl2_check_msi(proof, mld, expected);
+	if (ret)
+		return ret;
+	if (!mutex_trylock(&mc->pcie_onoff_lock))
+		return -EAGAIN;
+	if (!mutex_trylock(&mc->pcie_check_lock)) {
+		ret = -EAGAIN;
+		goto unlock_onoff;
+	}
+
+	ret = -ENOLINK;
+	pcie = pci_get_drvdata(proof->ep);
+	if (!cpif_pcie_is_google() || !mc->bootd ||
+	    get_current_link(mc->bootd) != &mld->link_dev ||
+	    !READ_ONCE(mc->pcie_registered) || !READ_ONCE(mc->pcie_powered_on) ||
+	    !pcie || !READ_ONCE(pcie->link_status) || !pcie->doorbell_addr ||
+	    pcie_get_cpl_timeout_state(mc->pcie_ch_num) ||
+	    pcie_get_sudden_linkdown_state(mc->pcie_ch_num) ||
+	    s51xx_check_pcie_link_status(mc->pcie_ch_num) != 1)
+		goto unlock_check;
+
+	if (pci_read_config_word(proof->ep, PCI_COMMAND, &command) ||
+	    command == U16_MAX ||
+	    (command & (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)) !=
+			(PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)) {
+		ret = -EIO;
+		goto unlock_check;
+	}
+
+	ret = rango_cp4a_bl2_check_msi(proof, mld, expected);
+	if (ret)
+		goto unlock_check;
+	s5100_publish_boot_img(mld, cp_shmem_get_base(0, SHMEM_IPC) + offset, size);
+	if (ktime_get_boottime_ns() >= proof->deadline_ns) {
+		ret = -ETIMEDOUT;
+		goto unlock_check;
+	}
+
+	iowrite32(mld->intval_ap2cp_msg, pcie->doorbell_addr);
+	if (ioread32(pcie->doorbell_addr) == U32_MAX) {
+		ret = -EIO;
+		goto unlock_check;
+	}
+
+	ret = rango_cp4a_bl2_check_msi(proof, mld, expected);
+unlock_check:
+	mutex_unlock(&mc->pcie_check_lock);
+unlock_onoff:
+	mutex_unlock(&mc->pcie_onoff_lock);
+	return ret;
 }
 
 static int set_cp_rom_boot_img(struct mem_link_device *mld)
@@ -1933,12 +2617,7 @@ static int set_cp_rom_boot_img(struct mem_link_device *mld)
 
 	boot_img_addr = cp_shmem_get_base(modem->cp_num, SHMEM_IPC) + mld->boot_img_offset;
 
-	iowrite32(PADDR_LO(boot_img_addr),
-		  mld->msi_reg_base + offsetof(struct msi_reg_type, img_addr_lo));
-	iowrite32(PADDR_HI(boot_img_addr),
-		  mld->msi_reg_base + offsetof(struct msi_reg_type, img_addr_hi));
-	iowrite32(mld->boot_img_size,
-		  mld->msi_reg_base + offsetof(struct msi_reg_type, img_size));
+	s5100_publish_boot_img(mld, boot_img_addr, mld->boot_img_size);
 
 	mif_info("boot_img addr:0x%lX size:0x%X\n", boot_img_addr, mld->boot_img_size);
 
@@ -2039,7 +2718,7 @@ static int start_normal_boot(struct modem_ctl *mc)
 		if (ret < 0)
 			goto status_error;
 
-		s5100_poweron_pcie(mc, LINK_MODE_MAX_SPEED_BOOTING);
+		ret = s5100_poweron_pcie(mc, LINK_MODE_MAX_SPEED_BOOTING);
 	} else {
 		ret = check_cp_status(mc, 200, false);
 		if (ret < 0)
@@ -2219,8 +2898,7 @@ static int start_normal_boot_bootloader(struct modem_ctl *mc)
 		if (ret < 0)
 			goto status_error;
 
-		iowrite32(0, mld->msi_reg_base + offsetof(struct msi_reg_type, boot_stage));
-		val = (int)ioread32(mld->msi_reg_base + offsetof(struct msi_reg_type, boot_stage));
+		val = (int)s5100_clear_download_stage(mld);
 		mif_info("Clear boot_stage == 0x%X\n", val);
 
 		s5100_poweroff_pcie(mc, false);
@@ -2229,7 +2907,7 @@ static int start_normal_boot_bootloader(struct modem_ctl *mc)
 		if (ret < 0)
 			goto status_error;
 
-		s5100_poweron_pcie(mc, LINK_MODE_MAX_SPEED_BOOTING);
+		ret = s5100_poweron_pcie(mc, LINK_MODE_MAX_SPEED_BOOTING);
 	}
 
 status_error:
@@ -2303,6 +2981,11 @@ exit:
 static void trigger_cp_crash_work(struct work_struct *ws)
 {
 	struct modem_ctl *mc = container_of(ws, struct modem_ctl, crash_work);
+
+	CLASS(rango_user, work_scope)(&mc->work_gate);
+
+	if (!work_scope)
+		return;
 
 	trigger_cp_crash_internal(mc);
 }
@@ -2408,7 +3091,7 @@ static int start_dump_boot(struct modem_ctl *mc)
 		if (err < 0)
 			goto status_error;
 
-		s5100_poweron_pcie(mc, LINK_MODE_MAX_SPEED_BOOTING);
+		err = s5100_poweron_pcie(mc, LINK_MODE_MAX_SPEED_BOOTING);
 	} else {
 		err = check_cp_status(mc, 200, false);
 		if (err < 0)
@@ -2511,8 +3194,7 @@ static int start_dump_boot_bootloader(struct modem_ctl *mc)
 		if (ret < 0)
 			goto status_error;
 
-		iowrite32(0, mld->msi_reg_base + offsetof(struct msi_reg_type, boot_stage));
-		val = (int)ioread32(mld->msi_reg_base + offsetof(struct msi_reg_type, boot_stage));
+		val = (int)s5100_clear_download_stage(mld);
 		mif_info("Clear boot_stage == 0x%X\n", val);
 
 		s5100_poweroff_pcie(mc, false);
@@ -2521,7 +3203,7 @@ static int start_dump_boot_bootloader(struct modem_ctl *mc)
 		if (ret < 0)
 			goto status_error;
 
-		s5100_poweron_pcie(mc, LINK_MODE_MAX_SPEED_BOOTING);
+		ret = s5100_poweron_pcie(mc, LINK_MODE_MAX_SPEED_BOOTING);
 	}
 
 status_error:
@@ -2576,7 +3258,7 @@ static int start_dump_boot_partial(struct modem_ctl *mc)
 		if (err < 0)
 			goto status_error;
 
-		s5100_poweron_pcie(mc, LINK_MODE_MAX_SPEED_BOOTING);
+		err = s5100_poweron_pcie(mc, LINK_MODE_MAX_SPEED_BOOTING);
 	} else {
 		mif_err("ERR! LINK_ATTR_XMIT_BTDLR_PCIE is not set\n");
 		err = -EFAULT;
@@ -2688,6 +3370,7 @@ static int s5100_poweroff_pcie(struct modem_ctl *mc, bool force_off)
 	mif_gpio_set_value(&mc->cp_gpio[CP_GPIO_AP2CP_WAKEUP], 0, 5);
 	print_mc_state(mc);
 
+	cpif_trace_pcie_power(mc);
 	CPIF_TIME_AND_CHECK("pcie_poweroff", PCIE_TIMEOUT_MS,
 		pcie_poweroff(mc->pcie_ch_num);
 	);
@@ -2733,6 +3416,7 @@ int s5100_poweron_pcie(struct modem_ctl *mc, enum link_mode mode)
 {
 	struct link_device *ld;
 	struct mem_link_device *mld;
+	bool acquired_wake_lock = false;
 	bool force_crash = false;
 	unsigned long flags;
 	bool boot_on = (mode == LINK_MODE_MIN_SPEED_BOOTING);
@@ -2754,6 +3438,10 @@ int s5100_poweron_pcie(struct modem_ctl *mc, enum link_mode mode)
 	mutex_lock(&mc->pcie_onoff_lock);
 	mutex_lock(&mc->pcie_check_lock);
 	mif_debug("+++ mode: %d\n", mode);
+	if (READ_ONCE(mc->rango_iommu_fault)) {
+		ret = -EUCLEAN;
+		goto mapping_failed;
+	}
 	if (mc->pcie_powered_on &&
 			(s51xx_check_pcie_link_status(mc->pcie_ch_num) != 0)) {
 		mif_info("Skip pci power on: already powered on\n");
@@ -2771,8 +3459,10 @@ int s5100_poweron_pcie(struct modem_ctl *mc, enum link_mode mode)
 		goto exit;
 	}
 
-	if (!cpif_wake_lock_active(mc->ws))
+	if (!cpif_wake_lock_active(mc->ws)) {
 		cpif_wake_lock(mc->ws);
+		acquired_wake_lock = true;
+	}
 
 	if (!boot_on)
 		mif_gpio_set_value(&mc->cp_gpio[CP_GPIO_AP2CP_WAKEUP], 1, 5);
@@ -2786,11 +3476,15 @@ int s5100_poweron_pcie(struct modem_ctl *mc, enum link_mode mode)
 	/* wait Tx done if it is running */
 	spin_unlock_irqrestore(&mc->pcie_tx_lock, flags);
 
-	if (pcie_get_sudden_linkdown_state(mc->pcie_ch_num))
+	if (pcie_get_sudden_linkdown_state(mc->pcie_ch_num)) {
+		cpif_trace_pcie_power(mc);
 		pcie_set_ready_cto_recovery(mc->pcie_ch_num);
+	}
 
-	if (pcie_get_cpl_timeout_state(mc->pcie_ch_num))
+	if (pcie_get_cpl_timeout_state(mc->pcie_ch_num)) {
+		cpif_trace_pcie_power(mc);
 		pcie_set_ready_cto_recovery(mc->pcie_ch_num);
+	}
 
 	pcie_set_msi_ctrl_addr(mc->pcie_ch_num, shm_get_msi_base());
 
@@ -2807,6 +3501,7 @@ int s5100_poweron_pcie(struct modem_ctl *mc, enum link_mode mode)
 		width = boot_on ? 1 : 2;
 	}
 
+	cpif_trace_pcie_power(mc);
 	CPIF_TIME_AND_CHECK("pcie_poweron", PCIE_TIMEOUT_MS,
 		ret = pcie_poweron(mc->pcie_ch_num, speed, width);
 	);
@@ -2822,8 +3517,11 @@ int s5100_poweron_pcie(struct modem_ctl *mc, enum link_mode mode)
 	    (mode == LINK_MODE_ADAPTIVE_SPEED_BOOTED) && mc->pcie_dynamic_spd_enabled)
 		pcie_change_link_speed(mc->pcie_ch_num, LINK_SPEED_GEN1);
 
-	if (mc->variant == MODEM_SEC_5400)
-		setup_iommu_mapping(mc, boot_on);
+	if (mc->variant == MODEM_SEC_5400) {
+		ret = setup_iommu_mapping(mc, boot_on);
+		if (ret && READ_ONCE(mc->rango_iommu_fault))
+			goto mapping_failed;
+	}
 
 	if (boot_on)
 		mif_info("PCIe gen1 linkup with CP ROM succeed.\n");
@@ -2873,8 +3571,10 @@ int s5100_poweron_pcie(struct modem_ctl *mc, enum link_mode mode)
 exit:
 	if (mc->variant == MODEM_SEC_5400 &&
 	    (pcie_get_sudden_linkdown_state(mc->pcie_ch_num) ||
-	     pcie_get_cpl_timeout_state(mc->pcie_ch_num)))
+	     pcie_get_cpl_timeout_state(mc->pcie_ch_num))) {
+		cpif_trace_pcie_power(mc);
 		pcie_set_ready_cto_recovery(mc->pcie_ch_num);
+	}
 
 	mif_debug("---\n");
 	mutex_unlock(&mc->pcie_check_lock);
@@ -2894,6 +3594,111 @@ exit:
 		s5100_force_crash_exit_ext(CRASH_REASON_PCIE_DOORBELL_FAILURE_POWERON);
 
 	return 0;
+
+mapping_failed:
+	/* Leave hardware for the separately checked stop, without a link ACK. */
+	mif_err("Rango IOVA fault, link bring-up blocked: %d\n", ret);
+	if (acquired_wake_lock)
+		cpif_wake_unlock(mc->ws);
+	mutex_unlock(&mc->pcie_check_lock);
+	mutex_unlock(&mc->pcie_onoff_lock);
+	return ret;
+}
+
+/*
+ * Close only the listed CPIF workers and TX timer bodies. The caller
+ * pins this CPIF binding and separately closes IRQ, NAPI, PM and RFS.
+ */
+int s5100_rango_close_async(struct modem_ctl *mc, u64 deadline_ns)
+{
+	struct mem_link_device *mld;
+	struct link_device *ld;
+	int ret = -EAGAIN;
+
+	if (!mc || !mc->work_gate.enabled || mc->pcie_ch_num || !mc->bootd)
+		return -EOPNOTSUPP;
+
+	ld = get_current_link(mc->bootd);
+	if (!ld || ld->mc != mc || ld->link_type != LINKDEV_PCIE || ld->sbd_ipc)
+		return -EOPNOTSUPP;
+	mld = to_mem_link_device(ld);
+
+	if (!mutex_trylock(&mc->rango_work_stop_lock))
+		return -EAGAIN;
+
+	if (ktime_get_boottime_ns() >= deadline_ns) {
+		ret = -ETIMEDOUT;
+		goto out;
+	}
+	ret = rango_user_close(&mc->user_gate);
+	if (ret)
+		goto out;
+
+	ret = rango_user_close(&mc->work_gate);
+	if (!mc->rango_work_disabled) {
+		disable_work(&mc->wakeup_work);
+		disable_work(&mc->suspend_work);
+		disable_work(&mc->ap2cp_wakeup_work);
+		disable_work(&mc->crash_work);
+#if IS_ENABLED(CONFIG_CPIF_AP_SUSPEND_DURING_VOICE_CALL)
+		disable_work(&mc->call_on_work);
+		disable_work(&mc->call_off_work);
+#endif
+		disable_work(&mld->page_reclaim_work);
+		disable_delayed_work(&mld->bootdump_rx_dwork);
+		mc->rango_work_disabled = true;
+	}
+	if (ret)
+		goto out;
+
+	if (hrtimer_try_to_cancel(&mld->tx_timer) < 0)
+		ret = -EAGAIN;
+#if IS_ENABLED(CONFIG_CP_PKTPROC_UL)
+	if (hrtimer_try_to_cancel(&mld->pktproc_tx_timer) < 0)
+		ret = -EAGAIN;
+#endif
+out:
+	if (ktime_get_boottime_ns() >= deadline_ns)
+		ret = -ETIMEDOUT;
+	mutex_unlock(&mc->rango_work_stop_lock);
+	return ret;
+}
+
+/*
+ * Close CPIF receive and event callback bodies after TX/work drains.
+ * Still requires hardware IRQ verification, source closure and device pins.
+ */
+int s5100_rango_close_rx(struct modem_ctl *mc, u64 deadline_ns)
+{
+#if IS_ENABLED(CONFIG_CP_PKTPROC)
+	struct mem_link_device *mld;
+#endif
+	int ret;
+
+	ret = s5100_rango_close_async(mc, deadline_ns);
+	if (ret)
+		return ret;
+
+#if IS_ENABLED(CONFIG_CP_PKTPROC)
+	mld = to_mem_link_device(get_current_link(mc->bootd));
+	if (READ_ONCE(mld->pktproc.perftest.test_run))
+		return -EBUSY;
+#endif
+	if (ktime_get_boottime_ns() >= deadline_ns)
+		return -ETIMEDOUT;
+
+	ret = rango_user_close(&mc->rx_gate);
+	if (ret)
+		return ktime_get_boottime_ns() < deadline_ns ? ret : -ETIMEDOUT;
+
+	/* No admitted GPIO handler can re-enable a line after this pass. */
+	mif_disable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_WAKEUP]);
+	mif_disable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_CP_ACTIVE]);
+#if !IS_ENABLED(CONFIG_CP_WRESET_WA)
+	mif_disable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_CP_WRST_N]);
+#endif
+
+	return ktime_get_boottime_ns() < deadline_ns ? 0 : -ETIMEDOUT;
 }
 
 void s5100_set_pcie_irq_affinity(struct modem_ctl *mc)

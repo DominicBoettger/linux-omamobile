@@ -77,7 +77,13 @@ static long toe_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
 {
 	struct clat_info clat;
 	u32 ready, num;
-	struct mem_link_device *mld = tc->mld;
+	struct mem_link_device *mld = READ_ONCE(tc->mld);
+	struct modem_ctl *mc = mld ? READ_ONCE(mld->link_dev.mc) : NULL;
+
+	CLASS(rango_user, ingress)(mc ? &mc->user_gate : NULL);
+
+	if (mc && !ingress)
+		return -ESHUTDOWN;
 
 	switch (cmd) {
 	case IOCTL_TOE_SET_CLAT_READY:

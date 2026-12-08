@@ -54,6 +54,14 @@ struct legacy_link_device {
 
 int create_legacy_link_device(struct mem_link_device *mld);
 int init_legacy_link(struct legacy_link_device *bl);
+bool rango_dump_rx_legacy_enter(struct mem_link_device *mld);
+void rango_dump_rx_legacy_leave(struct mem_link_device *mld);
+int rango_dump_rx_claim(struct mem_link_device *mld);
+int rango_dump_rx_reserve_prepare(struct mem_link_device *mld);
+bool rango_dump_rx_prepared_by_current(struct mem_link_device *mld);
+void rango_dump_rx_finish_prepare(struct mem_link_device *mld);
+int rango_dump_rx_take(struct mem_link_device *mld);
+int rango_dump_init_legacy_owned(struct mem_link_device *mld);
 int xmit_to_legacy_link(struct mem_link_device *mld, u8 ch,
 		struct sk_buff *skb, enum legacy_ipc_map legacy_buffer_index);
 struct sk_buff *recv_from_legacy_link(struct mem_link_device *mld,

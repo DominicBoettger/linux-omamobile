@@ -7,6 +7,8 @@
 #ifndef __MODEM_PRJ_H__
 #define __MODEM_PRJ_H__
 
+#include "rango-user-gate.h"
+#include "rango-rfs-witness.h"
 #include <linux/kernel.h>
 #include <linux/types.h>
 #include <linux/platform_device.h>
@@ -807,6 +809,15 @@ struct modem_ctl {
 	u32 tp_hysteresis;
 	bool pcie_dynamic_spd_enabled;
 	int irq_offset;
+	bool rango_iommu_fault;
+	struct rango_user_gate user_gate;
+	struct rango_user_gate work_gate;
+	struct rango_user_gate rx_gate;
+	struct mutex rango_work_stop_lock;
+	bool rango_work_disabled;
+	struct mutex rango_crash_stop_lock;
+	bool rango_crash_stop_attempted;
+	struct rango_rfs_witness rango_rfs;
 };
 
 static inline bool cp_offline(struct modem_ctl *mc)

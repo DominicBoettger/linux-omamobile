@@ -29,6 +29,8 @@
 #include <linux/delay.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/rango-reboot.h>
+#include "rango-crash-stop.h"
 #include <linux/dma-map-ops.h>
 #include <uapi/linux/in.h>
 #include <linux/inet.h>
@@ -49,6 +51,7 @@
 #include "modem_prj.h"
 #include "modem_variation.h"
 #include "modem_utils.h"
+#include "link_device.h"
 #if IS_REACHABLE(CONFIG_CP_PMIC)
 #include <soc/google/cp_pmic.h>
 #endif
@@ -99,6 +102,10 @@ static struct modem_shared *create_modem_shared_data(
 	return msd;
 }
 
+static bool rango_stop_user_gate;
+module_param(rango_stop_user_gate, bool, 0444);
+MODULE_PARM_DESC(rango_stop_user_gate, "Account Rango userspace CPIF ingress for a checked stop");
+
 static struct modem_ctl *create_modemctl_device(struct platform_device *pdev,
 		struct modem_shared *msd)
 {
@@ -122,6 +129,19 @@ static struct modem_ctl *create_modemctl_device(struct platform_device *pdev,
 		modemctl->variant = MODEM_SEC_5400;
 	else
 		modemctl->variant = MODEM_SEC_5300;
+
+	spin_lock_init(&modemctl->user_gate.lock);
+	modemctl->user_gate.enabled = rango_stop_user_gate &&
+		modemctl->variant == MODEM_SEC_5400 &&
+		of_machine_is_compatible("google,lga-rango");
+
+	spin_lock_init(&modemctl->work_gate.lock);
+	modemctl->work_gate.enabled = modemctl->user_gate.enabled;
+	spin_lock_init(&modemctl->rx_gate.lock);
+	modemctl->rx_gate.enabled = modemctl->user_gate.enabled;
+	mutex_init(&modemctl->rango_work_stop_lock);
+	mutex_init(&modemctl->rango_crash_stop_lock);
+	spin_lock_init(&modemctl->rango_rfs.lock);
 
 	modemctl->msd = msd;
 
@@ -702,6 +722,12 @@ static enum mif_sim_mode get_sim_mode(struct device_node *of_node)
 static ssize_t do_cp_crash_store(struct device *dev, struct device_attribute *attr,
 		const char *buf, size_t count)
 {
+	struct modem_ctl *mc = dev_get_drvdata(dev);
+	CLASS(rango_user, ingress)(&mc->user_gate);
+
+	if (!ingress)
+		return -ESHUTDOWN;
+
 	modem_force_crash_exit_ext(buf);
 
 	return count;
@@ -926,6 +952,10 @@ static int cpif_probe(struct platform_device *pdev)
 		mif_err("failed to register vendor hook\n");
 #endif
 
+	cpif_bootlog_expose(dev, ld);
+#if IS_ENABLED(CONFIG_SEC_MODEM_S5100)
+	rango_crash_transport_expose(modemctl);
+#endif
 	mif_info("%s: done ---\n", pdev->name);
 	return 0;
 
@@ -959,12 +989,27 @@ fail:
 	return err;
 }
 
+static bool rango_crash_shutdown_complete(struct device *dev, struct modem_ctl *mc)
+{
+	struct rango_rfs_receipt receipt;
+	u64 generation;
+
+	if (mc->variant != MODEM_SEC_5400 || READ_ONCE(mc->phone_state) != STATE_CRASH_EXIT ||
+	    READ_ONCE(mc->pcie_powered_on))
+		return false;
+
+	generation = rango_cp_stop_shutdown_generation(dev);
+	return generation && !rango_rfs_read_receipt(mc, generation, &receipt);
+}
+
 static void cpif_shutdown(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct modem_ctl *mc = dev_get_drvdata(dev);
 
-	if (mc->ops.power_shutdown)
+	if (rango_crash_shutdown_complete(dev, mc))
+		dev_info(dev, "Rango verified crash stop, skipping duplicate CP power shutdown\n");
+	else if (mc->ops.power_shutdown)
 		mc->ops.power_shutdown(mc);
 
 	mc->phone_state = STATE_OFFLINE;

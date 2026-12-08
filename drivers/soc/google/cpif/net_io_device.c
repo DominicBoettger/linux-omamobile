@@ -40,6 +40,11 @@ static int vnet_open(struct net_device *ndev)
 	struct link_device *ld;
 	int ret;
 
+	CLASS(rango_user, ingress)(&iod->mc->user_gate);
+
+	if (!ingress)
+		return -ESHUTDOWN;
+
 	atomic_inc(&iod->opened);
 
 	list_for_each_entry(ld, &msd->link_dev_list, list) {
@@ -119,7 +124,12 @@ static netdev_tx_t vnet_xmit(struct sk_buff *skb, struct net_device *ndev)
 	unsigned int tailroom;
 	unsigned int tx_bytes;
 	struct timespec64 ts;
-	bool pktproc_ul = vnet_pktproc_ul(ld);
+	bool pktproc_ul;
+
+	CLASS(rango_user, ingress)(&mc->user_gate);
+
+	if (!ingress)
+		goto drop;
 
 	if (unlikely(!cp_online(mc))) {
 		if (!netif_queue_stopped(ndev))
@@ -127,6 +137,8 @@ static netdev_tx_t vnet_xmit(struct sk_buff *skb, struct net_device *ndev)
 		/* Just drop the TX packet */
 		goto drop;
 	}
+
+	pktproc_ul = vnet_pktproc_ul(ld);
 
 	/* Record the timestamp */
 	ktime_get_ts64(&ts);

@@ -21,6 +21,7 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
+#include <linux/ktime.h>
 #include <linux/irq.h>
 #include <linux/gpio.h>
 #include <linux/delay.h>
@@ -29,6 +30,7 @@
 #include <linux/pci.h>
 #include <linux/seq_file.h>
 #include <linux/pm_runtime.h>
+#include <linux/rango-reboot.h>
 #include <linux/dma-map-ops.h>
 #include <linux/exynos-pci-ctrl.h>
 
@@ -36,6 +38,7 @@
 #include "modem_utils.h"
 #include "modem_ctrl.h"
 #include "link_device_memory.h"
+#include "link_device.h"
 #include "s51xx_pcie.h"
 
 #define PCIE_ACK_F_ASPM_CONTROL		0x70C
@@ -80,17 +83,20 @@ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
 	u16 cmd;
 
 	if (s51xx_pcie->link_status == 0) {
+		cpif_trace_doorbell(mc, CPIF_TRACE_DB_DISABLED, 0);
 		mif_err_limited("Can't send Interrupt(not enabled)!!!\n");
 		return -EAGAIN;
 	}
 
 	if (pcie_get_cpl_timeout_state(s51xx_pcie->pcie_channel_num)) {
+		cpif_trace_doorbell(mc, CPIF_TRACE_DB_CTO, mc->pcie_cto_retry_cnt);
 		mif_err_limited("Can't send Interrupt(cto_retry_cnt: %d)!!!\n",
 				mc->pcie_cto_retry_cnt);
 		return 0;
 	}
 
 	if (s51xx_check_pcie_link_status(s51xx_pcie->pcie_channel_num) == 0) {
+		cpif_trace_doorbell(mc, CPIF_TRACE_DB_LINK_DOWN, 0);
 		mif_err_limited("Can't send Interrupt(not linked)!!!\n");
 		goto check_cpl_timeout;
 	}
@@ -122,6 +128,7 @@ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
 		} while (cnt < 10);
 
 		if (cnt >= 10) {
+			cpif_trace_doorbell(mc, CPIF_TRACE_DB_CMD_ERROR, cmd);
 			mif_err_limited("BME is not set(cnt=%d)\n", cnt);
 			pcie_register_dump(s51xx_pcie->pcie_channel_num);
 			goto check_cpl_timeout;
@@ -154,6 +161,8 @@ send_doorbell_again:
 
 	if (reg == 0xffffffff) {
 		count++;
+		if (count == 1)
+			cpif_trace_doorbell(mc, CPIF_TRACE_DB_READBACK_ERROR, reg);
 		if (count < 100) {
 			if (!in_interrupt())
 				udelay(1000); /* 1ms */
@@ -165,6 +174,7 @@ send_doorbell_again:
 
 			goto send_doorbell_again;
 		}
+		cpif_trace_doorbell(mc, CPIF_TRACE_DB_RETRIES_EXHAUSTED, count);
 		mif_err("[Need to CHECK] Can't send doorbell int (0x%x)\n", reg);
 		pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &reg);
 		mif_err("Check BAR0 register : %#x\n", reg);
@@ -173,6 +183,7 @@ send_doorbell_again:
 		goto check_cpl_timeout;
 	}
 
+	cpif_trace_doorbell(mc, CPIF_TRACE_DB_READBACK, reg);
 	return 0;
 
 check_cpl_timeout:
@@ -269,45 +280,74 @@ static void s51xx_pcie_release_bars(struct pci_dev *pdev)
 	}
 }
 
-void s51xx_pcie_restore_state(struct pci_dev *pdev, bool boot_on,
-			      enum modem_variant variant)
+static int s51xx_pcie_restore_state_scoped(struct pci_dev *pdev, bool boot_on,
+					  enum modem_variant variant, u64 deadline_ns)
 {
 	struct s51xx_pcie *s51xx_pcie = pci_get_drvdata(pdev);
 	struct pci_driver *driver = pdev->driver;
 	struct modem_ctl *mc = container_of(driver, struct modem_ctl, pci_driver);
-	int ret;
+	struct pci_saved_state *saved;
+	int ret, link;
 	u32 val;
+	u16 command;
 
 	dev_dbg(&pdev->dev, "[%s]\n", __func__);
 
-	if (s51xx_check_pcie_link_status(s51xx_pcie->pcie_channel_num) == 0) {
+	if (deadline_ns && ktime_get_boottime_ns() >= deadline_ns)
+		return -ETIMEDOUT;
+	link = s51xx_check_pcie_link_status(s51xx_pcie->pcie_channel_num);
+	if (deadline_ns ? link != 1 : !link) {
 		mif_err("It's not Linked - Ignore restore state!!!\n");
-		return;
+		return -ENOLINK;
 	}
 
-	if (pci_set_power_state(pdev, PCI_D0))
+	ret = pci_set_power_state(pdev, PCI_D0);
+	if (ret) {
 		mif_err("Can't set D0 state!!!!\n");
+		if (deadline_ns)
+			return ret < 0 ? ret : -EIO;
+	}
 
 	if (!s51xx_pcie->pci_saved_configs &&
 	    !s51xx_pcie->first_pci_saved_configs)
 		dev_err(&pdev->dev, "[%s] s51xx pcie saved configs is NULL\n", __func__);
 
-	if (boot_on || !s51xx_pcie->pci_saved_configs)
-		pci_load_saved_state(pdev, s51xx_pcie->first_pci_saved_configs);
-	else
-		pci_load_saved_state(pdev, s51xx_pcie->pci_saved_configs);
+	saved = boot_on || !s51xx_pcie->pci_saved_configs ?
+		s51xx_pcie->first_pci_saved_configs : s51xx_pcie->pci_saved_configs;
+	if (deadline_ns && !saved)
+		return -ENODATA;
+	ret = pci_load_saved_state(pdev, saved);
+	if (deadline_ns && ret)
+		return ret;
+	if (deadline_ns && ktime_get_boottime_ns() >= deadline_ns)
+		return -ETIMEDOUT;
 	pci_restore_state(pdev);
 
 	pci_enable_wake(pdev, PCI_D0, 0);
 
-	ret = pci_enable_device(pdev);
-	if (ret)
+	ret = deadline_ns && pci_is_enabled(pdev) ? 0 : pci_enable_device(pdev);
+	if (ret) {
 		mif_err("Can't enable PCIe Device after linkup!\n");
+		if (deadline_ns)
+			return ret;
+	}
 
 	dev_dbg(&pdev->dev, "[%s] PCIe RC bme bit setting\n", __func__);
 	pci_set_master(pdev);
 
-	s51xx_pcie_chk_ep_conf(pdev);
+	if (!deadline_ns) {
+		s51xx_pcie_chk_ep_conf(pdev);
+	} else {
+		if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &val) ||
+		    val != (pdev->vendor | (u32)pdev->device << 16) ||
+		    pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+		    command == U16_MAX ||
+		    (command & (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)) !=
+				(PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER))
+			return -EIO;
+		if (ktime_get_boottime_ns() >= deadline_ns)
+			return -ETIMEDOUT;
+	}
 
 	if (variant != MODEM_SEC_5400) {
 		pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &val);
@@ -327,8 +367,25 @@ void s51xx_pcie_restore_state(struct pci_dev *pdev, bool boot_on,
 	else
 		s51xx_pcie_l1ss_ctrl(1, s51xx_pcie);
 
+	if (deadline_ns && ktime_get_boottime_ns() >= deadline_ns)
+		return -ETIMEDOUT;
 	s51xx_pcie->link_status = 1;
+	return 0;
 }
+
+void s51xx_pcie_restore_state(struct pci_dev *pdev, bool boot_on, enum modem_variant variant)
+{
+	s51xx_pcie_restore_state_scoped(pdev, boot_on, variant, 0);
+}
+
+#ifdef PIXEL_IOMMU
+int s51xx_rango_restore_relink(struct pci_dev *pdev, bool boot_on, u64 deadline_ns)
+{
+	if (!deadline_ns || !pdev || !pdev->driver || !pci_get_drvdata(pdev))
+		return -EINVAL;
+	return s51xx_pcie_restore_state_scoped(pdev, boot_on, MODEM_SEC_5400, deadline_ns);
+}
+#endif
 
 int s51xx_check_pcie_link_status(int ch_num)
 {
@@ -417,13 +474,188 @@ int s51xx_pcie_request_msi_int(struct pci_dev *pdev, int int_num,
 }
 
 #ifdef PIXEL_IOMMU
-int setup_iommu_mapping(struct modem_ctl *mc, bool boot_on)
+static bool rango_iommu_ownership;
+module_param(rango_iommu_ownership, bool, 0444);
+MODULE_PARM_DESC(rango_iommu_ownership, "Track exact Rango CPIF mapping ownership for stop diagnosis");
+
+#define RANGO_CP_IOMMU_MAPS	(BIT(SHMEM_IPC) | BIT(SHMEM_MSI) | BIT(SHMEM_PKTPROC) | 				 BIT(SHMEM_PKTPROC_UL) | BIT(SHMEM_GNSS_FW))
+#define RANGO_CP_IOMMU_BYTES_MAX	SZ_64M
+
+static int rango_iommu_walk(struct iommu_domain *domain, unsigned long iova,
+			   size_t size, bool expect_empty, u64 deadline_ns)
+{
+	size_t offset;
+
+	for (offset = 0; offset < size; offset += SZ_4K) {
+		/* Offset 1 distinguishes an unmapped page from a mapping to PA 0. */
+		unsigned long addr = iova + offset + 1;
+		phys_addr_t phys;
+
+		if (!(offset & (SZ_1M - 1))) {
+			cond_resched();
+			if (deadline_ns && ktime_get_boottime_ns() >= deadline_ns)
+				return -ETIMEDOUT;
+		}
+		phys = iommu_iova_to_phys(domain, addr);
+		if (expect_empty ? phys != 0 : phys != addr)
+			return expect_empty ? -EEXIST : -EUCLEAN;
+	}
+	return 0;
+}
+
+static int rango_iommu_record_map(struct rango_iommu_ledger *ledger,
+				 struct iommu_domain *domain, unsigned int id,
+				 unsigned long iova, size_t size, int prot, u64 deadline_ns)
+{
+	struct rango_iommu_range *range;
+	size_t total = size;
+	unsigned int i;
+	int ret = -EINVAL;
+
+	if (ledger->fault)
+		return -EUCLEAN;
+
+	if (!domain || !(domain->type & __IOMMU_DOMAIN_PAGING) ||
+	    !domain->ops || !domain->ops->iova_to_phys ||
+	    !domain->pgsize_bitmap || __ffs(domain->pgsize_bitmap) != ilog2(SZ_4K) ||
+	    id >= MAX_CP_SHMEM || !(RANGO_CP_IOMMU_MAPS & BIT(id)) ||
+	    !iova || !size || size > RANGO_CP_IOMMU_BYTES_MAX ||
+	    !IS_ALIGNED(iova | size, SZ_4K) || iova > ULONG_MAX - size)
+		goto fault;
+	if (ledger->domain && ledger->domain != domain) {
+		ret = -ESTALE;
+		goto fault;
+	}
+	ledger->domain = domain;
+
+	range = &ledger->ranges[id];
+	if (ledger->ever & BIT(id)) {
+		if (range->iova != iova || range->size != size) {
+			ret = -ESTALE;
+			goto fault;
+		}
+		if (ledger->active & BIT(id)) {
+			ret = rango_iommu_walk(domain, iova, size, false, deadline_ns);
+			if (ret)
+				goto fault;
+			return 0;
+		}
+	}
+
+	for_each_set_bit(i, &ledger->ever, MAX_CP_SHMEM) {
+		const struct rango_iommu_range *other = &ledger->ranges[i];
+
+		if (i == id)
+			continue;
+		if (iova < other->iova + other->size && other->iova < iova + size) {
+			ret = -EEXIST;
+			goto fault;
+		}
+		total += other->size;
+	}
+	if (total > RANGO_CP_IOMMU_BYTES_MAX) {
+		ret = -E2BIG;
+		goto fault;
+	}
+	ret = rango_iommu_walk(domain, iova, size, true, deadline_ns);
+	if (ret)
+		goto fault;
+	if (deadline_ns && ktime_get_boottime_ns() >= deadline_ns)
+		return -ETIMEDOUT;
+	ret = iommu_map(domain, iova, iova, size, prot, GFP_KERNEL);
+	if (ret)
+		goto fault;
+
+	*range = (struct rango_iommu_range) { .iova = iova, .size = size };
+	ledger->ever |= BIT(id);
+	ledger->active |= BIT(id);
+	return deadline_ns && ktime_get_boottime_ns() >= deadline_ns ? -ETIMEDOUT : 0;
+
+fault:
+	if (ret != -ETIMEDOUT || !deadline_ns)
+		ledger->fault = true;
+	return ret;
+}
+
+static int rango_iommu_drop_maps(struct rango_iommu_ledger *ledger,
+				struct iommu_domain *domain, u64 deadline_ns)
+{
+	unsigned int i;
+	int ret = ledger->fault ? -EUCLEAN : 0;
+
+	if (!ledger->domain)
+		return ret;
+	if (!domain || ledger->domain != domain) {
+		ledger->fault = true;
+		return -ESTALE;
+	}
+	for_each_set_bit(i, &ledger->active, MAX_CP_SHMEM) {
+		const struct rango_iommu_range *range = &ledger->ranges[i];
+
+		int walk;
+
+		/* A short earlier unmap never grants another attempt. */
+		if (ledger->failed_unmap & BIT(i))
+			continue;
+		/* A missing or replaced page makes this entire unmap unsafe. */
+		walk = rango_iommu_walk(domain, range->iova, range->size, false, deadline_ns);
+		if (walk == -ETIMEDOUT || (deadline_ns && ktime_get_boottime_ns() >= deadline_ns))
+			return -ETIMEDOUT;
+		if (walk) {
+			ledger->fault = true;
+			if (!ret)
+				ret = -EUCLEAN;
+			continue;
+		}
+		if (iommu_unmap(domain, range->iova, range->size) != range->size) {
+			ledger->failed_unmap |= BIT(i);
+			ledger->fault = true;
+			ret = -EIO;
+			continue;
+		}
+		ledger->active &= ~BIT(i);
+		if (deadline_ns && ktime_get_boottime_ns() >= deadline_ns)
+			return -ETIMEDOUT;
+	}
+	return ret;
+}
+
+static int rango_iommu_verify_empty(struct rango_iommu_ledger *ledger,
+				   struct iommu_domain *domain, u64 deadline_ns)
+{
+	unsigned int i;
+	int ret;
+
+	if (!deadline_ns || ktime_get_boottime_ns() >= deadline_ns)
+		return -ETIMEDOUT;
+	if (!domain || ledger->domain != domain)
+		return -ESTALE;
+	if (ledger->fault)
+		return -EUCLEAN;
+	if (ledger->ever != RANGO_CP_IOMMU_MAPS || ledger->active)
+		return -ENODATA;
+
+	for_each_set_bit(i, &ledger->ever, MAX_CP_SHMEM) {
+		const struct rango_iommu_range *range = &ledger->ranges[i];
+
+		ret = rango_iommu_walk(domain, range->iova, range->size, true, deadline_ns);
+		if (ret == -EEXIST)
+			ledger->fault = true;
+		if (ret)
+			return ret;
+	}
+	return ktime_get_boottime_ns() < deadline_ns ? 0 : -ETIMEDOUT;
+}
+
+static int setup_iommu_mapping_scoped(struct modem_ctl *mc, bool boot_on, u64 deadline_ns)
 {
 	struct iommu_domain *domain;
-	int rc, prot;
+	struct s51xx_pcie *ep;
+	int rc = 0, prot;
 	u32 size, id, aoc_addr;
 	unsigned long long phys_addr;
 	int atu_entry = 0;
+	bool aoc_mapped = false;
 
 #if IS_ENABLED(CONFIG_LINK_DEVICE_PCIE_IOMMU)
 	struct link_device *ld = get_current_link(mc->bootd);
@@ -432,15 +664,39 @@ int setup_iommu_mapping(struct modem_ctl *mc, bool boot_on)
 #endif
 
 	if (!mc->s51xx_pdev || mc->variant != MODEM_SEC_5400)
-		return 0;
+		return deadline_ns ? -ENODEV : 0;
 
+	ep = pci_get_drvdata(mc->s51xx_pdev);
+	if (deadline_ns && (!ep || !ep->track_iommu))
+		return -EOPNOTSUPP;
 	domain = iommu_get_domain_for_dev(&mc->s51xx_pdev->dev);
 	if (!domain) {
+		if (deadline_ns)
+			return -ENODEV;
+		if (ep->track_iommu) {
+			mutex_lock(&ep->iommu_ledger.lock);
+			ep->iommu_ledger.fault = true;
+			WRITE_ONCE(mc->rango_iommu_fault, true);
+			mutex_unlock(&ep->iommu_ledger.lock);
+		}
 		mif_err("no IOMMU domain for s51xx_pdev\n");
 		return -ENODEV;
 	}
 
+	if (deadline_ns) {
+		if (!mutex_trylock(&ep->iommu_ledger.lock))
+			return -EAGAIN;
+		rc = rango_iommu_verify_empty(&ep->iommu_ledger, domain, deadline_ns);
+		if (rc)
+			goto finish;
+	} else if (ep->track_iommu) {
+		mutex_lock(&ep->iommu_ledger.lock);
+	}
 	for (id = 0; id < MAX_CP_SHMEM; id++) {
+		if (deadline_ns && ktime_get_boottime_ns() >= deadline_ns) {
+			rc = -ETIMEDOUT;
+			break;
+		}
 		phys_addr = cp_shmem_get_base(mc->mdm_data->cp_num, id);
 		size = cp_shmem_get_size(mc->mdm_data->cp_num, id);
 		if (!phys_addr)
@@ -459,15 +715,27 @@ int setup_iommu_mapping(struct modem_ctl *mc, bool boot_on)
 
 		/* AOC SRAM is not mapped through IOMMU, we just need an ATU entry */
 		if (id == SHMEM_VSS) {
+			int atu_ret;
+
 			if (of_property_read_u32(mc->dev->of_node, "pci_aoc_addr", &aoc_addr)) {
 				mif_err("CP AoC base address is not defined in dts!\n");
+				if (deadline_ns) {
+					rc = -ENODATA;
+					break;
+				}
 				continue;
 			}
-			rc = google_pcie_inbound_atu_cfg(mc->pcie_ch_num, aoc_addr,
-							 phys_addr, size, atu_entry++);
-			if (rc) {
+			atu_ret = google_pcie_inbound_atu_cfg(mc->pcie_ch_num, aoc_addr,
+							      phys_addr, size, atu_entry++);
+			if (atu_ret) {
 				mif_err("RC ATU mapping failed for %#x -> %#llx (rc: %d)\n",
-					aoc_addr, phys_addr, rc);
+					aoc_addr, phys_addr, atu_ret);
+				if (deadline_ns) {
+					rc = atu_ret;
+					break;
+				}
+			} else {
+				aoc_mapped = true;
 			}
 			continue;
 		}
@@ -476,7 +744,7 @@ int setup_iommu_mapping(struct modem_ctl *mc, bool boot_on)
 		if (pcie_is_sysmmu_enabled(mc->pcie_ch_num) && (id == SHMEM_PKTPROC))
 			size = ppa->buff_rgn_offset;
 #endif
-		if (iommu_iova_to_phys(domain, phys_addr)) {
+		if (!ep->track_iommu && iommu_iova_to_phys(domain, phys_addr)) {
 			mif_info("Region %#llx (sz: %#x) already mapped!\n", phys_addr, size);
 			continue;
 		}
@@ -486,20 +754,66 @@ int setup_iommu_mapping(struct modem_ctl *mc, bool boot_on)
 		else
 			prot = IOMMU_READ | IOMMU_WRITE;
 
-		rc = iommu_map(domain, phys_addr, phys_addr, size, prot, GFP_KERNEL);
+		if (ep->track_iommu)
+			rc = rango_iommu_record_map(&ep->iommu_ledger, domain, id, phys_addr, size, prot,
+						    deadline_ns);
+		else
+			rc = iommu_map(domain, phys_addr, phys_addr, size, prot, GFP_KERNEL);
 		if (rc) {
 			mif_err("iommu_map failed for %#llx (sz: %#x, rc: %d)\n",
 				phys_addr, size, rc);
-			return rc;
+			break;
 		}
 	}
 
-	return 0;
+	if (deadline_ns && !rc) {
+		unsigned long expected = RANGO_CP_IOMMU_MAPS &
+			~BIT(boot_on ? SHMEM_GNSS_FW : SHMEM_MSI);
+		struct rango_iommu_ledger *ledger = &ep->iommu_ledger;
+
+		if (!aoc_mapped || ledger->active != expected) {
+			rc = -ENODATA;
+			goto finish;
+		}
+		for_each_set_bit(id, &expected, MAX_CP_SHMEM) {
+			const struct rango_iommu_range *range = &ledger->ranges[id];
+
+			rc = rango_iommu_walk(domain, range->iova, range->size, false, deadline_ns);
+			if (rc) {
+				if (rc != -ETIMEDOUT)
+					ledger->fault = true;
+				break;
+			}
+		}
+		if (!rc && ktime_get_boottime_ns() >= deadline_ns)
+			rc = -ETIMEDOUT;
+	}
+
+finish:
+	if (ep->track_iommu) {
+		if (deadline_ns ? ep->iommu_ledger.fault : rc != 0)
+			WRITE_ONCE(mc->rango_iommu_fault, true);
+		mutex_unlock(&ep->iommu_ledger.lock);
+	}
+	return rc;
+}
+
+int setup_iommu_mapping(struct modem_ctl *mc, bool boot_on)
+{
+	return setup_iommu_mapping_scoped(mc, boot_on, 0);
+}
+
+int s51xx_rango_iommu_restore_relink(struct modem_ctl *mc, bool boot_on, u64 deadline_ns)
+{
+	if (!deadline_ns)
+		return -EINVAL;
+	return setup_iommu_mapping_scoped(mc, boot_on, deadline_ns);
 }
 
 int reset_iommu_mapping(struct modem_ctl *mc)
 {
 	struct iommu_domain *domain;
+	struct s51xx_pcie *ep;
 	u32 size, id;
 	unsigned long long phys_addr;
 	size_t rc;
@@ -513,7 +827,20 @@ int reset_iommu_mapping(struct modem_ctl *mc)
 	if (!mc->s51xx_pdev || mc->variant != MODEM_SEC_5400)
 		return 0;
 
+	ep = pci_get_drvdata(mc->s51xx_pdev);
 	domain = iommu_get_domain_for_dev(&mc->s51xx_pdev->dev);
+	if (ep->track_iommu) {
+		int ret;
+
+		mutex_lock(&ep->iommu_ledger.lock);
+		ret = rango_iommu_drop_maps(&ep->iommu_ledger, domain, 0);
+		if (ret)
+			WRITE_ONCE(mc->rango_iommu_fault, true);
+		mutex_unlock(&ep->iommu_ledger.lock);
+		if (ret)
+			mif_err("Rango owned IOVA teardown failed: %d\n", ret);
+		return ret;
+	}
 	if (!domain)
 		return 0;
 
@@ -540,14 +867,96 @@ int reset_iommu_mapping(struct modem_ctl *mc)
 
 	return 0;
 }
+/*
+ * Preflight only. The caller pins the endpoint and domain throughout
+ * the stop. This checks history; the later teardown checks the pages.
+ */
+int s51xx_rango_iommu_started(struct modem_ctl *mc, struct pci_dev *pdev)
+{
+	struct s51xx_pcie *ep;
+	struct rango_iommu_ledger *ledger;
+	int ret = 0;
+
+	if (!pdev || pdev != READ_ONCE(mc->s51xx_pdev))
+		return -ENODEV;
+	ep = pci_get_drvdata(pdev);
+	if (!ep || !ep->track_iommu)
+		return -EOPNOTSUPP;
+	ledger = &ep->iommu_ledger;
+	if (!mutex_trylock(&ledger->lock))
+		return -EAGAIN;
+	if (ledger->fault)
+		ret = -EUCLEAN;
+	else if (ledger->ever != RANGO_CP_IOMMU_MAPS || !ledger->domain)
+		ret = -ENODATA;
+	else if (ledger->domain != iommu_get_domain_for_dev(&pdev->dev))
+		ret = -ESTALE;
+	mutex_unlock(&ledger->lock);
+	return ret;
+}
+
+/*
+ * Standalone proof component. Caller pins the bound endpoint and serializes
+ * CPIF, provider/binding and other DMA producers through the whole stop.
+ * This walks the IOMMU software page table and never accesses PCIe.
+ */
+int s51xx_rango_iommu_empty(struct modem_ctl *mc, struct pci_dev *pdev, u64 deadline_ns)
+{
+	struct s51xx_pcie *ep;
+	struct iommu_domain *domain;
+	int ret;
+
+	if (!pdev || pdev != READ_ONCE(mc->s51xx_pdev) || READ_ONCE(mc->pcie_powered_on))
+		return -ENODEV;
+
+	ep = pci_get_drvdata(pdev);
+	if (!ep || !ep->track_iommu)
+		return -EOPNOTSUPP;
+	if (!mutex_trylock(&ep->iommu_ledger.lock))
+		return -EAGAIN;
+	domain = iommu_get_domain_for_dev(&pdev->dev);
+	ret = rango_iommu_verify_empty(&ep->iommu_ledger, domain, deadline_ns);
+	if (ep->iommu_ledger.fault)
+		WRITE_ONCE(mc->rango_iommu_fault, true);
+	mutex_unlock(&ep->iommu_ledger.lock);
+	return ret;
+}
+int s51xx_rango_iommu_drop_for_relink(struct modem_ctl *mc, struct pci_dev *pdev, u64 deadline_ns)
+{
+	struct s51xx_pcie *ep;
+	struct iommu_domain *domain;
+	int ret;
+
+	if (!pdev || pdev != READ_ONCE(mc->s51xx_pdev) || READ_ONCE(mc->pcie_powered_on))
+		return -ENODEV;
+
+	ep = pci_get_drvdata(pdev);
+	if (!ep || !ep->track_iommu)
+		return -EOPNOTSUPP;
+	if (!mutex_trylock(&ep->iommu_ledger.lock))
+		return -EAGAIN;
+	domain = iommu_get_domain_for_dev(&pdev->dev);
+	ret = rango_iommu_drop_maps(&ep->iommu_ledger, domain, deadline_ns);
+	if (!ret)
+		ret = rango_iommu_verify_empty(&ep->iommu_ledger, domain, deadline_ns);
+	if (ep->iommu_ledger.fault)
+		WRITE_ONCE(mc->rango_iommu_fault, true);
+	mutex_unlock(&ep->iommu_ledger.lock);
+	return ret;
+}
 #endif
 
 static void s51xx_pcie_event_cb(pcie_notify_t *noti)
 {
 	struct pci_dev *pdev = noti->user;
 	struct pci_driver *driver = pdev->driver;
-	struct modem_ctl *mc = container_of(driver, struct modem_ctl, pci_driver);
+	struct modem_ctl *mc = driver ? container_of(driver, struct modem_ctl, pci_driver) : NULL;
 	enum pcie_event event = noti->event;
+
+	CLASS(rango_user, irq_scope)(mc ? &mc->rx_gate : NULL);
+
+	if (!irq_scope)
+		return;
 
 	mif_err("0x%X pcie event received!\n", event);
 
@@ -706,6 +1115,13 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	s51xx_pcie->irq_num_base = pdev->irq;
 	s51xx_pcie->link_status = 1;
 	s51xx_pcie->pcie_channel_num = mc->pcie_ch_num;
+#ifdef PIXEL_IOMMU
+	s51xx_pcie->track_iommu = rango_iommu_ownership &&
+		mc->variant == MODEM_SEC_5400 && mc->pcie_ch_num == 0 &&
+		!IS_ENABLED(CONFIG_LINK_DEVICE_PCIE_IOMMU) &&
+		of_machine_is_compatible("google,lga-rango");
+	mutex_init(&s51xx_pcie->iommu_ledger.lock);
+#endif
 	pci_set_drvdata(pdev, s51xx_pcie);
 
 	ret = sysfs_create_group(&pdev->dev.kobj, &l1ss_group);
@@ -721,6 +1137,10 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
 		ret = setup_iommu_mapping(mc, true);
 		if (ret) {
 			dev_err(dev, "setup_iommu_mapping failed: %d\n", ret);
+#ifdef PIXEL_IOMMU
+			if (s51xx_pcie->track_iommu)
+				goto err_reset_iommu;
+#endif
 			goto err_rm_sysfs;
 		}
 	}
@@ -801,6 +1221,8 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	}
 
 	pci_set_master(pdev);
+	if (mc->variant == MODEM_SEC_5400)
+		rango_rpm_pci_probe(dev, RANGO_PCI_REF_RETAINED);
 
 	return 0;
 

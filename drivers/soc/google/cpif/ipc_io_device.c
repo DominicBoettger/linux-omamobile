@@ -32,6 +32,11 @@ static int ipc_open(struct inode *inode, struct file *filp)
 	struct link_device *ld;
 	int ret;
 
+	CLASS(rango_user, ingress)(&iod->mc->user_gate);
+
+	if (!ingress)
+		return -ESHUTDOWN;
+
 	filp->private_data = (void *)iod;
 
 	atomic_inc(&iod->opened);
@@ -77,6 +82,7 @@ static int ipc_release(struct inode *inode, struct file *filp)
 	mif_info("%s (opened %d) by %s\n",
 		iod->name, atomic_read(&iod->opened), current->comm);
 
+	rango_rfs_release(iod, filp);
 	return 0;
 }
 
@@ -130,6 +136,11 @@ static long ipc_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	struct modem_ctl *mc = iod->mc;
 	enum modem_state p_state;
 	int ret = 0, value;
+
+	CLASS(rango_user, ingress)(&iod->mc->user_gate);
+
+	if (!ingress)
+		return -ESHUTDOWN;
 
 	switch (cmd) {
 	case IOCTL_GET_CP_STATUS:
@@ -254,6 +265,11 @@ static ssize_t ipc_write(struct file *filp, const char __user *data,
 	struct timespec64 ts;
 	int curr_init_end_cnt;
 	int retry = 0;
+
+	CLASS(rango_user, ingress)(&iod->mc->user_gate);
+
+	if (!ingress)
+		return -ESHUTDOWN;
 
 	/* Record the timestamp */
 	ktime_get_ts64(&ts);
@@ -432,6 +448,11 @@ static ssize_t ipc_read(struct file *filp, char *buf, size_t count,
 	struct sk_buff_head *rxq = &iod->sk_rx_q;
 	struct sk_buff *skb;
 	int copied;
+
+	CLASS(rango_user, ingress)(&iod->mc->user_gate);
+
+	if (!ingress)
+		return -ESHUTDOWN;
 
 	if (skb_queue_empty(rxq)) {
 		long tmo = msecs_to_jiffies(100);

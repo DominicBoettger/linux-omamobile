@@ -111,6 +111,102 @@ enum tx_flowctrl_mask_bit {
 #define SHMEM_BOOTLOG_BUFF		0x1FF
 #define SHMEM_BOOTLOG_OFFSET		0x4
 
+enum cpif_bootlog_point {
+	CPIF_BOOTLOG_BEFORE_CLEAR,
+	CPIF_BOOTLOG_PHONE_ACTIVE_LOW,
+	CPIF_BOOTLOG_POINTS,
+};
+
+struct cpif_bootlog_snapshot {
+	bool captured;
+	u8 bytes[SHMEM_BOOTLOG_BUFF];
+};
+
+#define CPIF_INIT_END_TRACE_ROWS	24
+
+enum cpif_init_end_event {
+	CPIF_TRACE_START,
+	CPIF_TRACE_DEFER_ONOFF,
+	CPIF_TRACE_DEFER_POWER,
+	CPIF_TRACE_DB_DISABLED,
+	CPIF_TRACE_DB_CTO,
+	CPIF_TRACE_DB_LINK_DOWN,
+	CPIF_TRACE_DB_CMD_ERROR,
+	CPIF_TRACE_DB_READBACK_ERROR,
+	CPIF_TRACE_DB_RETRIES_EXHAUSTED,
+	CPIF_TRACE_DB_READBACK,
+	CPIF_TRACE_RX,
+	CPIF_TRACE_RX_STATUS,
+	CPIF_TRACE_ACTIVE_LOW,
+};
+
+struct cpif_init_end_row {
+	u64 ns;
+	enum cpif_init_end_event event;
+	u32 detail;
+	u32 ap_msg;
+	u32 cp_msg;
+	u32 cp_status;
+	u32 magic;
+	u32 access;
+};
+
+struct cpif_init_end_trace {
+	bool started;
+	bool ended;
+	u32 count;
+	u32 dropped;
+	struct cpif_init_end_row rows[CPIF_INIT_END_TRACE_ROWS];
+	struct cpif_init_end_row low;
+};
+
+/*
+ * Follow-up to the INIT_END trace. Read-only, one-shot samples of the DWC MSI
+ * bank that carries the modem vectors, taken through the root port's own
+ * config space, and the control lines print_mc_state() already reads.
+ */
+#define CPIF_MSI_VECTORS	6
+#define CPIF_MSI_REGS		3	/* ENABLE, MASK, STATUS */
+
+enum cpif_msi_point {
+	CPIF_MSI_AFTER_INIT_END,	/* first doorbell readback after INIT_END */
+	CPIF_MSI_ACTIVE_LOW,		/* PHONE_ACTIVE low, in the hardirq */
+	CPIF_MSI_READ_BEFORE,		/* first sysfs read before the low edge */
+	CPIF_MSI_READ_AFTER,		/* first sysfs read after the low edge */
+	CPIF_MSI_POINTS,
+};
+
+struct cpif_msi_sample {
+	bool captured;
+	bool powered;			/* mc->pcie_powered_on at the sample */
+	u64 ns;
+	u32 power_calls;		/* CPIF RC power calls so far */
+	int ret[CPIF_MSI_REGS];		/* pci_read_config_dword() results */
+	u32 reg[CPIF_MSI_REGS];
+	unsigned long count[CPIF_MSI_VECTORS];
+};
+
+struct cpif_lines_sample {
+	bool captured;
+	u64 ns;
+	u32 lines;			/* CPIF_LINE() fields */
+};
+
+struct cpif_msi_residual {
+	bool armed;			/* the mapping below is valid */
+	bool frozen;			/* PHONE_ACTIVE low was seen */
+	struct pci_dev *root;		/* referenced root port */
+	u32 bank;
+	u32 vec_bits;			/* modem vectors within the bank */
+	u32 nvec;
+	u32 power_calls;
+	u64 frozen_ns;
+	unsigned int virq[CPIF_MSI_VECTORS];
+	u32 hwirq[CPIF_MSI_VECTORS];
+	struct cpif_msi_sample sample[CPIF_MSI_POINTS];
+	struct cpif_lines_sample lines[2];	/* previous, latest */
+};
+
 /*============================================================================*/
 struct __packed mem_snapshot {
 	/* Timestamp */
@@ -201,6 +297,14 @@ struct mem_link_device {
 	phys_addr_t start;
 	size_t size;
 	u8 __iomem *base;		/* virtual address of ipc mem start */
+	bool bootlog_capture_enabled;
+	struct cpif_bootlog_snapshot bootlog_snapshots[CPIF_BOOTLOG_POINTS];
+	bool init_end_trace_enabled;
+	spinlock_t init_end_trace_lock;
+	struct cpif_init_end_trace init_end_trace;
+	bool msi_residual_enabled;
+	spinlock_t msi_residual_lock;
+	struct cpif_msi_residual msi_residual;
 #if IS_ENABLED(CONFIG_MODEM_IF_LEGACY_QOS)
 	u8 __iomem *hiprio_base;	/* virtual address of priority queue start */
 #endif
@@ -394,6 +498,9 @@ struct mem_link_device {
 	atomic_t net_wakeup_count;
 	atomic_t misc_wakeup_count;
 #endif
+	bool rango_dump_rx_gate_enabled;
+	atomic_t rango_dump_rx_users;
+	struct task_struct *rango_dump_prepare_owner;
 };
 
 #define to_mem_link_device(ld) \

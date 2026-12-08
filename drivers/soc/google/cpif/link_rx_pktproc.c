@@ -119,6 +119,11 @@ static ssize_t pktgen_gro_store(struct device *dev,
 	unsigned int gro;
 	int ret;
 
+	CLASS(rango_user, ingress)(&mc->user_gate);
+
+	if (!ingress)
+		return -ESHUTDOWN;
+
 	ret = kstrtoint(buf, 0, &gro);
 	if (ret)
 		return -EINVAL;
@@ -1260,6 +1265,11 @@ static ssize_t perftest_store(struct device *dev,
 	static struct task_struct *worker_task;
 	int ret;
 
+	CLASS(rango_user, ingress)(&mc->user_gate);
+
+	if (!ingress)
+		return -ESHUTDOWN;
+
 	perf->ipi_cpu[0] = -1;
 	if (ppa->use_exclusive_irq) {
 		perf->ipi_cpu[0] = 4;
@@ -1391,6 +1401,14 @@ static int pktproc_poll(struct napi_struct *napi, int budget)
 	int ret;
 	u32 rcvd = 0;
 
+	CLASS(rango_user, rx_scope)(mc ? &mc->rx_gate : NULL);
+
+	if (!rx_scope) {
+		if (budget)
+			napi_complete_done(napi, 0);
+		return 0;
+	}
+
 	if (unlikely(!cp_online(mc)))
 		goto poll_exit;
 
@@ -1424,6 +1442,12 @@ poll_exit:
 static irqreturn_t pktproc_irq_handler(int irq, void *arg)
 {
 	struct pktproc_queue *q = arg;
+	struct modem_ctl *mc = q ? READ_ONCE(q->mld->link_dev.mc) : NULL;
+
+	CLASS(rango_user, irq_scope)(mc ? &mc->rx_gate : NULL);
+
+	if (mc && !irq_scope)
+		return IRQ_HANDLED;
 
 	if (!q) {
 		mif_err_limited("q is null\n");

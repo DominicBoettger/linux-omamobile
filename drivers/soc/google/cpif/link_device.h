@@ -40,6 +40,20 @@ static inline bool ipc_active(struct mem_link_device *mld)
 }
 
 bool check_mem_link_tx_pending(struct mem_link_device *mld);
+int rango_link_prepare_dump(struct mem_link_device *mld, struct io_device *iod, u64 deadline_ns);
+void cpif_bootlog_snapshot(struct mem_link_device *mld, enum cpif_bootlog_point point);
+void cpif_bootlog_expose(struct device *dev, struct link_device *ld);
+void cpif_trace_init_end(struct mem_link_device *mld, enum cpif_init_end_event event, u32 detail);
+void cpif_trace_doorbell(struct modem_ctl *mc, enum cpif_init_end_event event, u32 detail);
+
+/* Two bits per control line: 0, 1, or 2 when the line was not read. */
+#define CPIF_LINE(v, n)	((u32)((v) < 0 ? 2 : !!(v)) << ((n) * 2))
+
+void cpif_trace_msi_arm(struct mem_link_device *mld, struct pci_dev *pdev, unsigned int nvec);
+void cpif_trace_msi_disarm(struct mem_link_device *mld);
+void cpif_trace_msi_residual(struct mem_link_device *mld, enum cpif_msi_point point);
+void cpif_trace_pcie_power(struct modem_ctl *mc);
+void cpif_trace_lines(struct modem_ctl *mc, u32 lines);
 irqreturn_t shmem_tx_state_handler(int irq, void *data);
 irqreturn_t shmem_irq_handler(int irq, void *data);
 

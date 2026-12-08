@@ -36,6 +36,11 @@ static int bootdump_open(struct inode *inode, struct file *filp)
 	struct link_device *ld;
 	int ret;
 
+	CLASS(rango_user, ingress)(&iod->mc->user_gate);
+
+	if (!ingress)
+		return -ESHUTDOWN;
+
 	filp->private_data = (void *)iod;
 
 	atomic_inc(&iod->opened);
@@ -136,7 +141,7 @@ static unsigned int bootdump_poll(struct file *filp, struct poll_table_struct *w
 	return 0;
 }
 
-static long bootdump_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+static long __bootdump_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct io_device *iod = (struct io_device *)filp->private_data;
 	struct link_device *ld = get_current_link(iod);
@@ -147,6 +152,11 @@ static long bootdump_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 	struct modem_data *modem = mc->mdm_data;
 	struct mem_link_device *mld = modem->mld;
 	u32 __iomem *boot_indicator_addr;
+
+	CLASS(rango_user, ingress)(&iod->mc->user_gate);
+
+	if (!ingress)
+		return -ESHUTDOWN;
 
 	switch (cmd) {
 	case IOCTL_POWER_ON:
@@ -526,7 +536,26 @@ static long bootdump_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 	return 0;
 }
 
-static ssize_t bootdump_write(struct file *filp, const char __user *data,
+static long bootdump_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	struct io_device *iod = filp->private_data;
+	struct mem_link_device *mld = READ_ONCE(iod->mc->mdm_data->mld);
+	long ret;
+
+	if (!mld)
+		return __bootdump_ioctl(filp, cmd, arg);
+	if (!rango_dump_rx_legacy_enter(mld)) {
+		/* RFS observers may still read CRASH_EXIT on the held descriptor. */
+		if (cmd == IOCTL_GET_CP_STATUS && READ_ONCE(iod->mc->phone_state) == STATE_CRASH_EXIT)
+			return STATE_CRASH_EXIT;
+		return -ESHUTDOWN;
+	}
+	ret = __bootdump_ioctl(filp, cmd, arg);
+	rango_dump_rx_legacy_leave(mld);
+	return ret;
+}
+
+static ssize_t __bootdump_write(struct file *filp, const char __user *data,
 			  size_t count, loff_t *fpos)
 {
 	struct io_device *iod = (struct io_device *)filp->private_data;
@@ -546,6 +575,11 @@ static ssize_t bootdump_write(struct file *filp, const char __user *data,
 	/* 64bit prevent */
 	unsigned int cnt = (unsigned int)count;
 	struct timespec64 ts;
+
+	CLASS(rango_user, ingress)(&iod->mc->user_gate);
+
+	if (!ingress)
+		return -ESHUTDOWN;
 
 	/* Record the timestamp */
 	ktime_get_ts64(&ts);
@@ -681,6 +715,22 @@ static ssize_t bootdump_write(struct file *filp, const char __user *data,
 	return count;
 }
 
+static ssize_t bootdump_write(struct file *filp, const char __user *data,
+			  size_t count, loff_t *fpos)
+{
+	struct io_device *iod = filp->private_data;
+	struct mem_link_device *mld = READ_ONCE(iod->mc->mdm_data->mld);
+	ssize_t ret;
+
+	if (!mld)
+		return __bootdump_write(filp, data, count, fpos);
+	if (!rango_dump_rx_legacy_enter(mld))
+		return -ESHUTDOWN;
+	ret = __bootdump_write(filp, data, count, fpos);
+	rango_dump_rx_legacy_leave(mld);
+	return ret;
+}
+
 static ssize_t bootdump_read(struct file *filp, char *buf, size_t count,
 			loff_t *fpos)
 {
@@ -688,6 +738,11 @@ static ssize_t bootdump_read(struct file *filp, char *buf, size_t count,
 	struct sk_buff_head *rxq = &iod->sk_rx_q;
 	struct sk_buff *skb;
 	int copied;
+
+	CLASS(rango_user, ingress)(&iod->mc->user_gate);
+
+	if (!ingress)
+		return -ESHUTDOWN;
 
 	if (skb_queue_empty(rxq)) {
 		long tmo = msecs_to_jiffies(100);

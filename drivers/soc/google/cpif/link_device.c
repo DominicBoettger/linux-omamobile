@@ -5,6 +5,8 @@
  */
 
 #include <linux/irq.h>
+#include <linux/hex.h>
+#include <linux/ktime.h>
 #include <linux/time.h>
 #include <linux/interrupt.h>
 #include <linux/timer.h>
@@ -17,6 +19,7 @@
 #include <linux/suspend.h>
 #include <linux/reboot.h>
 #include <linux/pci.h>
+#include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
@@ -160,6 +163,11 @@ static void handle_no_cp_crash_ack(struct timer_list *t)
 	struct mem_link_device *mld = timer_container_of(mld, t, crash_ack_timer);
 	struct link_device *ld = &mld->link_dev;
 	struct modem_ctl *mc = ld->mc;
+
+	CLASS(rango_user, work_scope)(&mc->work_gate);
+
+	if (!work_scope)
+		return;
 
 #if IS_ENABLED(CONFIG_LINK_DEVICE_PCIE) && IS_ENABLED(CONFIG_CP_WRESET_WA)
 	if (ld->link_type == LINKDEV_PCIE) {
@@ -824,7 +832,7 @@ static int tx_frames_to_dev(struct mem_link_device *mld,
 	return (ret < 0) ? ret : tx_bytes;
 }
 
-static enum hrtimer_restart tx_timer_func(struct hrtimer *timer)
+static enum hrtimer_restart __tx_timer_func(struct hrtimer *timer)
 {
 	struct mem_link_device *mld;
 	struct link_device *ld;
@@ -837,6 +845,11 @@ static enum hrtimer_restart tx_timer_func(struct hrtimer *timer)
 	mld = container_of(timer, struct mem_link_device, tx_timer);
 	ld = &mld->link_dev;
 	mc = ld->mc;
+
+	CLASS(rango_user, work_scope)(&mc->work_gate);
+
+	if (!work_scope)
+		return HRTIMER_NORESTART;
 
 	need_schedule = false;
 	mask = 0;
@@ -893,6 +906,18 @@ exit:
 	spin_unlock_irqrestore(&mc->lock, flags);
 
 	return HRTIMER_NORESTART;
+}
+
+static enum hrtimer_restart tx_timer_func(struct hrtimer *timer)
+{
+	struct mem_link_device *mld = container_of(timer, struct mem_link_device, tx_timer);
+	enum hrtimer_restart restart;
+
+	if (!rango_dump_rx_legacy_enter(mld))
+		return HRTIMER_NORESTART;
+	restart = __tx_timer_func(timer);
+	rango_dump_rx_legacy_leave(mld);
+	return restart;
 }
 
 static int tx_func(struct mem_link_device *mld, struct hrtimer *timer,
@@ -1187,6 +1212,11 @@ static enum hrtimer_restart pktproc_tx_timer_func(struct hrtimer *timer)
 	unsigned long flags;
 	unsigned int count;
 	int ret, i;
+
+	CLASS(rango_user, work_scope)(&mc->work_gate);
+
+	if (!work_scope)
+		return HRTIMER_NORESTART;
 
 	if (mc->device_suspended)
 		return HRTIMER_NORESTART;
@@ -1704,7 +1734,7 @@ static int sbd_ipc_rx_func_napi(struct link_device *ld, struct io_device *iod,
 }
 #endif //CONFIG_LINK_DEVICE_WITH_SBD_ARCH
 
-static int legacy_ipc_rx_func_napi(struct mem_link_device *mld, struct legacy_ipc_device *dev,
+static int __legacy_ipc_rx_func_napi(struct mem_link_device *mld, struct legacy_ipc_device *dev,
 		int budget, int *work_done)
 {
 	struct link_device *ld = &mld->link_dev;
@@ -1798,7 +1828,7 @@ static int legacy_ipc_rx_func_napi(struct mem_link_device *mld, struct legacy_ip
 	return 0;
 }
 
-static int legacy_ipc_rx_func(struct mem_link_device *mld, struct legacy_ipc_device *dev)
+static int __legacy_ipc_rx_func(struct mem_link_device *mld, struct legacy_ipc_device *dev)
 {
 	struct link_device *ld = &mld->link_dev;
 	struct modem_data *modem = ld->mdm_data;
@@ -1887,6 +1917,33 @@ static int legacy_ipc_rx_func(struct mem_link_device *mld, struct legacy_ipc_dev
 	return rcvd;
 }
 
+static int legacy_ipc_rx_func_napi(struct mem_link_device *mld, struct legacy_ipc_device *dev,
+		int budget, int *work_done)
+{
+	int ret;
+
+	if (dev->id != IPC_MAP_NORM_RAW)
+		return __legacy_ipc_rx_func_napi(mld, dev, budget, work_done);
+	if (!rango_dump_rx_legacy_enter(mld))
+		return -ESHUTDOWN;
+
+	ret = __legacy_ipc_rx_func_napi(mld, dev, budget, work_done);
+	rango_dump_rx_legacy_leave(mld);
+	return ret;
+}
+
+static int legacy_ipc_rx_func(struct mem_link_device *mld, struct legacy_ipc_device *dev)
+{
+	int ret;
+
+	if (!rango_dump_rx_legacy_enter(mld))
+		return -ESHUTDOWN;
+
+	ret = __legacy_ipc_rx_func(mld, dev);
+	rango_dump_rx_legacy_leave(mld);
+	return ret;
+}
+
 #if IS_ENABLED(CONFIG_MCU_IPC)
 static ktime_t rx_int_enable_time;
 static ktime_t rx_int_disable_time;
@@ -1952,7 +2009,7 @@ static int update_handover_block_info(struct link_device *ld, unsigned long arg)
 	return 0;
 }
 
-static int bootdump_rx_func(struct mem_link_device *mld)
+static int __bootdump_rx_func(struct mem_link_device *mld)
 {
 	int ret = 0;
 	struct legacy_ipc_device *dev = mld->legacy_link_dev.dev[IPC_MAP_NORM_RAW];
@@ -1987,11 +2044,27 @@ static int bootdump_rx_func(struct mem_link_device *mld)
 	return ret;
 }
 
+static int bootdump_rx_func(struct mem_link_device *mld)
+{
+	int ret;
+
+	if (!rango_dump_rx_legacy_enter(mld))
+		return -ESHUTDOWN;
+	ret = __bootdump_rx_func(mld);
+	rango_dump_rx_legacy_leave(mld);
+	return ret;
+}
+
 static void bootdump_oom_handler_work(struct work_struct *ws)
 {
 	struct mem_link_device *mld =
 		container_of(ws, struct mem_link_device, page_reclaim_work);
 	struct sk_buff *skb;
+
+	CLASS(rango_user, work_scope)(&mld->link_dev.mc->work_gate);
+
+	if (!work_scope)
+		return;
 
 	/* try to page reclaim with GFP_KERNEL */
 	skb = alloc_skb(PAGE_SIZE - 512, GFP_KERNEL);
@@ -2007,9 +2080,12 @@ static void bootdump_oom_handler_work(struct work_struct *ws)
 
 static void bootdump_rx_work(struct work_struct *ws)
 {
-	struct mem_link_device *mld;
+	struct mem_link_device *mld =
+		container_of(ws, struct mem_link_device, bootdump_rx_dwork.work);
+	CLASS(rango_user, work_scope)(&mld->link_dev.mc->work_gate);
 
-	mld = container_of(ws, struct mem_link_device, bootdump_rx_dwork.work);
+	if (!work_scope)
+		return;
 
 	bootdump_rx_func(mld);
 }
@@ -2055,13 +2131,26 @@ static int shmem_init_comm(struct link_device *ld, struct io_device *iod)
 	return 0;
 }
 
-static int shmem_send(struct link_device *ld, struct io_device *iod,
+static int __shmem_send(struct link_device *ld, struct io_device *iod,
 		    struct sk_buff *skb)
 {
 	struct mem_link_device *mld = to_mem_link_device(ld);
 	u8 ch = iod->ch;
 
 	return xmit_to_cp(mld, iod, ch, skb);
+}
+
+static int shmem_send(struct link_device *ld, struct io_device *iod,
+		    struct sk_buff *skb)
+{
+	struct mem_link_device *mld = to_mem_link_device(ld);
+	int ret;
+
+	if (!rango_dump_rx_legacy_enter(mld))
+		return -ESHUTDOWN;
+	ret = __shmem_send(ld, iod, skb);
+	rango_dump_rx_legacy_leave(mld);
+	return ret;
 }
 
 static void link_prepare_normal_boot(struct link_device *ld, struct io_device *iod)
@@ -2514,7 +2603,7 @@ static int shmem_enqueue_snapshot(struct mem_link_device *mld);
  * If the RAW NAPI functions are no longer scheduled at the end of this poll
  * function, we can enable the mailbox interrupt and stop polling.
  */
-static int mld_rx_int_poll(struct napi_struct *napi, int budget)
+static int __mld_rx_int_poll(struct napi_struct *napi, int budget)
 {
 	struct mem_link_device *mld = container_of(napi, struct mem_link_device,
 			mld_napi);
@@ -2528,6 +2617,14 @@ static int mld_rx_int_poll(struct napi_struct *napi, int budget)
 	int ret = 0;
 	int total_budget = budget;
 	u32 qlen = 0;
+
+	CLASS(rango_user, rx_scope)(mc ? &mc->rx_gate : NULL);
+
+	if (!rx_scope) {
+		if (budget)
+			napi_complete_done(napi, 0);
+		return 0;
+	}
 
 	mld->rx_poll_count++;
 
@@ -2629,6 +2726,22 @@ dummy_poll_complete:
 	return 0;
 }
 
+static int mld_rx_int_poll(struct napi_struct *napi, int budget)
+{
+	struct mem_link_device *mld = container_of(napi, struct mem_link_device, mld_napi);
+	int ret;
+
+	if (!rango_dump_rx_legacy_enter(mld)) {
+		if (budget > 0)
+			napi_complete_done(napi, 0);
+		return 0;
+	}
+
+	ret = __mld_rx_int_poll(napi, budget);
+	rango_dump_rx_legacy_leave(mld);
+	return ret;
+}
+
 static void sync_net_dev(struct link_device *ld)
 {
 	struct mem_link_device *mld = to_mem_link_device(ld);
@@ -2637,7 +2750,7 @@ static void sync_net_dev(struct link_device *ld)
 	mif_info("%s\n", netdev_name(mld->dummy_net));
 }
 
-static int link_start_normal_boot(struct link_device *ld, struct io_device *iod)
+static int __link_start_normal_boot(struct link_device *ld, struct io_device *iod)
 {
 	struct mem_link_device *mld = to_mem_link_device(ld);
 
@@ -2670,16 +2783,45 @@ static int link_start_normal_boot(struct link_device *ld, struct io_device *iod)
 	return 0;
 }
 
-static int link_start_dump_boot(struct link_device *ld, struct io_device *iod)
+static int link_start_normal_boot(struct link_device *ld, struct io_device *iod)
+{
+	struct mem_link_device *mld = to_mem_link_device(ld);
+	int ret;
+
+	if (!rango_dump_rx_legacy_enter(mld))
+		return -ESHUTDOWN;
+
+	ret = __link_start_normal_boot(ld, iod);
+	rango_dump_rx_legacy_leave(mld);
+	return ret;
+}
+
+static int __link_start_dump_boot(struct link_device *ld, struct io_device *iod, u64 deadline_ns)
 {
 	struct mem_link_device *mld = to_mem_link_device(ld);
 
 	if (ld->sbd_ipc && mld->attrs & LINK_ATTR_MEM_DUMP)
 		sbd_deactivate(&mld->sbd_link_dev);
 
-	sync_net_dev(ld);
+	if (deadline_ns) {
+		int ret;
 
-	init_legacy_link(&mld->legacy_link_dev);
+		while (test_bit(NAPI_STATE_SCHED, &mld->mld_napi.state)) {
+			u64 now = ktime_get_boottime_ns();
+
+			if (deadline_ns <= now || deadline_ns - now <= 2 * NSEC_PER_MSEC)
+				return -ETIMEDOUT;
+			usleep_range(1000, 2000);
+		}
+		if (ktime_get_boottime_ns() >= deadline_ns)
+			return -ETIMEDOUT;
+		ret = rango_dump_init_legacy_owned(mld);
+		if (ret)
+			return ret;
+	} else {
+		sync_net_dev(ld);
+		init_legacy_link(&mld->legacy_link_dev);
+	}
 	skb_queue_purge(&iod->sk_rx_q);
 
 	if (mld->attrs & LINK_ATTR_DUMP_ALIGNED)
@@ -2700,10 +2842,37 @@ static int link_start_dump_boot(struct link_device *ld, struct io_device *iod)
 		mif_info("%s: magic == 0x%08X\n", ld->name, magic);
 	}
 
-	return 0;
+	return deadline_ns && ktime_get_boottime_ns() >= deadline_ns ? -ETIMEDOUT : 0;
 }
 
-static int link_start_partial_boot(struct link_device *ld, struct io_device *iod)
+int rango_link_prepare_dump(struct mem_link_device *mld, struct io_device *iod, u64 deadline_ns)
+{
+	struct link_device *ld = &mld->link_dev;
+	struct modem_ctl *mc = ld->mc;
+
+	if (!deadline_ns || !mc || !iod || mc->bootd != iod || get_current_link(iod) != ld ||
+	    ld->sbd_ipc || !mld->dpram_magic || !mld->legacy_link_dev.magic ||
+	    READ_ONCE(mc->phone_state) != STATE_CRASH_EXIT || READ_ONCE(mc->pcie_powered_on) ||
+	    !rango_dump_rx_prepared_by_current(mld))
+		return -ESTALE;
+
+	return __link_start_dump_boot(ld, iod, deadline_ns);
+}
+
+static int link_start_dump_boot(struct link_device *ld, struct io_device *iod)
+{
+	struct mem_link_device *mld = to_mem_link_device(ld);
+	int ret;
+
+	if (!rango_dump_rx_legacy_enter(mld))
+		return -ESHUTDOWN;
+
+	ret = __link_start_dump_boot(ld, iod, 0);
+	rango_dump_rx_legacy_leave(mld);
+	return ret;
+}
+
+static int __link_start_partial_boot(struct link_device *ld, struct io_device *iod)
 {
 	struct mem_link_device *mld = to_mem_link_device(ld);
 
@@ -2738,6 +2907,19 @@ static int link_start_partial_boot(struct link_device *ld, struct io_device *iod
 	return 0;
 }
 
+static int link_start_partial_boot(struct link_device *ld, struct io_device *iod)
+{
+	struct mem_link_device *mld = to_mem_link_device(ld);
+	int ret;
+
+	if (!rango_dump_rx_legacy_enter(mld))
+		return -ESHUTDOWN;
+
+	ret = __link_start_partial_boot(ld, iod);
+	rango_dump_rx_legacy_leave(mld);
+	return ret;
+}
+
 static void shmem_close_tx(struct link_device *ld)
 {
 	struct mem_link_device *mld = to_mem_link_device(ld);
@@ -2752,6 +2934,509 @@ static void shmem_close_tx(struct link_device *ld)
 
 	stop_net_ifaces(ld, 0);
 	purge_txq(mld);
+}
+
+static bool bootlog_capture;
+module_param(bootlog_capture, bool, 0444);
+MODULE_PARM_DESC(bootlog_capture, "Snapshot Rango CP boot logs into host RAM");
+
+static bool trace_init_end;
+module_param(trace_init_end, bool, 0444);
+MODULE_PARM_DESC(trace_init_end, "Capture Rango INIT_END and CP control words in host RAM");
+
+static bool trace_msi_residual;
+module_param(trace_msi_residual, bool, 0444);
+MODULE_PARM_DESC(trace_msi_residual,
+		 "With trace_init_end, sample the Rango modem MSI bank and control lines");
+
+void cpif_bootlog_snapshot(struct mem_link_device *mld, enum cpif_bootlog_point point)
+{
+	struct cpif_bootlog_snapshot *snapshot = &mld->bootlog_snapshots[point];
+	unsigned long flags;
+
+	if (!READ_ONCE(mld->bootlog_capture_enabled) || !mld->base ||
+	    mld->size < SHMEM_BOOTLOG_BASE + SHMEM_BOOTLOG_BUFF)
+		return;
+
+	spin_lock_irqsave(&mld->state_lock, flags);
+	if (!snapshot->captured) {
+		memcpy_fromio(snapshot->bytes, mld->base + SHMEM_BOOTLOG_BASE,
+			      sizeof(snapshot->bytes));
+		snapshot->captured = true;
+	}
+	spin_unlock_irqrestore(&mld->state_lock, flags);
+}
+
+void cpif_trace_init_end(struct mem_link_device *mld, enum cpif_init_end_event event, u32 detail)
+{
+	struct cpif_init_end_trace *trace = &mld->init_end_trace;
+	struct legacy_link_device *bl = &mld->legacy_link_dev;
+	struct cpif_init_end_row *row;
+	unsigned long flags;
+
+	if (!smp_load_acquire(&mld->init_end_trace_enabled))
+		return;
+
+	/* Independent of the IPC state and TX locks held by some callers. */
+	spin_lock_irqsave(&mld->init_end_trace_lock, flags);
+	if (trace->ended || (!trace->started && event != CPIF_TRACE_START))
+		goto unlock;
+	if (event == CPIF_TRACE_ACTIVE_LOW) {
+		row = &trace->low;
+		trace->ended = true;
+	} else if (trace->count < ARRAY_SIZE(trace->rows)) {
+		row = &trace->rows[trace->count++];
+		trace->started = true;
+	} else {
+		trace->dropped++;
+		goto unlock;
+	}
+	*row = (struct cpif_init_end_row) {
+		.ns = ktime_get_mono_fast_ns(),
+		.event = event,
+		.detail = detail,
+		.ap_msg = get_ctrl_msg(&mld->ap2cp_msg),
+		.cp_msg = get_ctrl_msg(&mld->cp2ap_msg),
+		.cp_status = get_ctrl_msg(&mld->cp2ap_united_status),
+		.magic = bl->magic ? ioread32(bl->magic) : 0,
+		.access = bl->mem_access ? ioread32(bl->mem_access) : 0,
+	};
+unlock:
+	spin_unlock_irqrestore(&mld->init_end_trace_lock, flags);
+}
+
+void cpif_trace_doorbell(struct modem_ctl *mc, enum cpif_init_end_event event, u32 detail)
+{
+	struct mem_link_device *mld;
+	struct link_device *ld;
+
+	if (!trace_init_end || mc->variant != MODEM_SEC_5400 || !mc->bootd)
+		return;
+	ld = get_current_link(mc->bootd);
+	if (!ld)
+		return;
+	mld = to_mem_link_device(ld);
+	cpif_trace_init_end(mld, event, detail);
+	/* Sampled after the doorbell, so nothing is added ahead of INIT_END. */
+	if (event == CPIF_TRACE_DB_READBACK && READ_ONCE(mld->init_end_trace.started))
+		cpif_trace_msi_residual(mld, CPIF_MSI_AFTER_INIT_END);
+}
+
+/* DWC MSI controller registers, in the root port's own config space. */
+#define CPIF_DWC_MSI_ENABLE		0x828	/* then MASK, STATUS */
+#define CPIF_DWC_MSI_BANK_STRIDE	12
+#define CPIF_DWC_MSI_BANK_VECTORS	32
+
+static struct mem_link_device *cpif_trace_mld(struct modem_ctl *mc)
+{
+	struct link_device *ld;
+
+	if (mc->variant != MODEM_SEC_5400 || !mc->bootd)
+		return NULL;
+	ld = get_current_link(mc->bootd);
+	return ld ? to_mem_link_device(ld) : NULL;
+}
+
+/*
+ * Process context, after the vectors were requested. A vector's bank and bit
+ * are the hwirq of its bottom irq_data, which must belong to the DWC MSI chip.
+ * Nothing is sampled unless every vector maps and all share one bank.
+ */
+void cpif_trace_msi_arm(struct mem_link_device *mld, struct pci_dev *pdev, unsigned int nvec)
+{
+	struct cpif_msi_residual *res = &mld->msi_residual;
+	struct pci_dev *root = pcie_find_root_port(pdev);
+	unsigned int virq[CPIF_MSI_VECTORS] = {};
+	u32 hwirq[CPIF_MSI_VECTORS] = {};
+	u32 bank = 0, bits = 0;
+	unsigned long flags;
+	unsigned int i;
+	bool ok;
+
+	if (!smp_load_acquire(&mld->msi_residual_enabled))
+		return;
+
+	ok = root && nvec && nvec <= CPIF_MSI_VECTORS;
+	for (i = 0; ok && i < nvec; i++) {
+		int irq = pci_irq_vector(pdev, i);
+		struct irq_data *d = irq > 0 ? irq_get_irq_data(irq) : NULL;
+
+#ifdef CONFIG_IRQ_DOMAIN_HIERARCHY
+		while (d && d->parent_data)
+			d = d->parent_data;
+#endif
+		if (!d || !d->chip || !d->chip->name || strcmp(d->chip->name, "DWPCI-MSI")) {
+			ok = false;
+			break;
+		}
+		virq[i] = irq;
+		hwirq[i] = d->hwirq;
+		if (!i)
+			bank = hwirq[i] / CPIF_DWC_MSI_BANK_VECTORS;
+		else if (hwirq[i] / CPIF_DWC_MSI_BANK_VECTORS != bank)
+			ok = false;
+		bits |= BIT(hwirq[i] % CPIF_DWC_MSI_BANK_VECTORS);
+	}
+
+	spin_lock_irqsave(&mld->msi_residual_lock, flags);
+	/* A finished capture keeps the mapping it was taken with. */
+	if (!mld->msi_residual_enabled || res->frozen)
+		goto unlock;
+	if (ok && !res->root)
+		res->root = pci_dev_get(root);
+	res->armed = ok && res->root == root;
+	if (res->armed) {
+		res->bank = bank;
+		res->vec_bits = bits;
+		res->nvec = nvec;
+		memcpy(res->virq, virq, sizeof(res->virq));
+		memcpy(res->hwirq, hwirq, sizeof(res->hwirq));
+	}
+unlock:
+	spin_unlock_irqrestore(&mld->msi_residual_lock, flags);
+}
+
+/* Before the vectors are freed: their numbers must not be read afterwards. */
+void cpif_trace_msi_disarm(struct mem_link_device *mld)
+{
+	unsigned long flags;
+
+	if (!smp_load_acquire(&mld->msi_residual_enabled))
+		return;
+	spin_lock_irqsave(&mld->msi_residual_lock, flags);
+	mld->msi_residual.armed = false;
+	spin_unlock_irqrestore(&mld->msi_residual_lock, flags);
+}
+
+/*
+ * One sample per point, config reads only. Usable in hardirq: the PCI core
+ * and the LGA root-bus accessor take raw spinlocks and the accessor returns
+ * an error instead of touching an unpowered controller.
+ */
+void cpif_trace_msi_residual(struct mem_link_device *mld, enum cpif_msi_point point)
+{
+	struct cpif_msi_residual *res = &mld->msi_residual;
+	struct modem_ctl *mc = mld->link_dev.mc;
+	struct cpif_msi_sample *s;
+	unsigned long flags;
+	unsigned int i;
+	u64 now;
+
+	if (point >= CPIF_MSI_POINTS || !smp_load_acquire(&mld->msi_residual_enabled))
+		return;
+
+	spin_lock_irqsave(&mld->msi_residual_lock, flags);
+	if (!mld->msi_residual_enabled)
+		goto unlock;
+	now = ktime_get_mono_fast_ns();
+	switch (point) {
+	case CPIF_MSI_ACTIVE_LOW:
+		if (!res->frozen)
+			res->frozen_ns = now;
+		res->frozen = true;
+		break;
+	case CPIF_MSI_AFTER_INIT_END:
+		if (res->frozen)
+			goto unlock;
+		break;
+	case CPIF_MSI_READ_BEFORE:
+		if (res->frozen || !res->sample[CPIF_MSI_AFTER_INIT_END].captured)
+			goto unlock;
+		break;
+	default:
+		if (!res->frozen)
+			goto unlock;
+		break;
+	}
+	s = &res->sample[point];
+	if (!res->armed || s->captured)
+		goto unlock;
+
+	s->ns = now;
+	s->powered = READ_ONCE(mc->pcie_powered_on);
+	s->power_calls = res->power_calls;
+	for (i = 0; i < CPIF_MSI_REGS; i++) {
+		s->reg[i] = ~0U;
+		s->ret[i] = pci_read_config_dword(res->root, CPIF_DWC_MSI_ENABLE +
+						  res->bank * CPIF_DWC_MSI_BANK_STRIDE + i * 4,
+						  &s->reg[i]);
+	}
+	/* Descriptors are RCU-freed; disarm also runs before the vectors go. */
+	rcu_read_lock();
+	for (i = 0; i < res->nvec; i++) {
+		struct irq_data *d = irq_get_irq_data(res->virq[i]);
+
+		s->count[i] = d ? data_race(irq_data_to_desc(d)->tot_count) : ULONG_MAX;
+	}
+	rcu_read_unlock();
+	s->captured = true;
+unlock:
+	spin_unlock_irqrestore(&mld->msi_residual_lock, flags);
+}
+
+/*
+ * Counts CPIF's calls into the RC power interface. Equal values on two samples
+ * mean CPIF made no such call in between; it is not a hardware generation.
+ */
+void cpif_trace_pcie_power(struct modem_ctl *mc)
+{
+	struct mem_link_device *mld = cpif_trace_mld(mc);
+	unsigned long flags;
+
+	if (!mld || !smp_load_acquire(&mld->msi_residual_enabled))
+		return;
+	spin_lock_irqsave(&mld->msi_residual_lock, flags);
+	mld->msi_residual.power_calls++;
+	spin_unlock_irqrestore(&mld->msi_residual_lock, flags);
+}
+
+/* Keeps the last two print_mc_state() readings until PHONE_ACTIVE goes low. */
+void cpif_trace_lines(struct modem_ctl *mc, u32 lines)
+{
+	struct mem_link_device *mld = cpif_trace_mld(mc);
+	struct cpif_msi_residual *res;
+	unsigned long flags;
+
+	if (!mld || !smp_load_acquire(&mld->msi_residual_enabled))
+		return;
+	res = &mld->msi_residual;
+	spin_lock_irqsave(&mld->msi_residual_lock, flags);
+	if (mld->msi_residual_enabled && !res->frozen) {
+		res->lines[0] = res->lines[1];
+		res->lines[1] = (struct cpif_lines_sample) {
+			.captured = true,
+			.ns = ktime_get_mono_fast_ns(),
+			.lines = lines,
+		};
+	}
+	spin_unlock_irqrestore(&mld->msi_residual_lock, flags);
+}
+
+static void cpif_msi_residual_release(void *data)
+{
+	struct mem_link_device *mld = data;
+	struct pci_dev *root;
+	unsigned long flags;
+
+	spin_lock_irqsave(&mld->msi_residual_lock, flags);
+	WRITE_ONCE(mld->msi_residual_enabled, false);
+	mld->msi_residual.armed = false;
+	root = mld->msi_residual.root;
+	mld->msi_residual.root = NULL;
+	spin_unlock_irqrestore(&mld->msi_residual_lock, flags);
+	pci_dev_put(root);
+}
+
+static ssize_t cpif_emit_init_end_row(char *buf, ssize_t pos, const struct cpif_init_end_row *row)
+{
+	static const char * const names[] = {
+		[CPIF_TRACE_START] = "init-end",
+		[CPIF_TRACE_DEFER_ONOFF] = "defer-onoff",
+		[CPIF_TRACE_DEFER_POWER] = "defer-power",
+		[CPIF_TRACE_DB_DISABLED] = "doorbell-disabled",
+		[CPIF_TRACE_DB_CTO] = "doorbell-cto",
+		[CPIF_TRACE_DB_LINK_DOWN] = "doorbell-link-down",
+		[CPIF_TRACE_DB_CMD_ERROR] = "doorbell-pci-command-error",
+		[CPIF_TRACE_DB_READBACK_ERROR] = "doorbell-readback-error",
+		[CPIF_TRACE_DB_RETRIES_EXHAUSTED] = "doorbell-retries-exhausted",
+		[CPIF_TRACE_DB_READBACK] = "doorbell-readback",
+		[CPIF_TRACE_RX] = "cp-irq-snapshot",
+		[CPIF_TRACE_RX_STATUS] = "cp-status-irq",
+		[CPIF_TRACE_ACTIVE_LOW] = "phone-active-low",
+	};
+
+	return sysfs_emit_at(buf, pos, "%llu %s %08x %08x %08x %08x %08x %08x\n",
+			     row->ns, names[row->event], row->detail, row->ap_msg,
+			     row->cp_msg, row->cp_status, row->magic, row->access);
+}
+
+static ssize_t cp_init_end_trace_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct modem_ctl *mc = dev_get_drvdata(dev);
+	struct mem_link_device *mld = to_mem_link_device(get_current_link(mc->bootd));
+	struct cpif_init_end_trace trace;
+	unsigned long flags;
+	ssize_t pos;
+	u32 i;
+
+	spin_lock_irqsave(&mld->init_end_trace_lock, flags);
+	trace = mld->init_end_trace;
+	spin_unlock_irqrestore(&mld->init_end_trace_lock, flags);
+	pos = sysfs_emit(buf,
+			 "started=%u ended=%u rows=%u dropped=%u\n"
+			 "ns event detail ap_msg cp_msg cp_status magic access\n",
+			 trace.started, trace.ended, trace.count, trace.dropped);
+	for (i = 0; i < trace.count; i++)
+		pos += cpif_emit_init_end_row(buf, pos, &trace.rows[i]);
+	if (trace.ended)
+		pos += cpif_emit_init_end_row(buf, pos, &trace.low);
+	return pos;
+}
+static DEVICE_ATTR_ADMIN_RO(cp_init_end_trace);
+
+static ssize_t cp_msi_residual_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	static const char * const points[CPIF_MSI_POINTS] = {
+		[CPIF_MSI_AFTER_INIT_END] = "after-init-end",
+		[CPIF_MSI_ACTIVE_LOW] = "phone-active-low",
+		[CPIF_MSI_READ_BEFORE] = "read-before-low",
+		[CPIF_MSI_READ_AFTER] = "read-after-low",
+	};
+	static const char * const lines[] = { "lines-previous", "lines-latest" };
+	struct mem_link_device *mld = cpif_trace_mld(dev_get_drvdata(dev));
+	struct cpif_msi_residual res = {};
+	unsigned long flags;
+	unsigned int i, j;
+	ssize_t pos;
+
+	/* Without a link device only the headers are printed. */
+	if (mld) {
+		/* Each read adds at most one sample; both calls gate themselves. */
+		cpif_trace_msi_residual(mld, CPIF_MSI_READ_BEFORE);
+		cpif_trace_msi_residual(mld, CPIF_MSI_READ_AFTER);
+
+		spin_lock_irqsave(&mld->msi_residual_lock, flags);
+		res = mld->msi_residual;
+		spin_unlock_irqrestore(&mld->msi_residual_lock, flags);
+	}
+
+	/* The root port stays referenced until this group has been removed. */
+	pos = sysfs_emit(buf,
+			 "armed=%u frozen=%u root=%s bank=%u vec_bits=%08x cpif_power_calls=%u\nmap",
+			 res.armed, res.frozen, res.root ? pci_name(res.root) : "none",
+			 res.bank, res.vec_bits, res.power_calls);
+	for (i = 0; i < res.nvec; i++)
+		pos += sysfs_emit_at(buf, pos, " %u:%u", res.virq[i], res.hwirq[i]);
+	pos += sysfs_emit_at(buf, pos,
+			     "\npoint ns since_low_ns powered cpif_power_calls ret_enable ret_mask ret_status enable mask status counts\n");
+	for (i = 0; i < CPIF_MSI_POINTS; i++) {
+		const struct cpif_msi_sample *s = &res.sample[i];
+
+		if (!s->captured)
+			continue;
+		/* A read after the edge may be seconds late; say how late. */
+		pos += sysfs_emit_at(buf, pos, "%s %llu %lld %u %u %d %d %d %08x %08x %08x",
+				     points[i], s->ns,
+				     res.frozen ? (long long)(s->ns - res.frozen_ns) : 0LL,
+				     s->powered, s->power_calls,
+				     s->ret[0], s->ret[1], s->ret[2],
+				     s->reg[0], s->reg[1], s->reg[2]);
+		for (j = 0; j < res.nvec; j++)
+			pos += sysfs_emit_at(buf, pos, " %lu", s->count[j]);
+		pos += sysfs_emit_at(buf, pos, "\n");
+	}
+	pos += sysfs_emit_at(buf, pos,
+			     "lines ns since_low_ns pwr rst phd c2aw a2cw dmp ap_act cp_act wrst (2 = not read)\n");
+	for (i = 0; i < ARRAY_SIZE(lines); i++) {
+		const struct cpif_lines_sample *l = &res.lines[i];
+
+		if (!l->captured)
+			continue;
+		pos += sysfs_emit_at(buf, pos, "%s %llu %lld", lines[i], l->ns,
+				     res.frozen ? (long long)(l->ns - res.frozen_ns) : 0LL);
+		for (j = 0; j < 9; j++)
+			pos += sysfs_emit_at(buf, pos, " %u", (l->lines >> (j * 2)) & 3);
+		pos += sysfs_emit_at(buf, pos, "\n");
+	}
+	return pos;
+}
+static DEVICE_ATTR_ADMIN_RO(cp_msi_residual);
+
+static ssize_t cp_bootlog_snapshot_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	static const char * const names[] = { "before-clear", "phone-active-low" };
+	struct modem_ctl *mc = dev_get_drvdata(dev);
+	struct mem_link_device *mld = to_mem_link_device(get_current_link(mc->bootd));
+	struct cpif_bootlog_snapshot snapshots[CPIF_BOOTLOG_POINTS];
+	unsigned long flags;
+	ssize_t pos = 0;
+	int i;
+
+	spin_lock_irqsave(&mld->state_lock, flags);
+	memcpy(snapshots, mld->bootlog_snapshots, sizeof(snapshots));
+	spin_unlock_irqrestore(&mld->state_lock, flags);
+	for (i = 0; i < CPIF_BOOTLOG_POINTS; i++) {
+		pos += sysfs_emit_at(buf, pos, "%s ", names[i]);
+		if (snapshots[i].captured) {
+			bin2hex(buf + pos, snapshots[i].bytes, sizeof(snapshots[i].bytes));
+			pos += 2 * sizeof(snapshots[i].bytes);
+			pos += sysfs_emit_at(buf, pos, "\n");
+		} else {
+			pos += sysfs_emit_at(buf, pos, "unavailable\n");
+		}
+	}
+	return pos;
+}
+static DEVICE_ATTR_ADMIN_RO(cp_bootlog_snapshot);
+
+static struct attribute *cp_bootlog_attrs[] = {
+	&dev_attr_cp_bootlog_snapshot.attr,
+	NULL,
+};
+
+static const struct attribute_group cp_bootlog_group = {
+	.attrs = cp_bootlog_attrs,
+};
+
+static struct attribute *cp_init_end_trace_attrs[] = {
+	&dev_attr_cp_init_end_trace.attr,
+	NULL,
+};
+
+static const struct attribute_group cp_init_end_trace_group = {
+	.attrs = cp_init_end_trace_attrs,
+};
+
+static struct attribute *cp_msi_residual_attrs[] = {
+	&dev_attr_cp_msi_residual.attr,
+	NULL,
+};
+
+static const struct attribute_group cp_msi_residual_group = {
+	.attrs = cp_msi_residual_attrs,
+};
+
+void cpif_bootlog_expose(struct device *dev, struct link_device *ld)
+{
+	struct mem_link_device *mld = to_mem_link_device(ld);
+	struct modem_ctl *mc = ld->mc;
+	int ret;
+
+	if (!of_machine_is_compatible("google,lga-rango") ||
+	    ld->link_type != LINKDEV_PCIE || !mc->bootd || get_current_link(mc->bootd) != ld)
+		return;
+
+	if (bootlog_capture) {
+		ret = devm_device_add_group(dev, &cp_bootlog_group);
+		if (ret)
+			dev_warn(dev, "cannot expose CP boot log snapshots: %d\n", ret);
+		else
+			WRITE_ONCE(mld->bootlog_capture_enabled, true);
+	}
+
+	/* The trace may only sample the mapped AP shared-memory mailbox. */
+	if (!trace_init_end || mld->ap2cp_msg.type != DRAM_V1 ||
+	    mld->cp2ap_msg.type != DRAM_V1 || mld->cp2ap_united_status.type != DRAM_V1)
+		return;
+	spin_lock_init(&mld->init_end_trace_lock);
+	ret = devm_device_add_group(dev, &cp_init_end_trace_group);
+	if (ret)
+		dev_warn(dev, "cannot expose CP INIT_END trace: %d\n", ret);
+	else
+		smp_store_release(&mld->init_end_trace_enabled, true);
+	if (ret || !trace_msi_residual)
+		return;
+
+	/* Registered before the group, so the reference outlives every reader. */
+	spin_lock_init(&mld->msi_residual_lock);
+	ret = devm_add_action_or_reset(dev, cpif_msi_residual_release, mld);
+	if (!ret)
+		ret = devm_device_add_group(dev, &cp_msi_residual_group);
+	if (ret)
+		dev_warn(dev, "cannot expose MSI residual samples: %d\n", ret);
+	else
+		smp_store_release(&mld->msi_residual_enabled, true);
 }
 
 static int get_cp_crash_reason(struct link_device *ld, struct io_device *iod,
@@ -2816,10 +3501,14 @@ static void pcie_send_ap2cp_irq(struct mem_link_device *mld, u16 mask)
 
 	spin_lock_irqsave(&mc->pcie_tx_lock, flags);
 
+	if (mask == cmd2int(CMD_INIT_END))
+		cpif_trace_init_end(mld, CPIF_TRACE_START, mask);
+
 	if (mutex_is_locked(&mc->pcie_onoff_lock)) {
 		mif_info_limited("Reserve doorbell interrupt: PCI on/off working\n");
 		set_ctrl_msg(&mld->ap2cp_msg, mask);
 		mc->reserve_doorbell_int = true;
+		cpif_trace_init_end(mld, CPIF_TRACE_DEFER_ONOFF, mask);
 		goto exit;
 	}
 
@@ -2827,6 +3516,7 @@ static void pcie_send_ap2cp_irq(struct mem_link_device *mld, u16 mask)
 		mif_info_limited("Reserve doorbell interrupt: PCI not powered on\n");
 		set_ctrl_msg(&mld->ap2cp_msg, mask);
 		mc->reserve_doorbell_int = true;
+		cpif_trace_init_end(mld, CPIF_TRACE_DEFER_POWER, mask);
 		if (mc->variant == MODEM_SEC_5400 && mc->ap2cp_wakeup_wq)
 			queue_work(mc->ap2cp_wakeup_wq, &mc->ap2cp_wakeup_work);
 		else
@@ -2922,6 +3612,7 @@ static int shmem_ioctl(struct link_device *ld, struct io_device *iod,
 	{
 		u8 __iomem *base = mld->base + SHMEM_BOOTLOG_BASE;
 
+		cpif_bootlog_snapshot(mld, CPIF_BOOTLOG_BEFORE_CLEAR);
 		mif_info("Clear CP boot log\n");
 		memset(base, 0, SHMEM_BOOTLOG_BUFF);
 		break;
@@ -2942,7 +3633,13 @@ irqreturn_t shmem_tx_state_handler(int irq, void *data)
 	struct modem_ctl *mc = ld->mc;
 	u16 int2ap_status;
 
+	CLASS(rango_user, irq_scope)(mc ? &mc->rx_gate : NULL);
+
+	if (mc && !irq_scope)
+		return IRQ_HANDLED;
+
 	int2ap_status = mld->recv_cp2ap_status(mld);
+	cpif_trace_init_end(mld, CPIF_TRACE_RX_STATUS, int2ap_status);
 
 	/* Change SHM_FLOWCTL to MASK_TX_FLOWCTRL */
 	int2ap_status = (int2ap_status & SHM_FLOWCTL_BIT) << 2;
@@ -2999,6 +3696,7 @@ static int shmem_enqueue_snapshot(struct mem_link_device *mld)
 		return -ENOMSG;
 	}
 
+	cpif_trace_init_end(mld, CPIF_TRACE_RX, msb->snapshot.int2ap);
 	msb_queue_tail(&mld->msb_rxq, msb);
 
 	return 0;
@@ -3007,6 +3705,12 @@ static int shmem_enqueue_snapshot(struct mem_link_device *mld)
 irqreturn_t shmem_irq_handler(int irq, void *data)
 {
 	struct mem_link_device *mld = data;
+
+	struct modem_ctl *mc = READ_ONCE(mld->link_dev.mc);
+	CLASS(rango_user, irq_scope)(mc ? &mc->rx_gate : NULL);
+
+	if (mc && !irq_scope)
+		return IRQ_HANDLED;
 
 	mld->rx_int_count++;
 	if (napi_schedule_prep(&mld->mld_napi)) {
@@ -3627,12 +4331,22 @@ static ssize_t debug_hw_clat_test_store(struct device *dev,
 {
 	struct modem_data *modem;
 	struct mem_link_device *mld;
+	struct modem_ctl *mc;
 	unsigned int val = 0;
 
 	int ret;
 
 	modem = (struct modem_data *)dev->platform_data;
-	mld = modem->mld;
+	mld = READ_ONCE(modem->mld);
+	mc = mld ? READ_ONCE(mld->link_dev.mc) : NULL;
+
+	CLASS(rango_user, ingress)(mc ? &mc->user_gate : NULL);
+
+	if (!mc)
+		return -ENODEV;
+	if (!ingress)
+		return -ESHUTDOWN;
+
 	ret = kstrtouint(buf, 0, &val);
 
 	if (val == 1)
@@ -3651,9 +4365,18 @@ static ssize_t debug_disable_hw_clat_store(struct device *dev,
 	int ret;
 	struct modem_data *modem;
 	struct mem_link_device *mld;
+	struct modem_ctl *mc;
 
 	modem = (struct modem_data *)dev->platform_data;
-	mld = modem->mld;
+	mld = READ_ONCE(modem->mld);
+	mc = mld ? READ_ONCE(mld->link_dev.mc) : NULL;
+
+	CLASS(rango_user, ingress)(mc ? &mc->user_gate : NULL);
+
+	if (!mc)
+		return -ENODEV;
+	if (!ingress)
+		return -ESHUTDOWN;
 
 	ret = kstrtoint(buf, 0, &flag);
 	if (ret)

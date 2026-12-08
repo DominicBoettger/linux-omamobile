@@ -11,6 +11,7 @@
 
 #if IS_ENABLED(CONFIG_ARM_SMMU_V3)
 #define PIXEL_IOMMU
+#include "rango-iommu-ledger.h"
 #endif
 
 #define MAX_MSI_NUM	(16)
@@ -41,6 +42,10 @@ struct s51xx_pcie {
 	bool l1ss_force;
 	bool l11_enable;
 	bool l12_enable;
+#ifdef PIXEL_IOMMU
+	bool track_iommu;
+	struct rango_iommu_ledger iommu_ledger;
+#endif
 };
 
 #define AUTOSUSPEND_TIMEOUT	200
@@ -68,7 +73,12 @@ void print_msi_register(struct pci_dev *pdev);
 
 #ifdef PIXEL_IOMMU
 int setup_iommu_mapping(struct modem_ctl *mc, bool boot_on);
+int s51xx_rango_restore_relink(struct pci_dev *pdev, bool boot_on, u64 deadline_ns);
+int s51xx_rango_iommu_restore_relink(struct modem_ctl *mc, bool boot_on, u64 deadline_ns);
 int reset_iommu_mapping(struct modem_ctl *mc);
+int s51xx_rango_iommu_started(struct modem_ctl *mc, struct pci_dev *pdev);
+int s51xx_rango_iommu_empty(struct modem_ctl *mc, struct pci_dev *pdev, u64 deadline_ns);
+int s51xx_rango_iommu_drop_for_relink(struct modem_ctl *mc, struct pci_dev *pdev, u64 deadline_ns);
 #else
 static inline int setup_iommu_mapping(struct modem_ctl *mc, bool boot_on)
 {
