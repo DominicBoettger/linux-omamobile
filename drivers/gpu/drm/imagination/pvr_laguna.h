@@ -31,6 +31,23 @@
 #define PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS 0x4c474131U
 /* Linear D24S8 depth/stencil stream ("LGA2"), reported with LGA1. */
 #define PVR_LAGUNA_QUIRK_D24S8 0x4c474132U
+/*
+ * "LGA3", Laguna ZLS formats, 0x4c474133: optional, reported only together
+ * with LGA1 (0x4c474131) and LGA2 (0x4c474132). When the kernel reports
+ * it, the fragment job's LGA2 ZLS extension (u32 BIT29|BIT0 +
+ * ZLS_WORD0..2) may carry ISP_ZLSCTL.zformat 0 (F32Z: D32F, S8), 1 (D24S8:
+ * D24S8, X8D24), 2 (U16: D16) or 3 (EXT: D32S8), with depth load/store
+ * enables only for a format with depth and stencil ones only for a format
+ * with stencil. Each format is one linear plane of 1 (S8), 2 (D16), 4
+ * (X8D24, D24S8, D32F) or 8 (D32S8) bytes per pixel; a base that is used
+ * is the image address, 16-byte aligned; an unused base is 0. Both layer
+ * strides are the image's layer stride, for every format, and cover the
+ * plane. ISP_BGOBJDEPTH: <= 0xffff for U16, <=
+ * 0xffffff for D24S8, any 32 bits for F32Z and EXT. Without LGA3 the ICD
+ * sends only the LGA2 shape (zformat 1, both bases equal). Not covered
+ * yet: multisampling (step D), compression, twiddled layout.
+ */
+#define PVR_LAGUNA_QUIRK_ZLS_FORMATS 0x4c474133U
 
 /* A mapping or a page catalogue whose backing must survive an invalidate. */
 struct pvr_laguna_mmu_retirement {
