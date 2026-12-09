@@ -22,6 +22,7 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_exec.h>
 #include <drm/drm_gem.h>
+#include <linux/bitfield.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
 #include <uapi/drm/pvr_drm.h>
@@ -208,7 +209,7 @@ convert_frag_flags(u32 in_flags)
 }
 
 #define PVR_LAGUNA_FRAG_STREAM_BYTES	380U
-#define PVR_LAGUNA_D24S8_STREAM_BYTES	(PVR_LAGUNA_FRAG_STREAM_BYTES + sizeof(u32) + 3 * sizeof(u64))
+#define PVR_LAGUNA_ZLS_STREAM_BYTES	(PVR_LAGUNA_FRAG_STREAM_BYTES + sizeof(u32) + 3 * sizeof(u64))
 #define PVR_LAGUNA_FRAG1_ZLS_WORDS	(BIT(29) | BIT(0))
 #define PVR_LAGUNA_GEOM_MAIN_BYTES	44U
 #define PVR_LAGUNA_GEOM_STREAM_BYTES	(PVR_LAGUNA_GEOM_MAIN_BYTES + 3 * sizeof(u32))
@@ -275,33 +276,103 @@ static int pvr_laguna_pack_geom(struct pvr_job *job, void *stream, u32 len,
 	return 0;
 }
 
-/* Linear D24S8, one shared depth/stencil view. Word 1 has inclusive
- * limits. The row pitch, layer stride and allocation dimensions belong to
- * the image; the render rectangle must fit both the image and the HWRT.
- * Mesa uses the pitch in pixels as the physical width of a linear D24S8
- * plane, including explicit modifier pitches that cross a power of two.
+#define PVR_LAGUNA_ZLSCTL_SLOAD		BIT(8)
+#define PVR_LAGUNA_ZLSCTL_ZLOAD		BIT(9)
+#define PVR_LAGUNA_ZLSCTL_SSTORE	BIT(12)
+#define PVR_LAGUNA_ZLSCTL_ZSTORE	BIT(13)
+#define PVR_LAGUNA_ZLSCTL_ZFORMAT	GENMASK(18, 17)
+
+#define PVR_LAGUNA_ZLS_F32Z	0U
+#define PVR_LAGUNA_ZLS_D24S8	1U
+#define PVR_LAGUNA_ZLS_U16	2U
+#define PVR_LAGUNA_ZLS_EXT	3U
+
+/* The depth/stencil attachment of a Laguna fragment job, as decoded
+ * from its ZLS state.
+ */
+struct pvr_laguna_zls {
+	u32 zformat;
+	bool depth;
+	bool stencil;
+};
+
+/* One linear depth/stencil plane, its view shared by both aspects.
+ * CP4A SetupZLSState (vulkan.powervr.so 0xa37b0) takes ZFORMAT from the
+ * format, writes the image address as the depth base and the stencil
+ * base for each aspect the format has (0 otherwise), and the view's
+ * layer stride as both layer strides. Word 1 has inclusive limits. The
+ * row pitch, layer stride and allocation dimensions belong to the image;
+ * the render rectangle must fit both the image and the HWRT. Mesa uses
+ * the pitch in pixels as the physical width of a linear plane, including
+ * explicit modifier pitches that cross a power of two.
+ *
+ * With PVR_LAGUNA_QUIRK_ZLS_FORMATS every ZFORMAT is taken: F32Z (D32F
+ * with depth, S8 with stencil only), D24S8 (D24S8, X8D24 without
+ * stencil), U16 (D16) and EXT (D32S8). Without it only the shared D24S8
+ * of PVR_LAGUNA_QUIRK_D24S8.
  */
 static int
-pvr_laguna_validate_d24s8(const struct rogue_fwif_cmd_frag *cmd, const u64 words[3],
-			  u32 screen_max)
+pvr_laguna_validate_zls(struct pvr_device *pvr_dev, const struct rogue_fwif_cmd_frag *cmd,
+			const u64 words[3], u32 screen_max, struct pvr_laguna_zls *zls)
 {
 	const struct rogue_fwif_frag_regs *regs = &cmd->regs;
-	u64 base = regs->isp_zload_store_base;
+	u64 zbase = regs->isp_zload_store_base, sbase = regs->isp_stencil_load_store_base;
+	u64 base = zbase ? zbase : sbase;
 	u32 stride = cmd->zls_stride;
 	u32 xmin = words[1] >> 48, xmax = (words[1] >> 32) & U16_MAX;
 	u32 ymin = (words[1] >> 16) & U16_MAX, ymax = words[1] & U16_MAX;
 	u32 pixels = ((words[2] >> 32) & U16_MAX) + 1;
-	u32 row_bytes = pixels * 4;
 	u32 height_log = (words[0] >> 29) & 31;
+	u32 bytes_px, depth_max;
 
-	/* ZFORMAT = D24S8, only the four LOAD/STORE enables are variable. */
-	if ((regs->isp_zlsctl & ~(u64)(GENMASK(13, 12) | GENMASK(9, 8))) != BIT(17) ||
-	    regs->isp_bgobjdepth > GENMASK(23, 0) ||
-	    (regs->isp_bgobjvals & ~GENMASK(7, 0)) != BIT(9))
+	/* ZFORMAT and the four LOAD/STORE enables; no resolve, no FBC. */
+	if (regs->isp_zlsctl & ~(u64)(PVR_LAGUNA_ZLSCTL_ZFORMAT | PVR_LAGUNA_ZLSCTL_ZSTORE |
+				      PVR_LAGUNA_ZLSCTL_SSTORE | PVR_LAGUNA_ZLSCTL_ZLOAD |
+				      PVR_LAGUNA_ZLSCTL_SLOAD))
 		return -EINVAL;
 
-	if (!IS_ALIGNED(base, 16) || base != regs->isp_stencil_load_store_base ||
-	    !stride || stride != cmd->sls_stride || base < ROGUE_GENERAL_HEAP_BASE ||
+	zls->zformat = FIELD_GET(PVR_LAGUNA_ZLSCTL_ZFORMAT, regs->isp_zlsctl);
+	zls->depth = zbase;
+	zls->stencil = sbase;
+	if ((zls->depth && zls->stencil && zbase != sbase) ||
+	    ((zls->zformat != PVR_LAGUNA_ZLS_D24S8 || !zls->depth || !zls->stencil) &&
+	     !pvr_device_has_uapi_quirk(pvr_dev, PVR_LAGUNA_QUIRK_ZLS_FORMATS)))
+		return -EINVAL;
+
+	switch (zls->zformat) {
+	case PVR_LAGUNA_ZLS_F32Z:
+		if (zls->depth == zls->stencil)
+			return -EINVAL;
+		bytes_px = zls->depth ? 4 : 1;
+		depth_max = U32_MAX;
+		break;
+	case PVR_LAGUNA_ZLS_D24S8:
+		if (!zls->depth)
+			return -EINVAL;
+		bytes_px = 4;
+		depth_max = GENMASK(23, 0);
+		break;
+	case PVR_LAGUNA_ZLS_U16:
+		if (!zls->depth || zls->stencil)
+			return -EINVAL;
+		bytes_px = 2;
+		depth_max = U16_MAX;
+		break;
+	default:
+		if (!zls->depth || !zls->stencil)
+			return -EINVAL;
+		bytes_px = 8;
+		depth_max = U32_MAX;
+		break;
+	}
+
+	if ((!zls->depth && (regs->isp_zlsctl & (PVR_LAGUNA_ZLSCTL_ZLOAD | PVR_LAGUNA_ZLSCTL_ZSTORE))) ||
+	    (!zls->stencil && (regs->isp_zlsctl & (PVR_LAGUNA_ZLSCTL_SLOAD | PVR_LAGUNA_ZLSCTL_SSTORE))) ||
+	    regs->isp_bgobjdepth > depth_max || (regs->isp_bgobjvals & ~GENMASK(7, 0)) != BIT(9))
+		return -EINVAL;
+
+	if (!IS_ALIGNED(base, 16) || !stride || stride != cmd->sls_stride ||
+	    base < ROGUE_GENERAL_HEAP_BASE ||
 	    base > ROGUE_GENERAL_HEAP_BASE + ROGUE_GENERAL_HEAP_SIZE - stride)
 		return -EINVAL;
 
@@ -309,7 +380,7 @@ pvr_laguna_validate_d24s8(const struct rogue_fwif_cmd_frag *cmd, const u64 words
 	    ((words[0] >> 24) & 31) != ilog2(pixels) ||
 	    xmin > xmax || ymin > ymax || xmax > (screen_max & U16_MAX) ||
 	    ymax > (screen_max >> 16) || xmax >= pixels || ilog2(ymax + 1) > height_log ||
-	    (u64)row_bytes * max_t(u64, 1ULL << height_log, ymax + 1) > stride)
+	    (u64)pixels * bytes_px * max_t(u64, 1ULL << height_log, ymax + 1) > stride)
 		return -EINVAL;
 
 	return 0;
@@ -330,15 +401,16 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	const struct rogue_fwif_hwrtdata_common *common = &set->common;
 	struct rogue_fwif_cmd_frag decoded = {};
 	const struct rogue_fwif_frag_regs *regs = &decoded.regs;
-	bool d24s8 = len == PVR_LAGUNA_D24S8_STREAM_BYTES;
+	bool zls_ext = len == PVR_LAGUNA_ZLS_STREAM_BYTES;
+	struct pvr_laguna_zls zls = {};
 	u64 zls_words[3];
 	u32 width, tiles, units, mode;
 	int err;
 
-	if (!stream || (len != PVR_LAGUNA_FRAG_STREAM_BYTES && !d24s8) ||
+	if (!stream || (len != PVR_LAGUNA_FRAG_STREAM_BYTES && !zls_ext) ||
 	    get_unaligned_le32(stream) != PVR_LAGUNA_FRAG_STREAM_BYTES)
 		return -EINVAL;
-	if (d24s8) {
+	if (zls_ext) {
 		const u8 *ext = (const u8 *)stream + PVR_LAGUNA_FRAG_STREAM_BYTES;
 
 		if (!pvr_device_has_uapi_quirk(job->pvr_dev, PVR_LAGUNA_QUIRK_D24S8) ||
@@ -359,8 +431,9 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 
 	if (regs->isp_oclqry_base || regs->view_idx)
 		return -EOPNOTSUPP;
-	if (d24s8) {
-		err = pvr_laguna_validate_d24s8(&decoded, zls_words, common->screen_pixel_max);
+	if (zls_ext) {
+		err = pvr_laguna_validate_zls(job->pvr_dev, &decoded, zls_words,
+					      common->screen_pixel_max, &zls);
 		if (err)
 			return err;
 	} else if (regs->isp_zlsctl || regs->isp_zload_store_base ||
@@ -430,13 +503,19 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	memcpy(out->spm_background, regs->pds_pr_bgnd, sizeof(out->spm_background));
 	out->sample_positions = common->multi_sample_ctl;
 	out->flags = BIT(21); /* !kick.bit8 in Setup3DCommand, ordinary pass */
-	if (d24s8) {
-		/* CP4A sets K9/K10 from format aspects, even for read-only
-		 * stencil. DBIAS_IS_INT follows ZFORMAT; neither depends on
-		 * ZSTORE. Setup3DCommand mirrors both load bases for stores.
+	if (zls_ext) {
+		/* CP4A SetupZLSState sets kick bits 9 and 10 when the format
+		 * has depth and stencil, even for a read-only aspect, and
+		 * Setup3DCommand turns them into K9/K10. DBIAS_IS_INT follows
+		 * an integer ZFORMAT; neither depends on ZSTORE. Setup3DCommand
+		 * mirrors both load bases for stores.
 		 */
-		out->flags |= BIT(7) | BIT(8);
-		out->isp_control[0] |= BIT(11);
+		if (zls.depth)
+			out->flags |= BIT(7);
+		if (zls.stencil)
+			out->flags |= BIT(8);
+		if (zls.zformat == PVR_LAGUNA_ZLS_D24S8 || zls.zformat == PVR_LAGUNA_ZLS_U16)
+			out->isp_control[0] |= BIT(11);
 		out->isp_control[1] = out->isp_control[0];
 		out->zls_control = regs->isp_zlsctl;
 		out->depth_load_base = regs->isp_zload_store_base;
@@ -462,9 +541,9 @@ static int pvr_laguna_render_job_init(struct pvr_job *job, struct drm_pvr_job *a
 	/* CP4A attachment reload is implemented for a single layer at 1x. */
 	if (job->hwrt->hwrt_dataset->max_rts != 1 || job->hwrt->hwrt_dataset->common.teaa)
 		return -EOPNOTSUPP;
-	if (!geom && args->cmd_stream_len == PVR_LAGUNA_D24S8_STREAM_BYTES &&
+	if (!geom && args->cmd_stream_len == PVR_LAGUNA_ZLS_STREAM_BYTES &&
 	    pvr_device_has_uapi_quirk(job->pvr_dev, PVR_LAGUNA_QUIRK_D24S8))
-		wire_len = PVR_LAGUNA_D24S8_STREAM_BYTES;
+		wire_len = PVR_LAGUNA_ZLS_STREAM_BYTES;
 	if (args->cmd_stream_len != wire_len)
 		return -EINVAL;
 
@@ -1077,7 +1156,11 @@ static int pvr_laguna_finish_ta(struct pvr_job *geom, struct pvr_job *partial,
 	if (pr->zls_control != frag->zls_control || pr->depth_clear != frag->depth_clear ||
 	    pr->background_control != frag->background_control ||
 	    pr->depth_load_base != frag->depth_load_base ||
+	    pr->stencil_load_base != frag->stencil_load_base ||
 	    pr->depth_layer_stride != frag->depth_layer_stride ||
+	    pr->stencil_layer_stride != frag->stencil_layer_stride ||
+	    pr->isp_control[0] != frag->isp_control[0] ||
+	    (pr->flags ^ frag->flags) & (BIT(7) | BIT(8)) ||
 	    memcmp(pr->zls_words, frag->zls_words, sizeof(pr->zls_words)))
 		return -EINVAL;
 	if (pr->scissor != frag->scissor || pr->depth_bias[0] != frag->depth_bias[0])
