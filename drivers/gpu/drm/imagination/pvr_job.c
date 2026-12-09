@@ -310,10 +310,16 @@ struct pvr_laguna_zls {
  * with depth, S8 with stencil only), D24S8 (D24S8, X8D24 without
  * stencil), U16 (D16) and EXT (D32S8). Without it only the shared D24S8
  * of PVR_LAGUNA_QUIRK_D24S8.
+ *
+ * Stock has no sample factor in these words: a multisampled image keeps
+ * its 1x size and pitch, and ImageGetSubresourceInfo reserves
+ * samples * bpp * width * height per layer, so the samples are part of
+ * the layer stride only.
  */
 static int
 pvr_laguna_validate_zls(struct pvr_device *pvr_dev, const struct rogue_fwif_cmd_frag *cmd,
-			const u64 words[3], u32 screen_max, struct pvr_laguna_zls *zls)
+			const u64 words[3], u32 screen_max, u32 aa_mode,
+			struct pvr_laguna_zls *zls)
 {
 	const struct rogue_fwif_frag_regs *regs = &cmd->regs;
 	u64 zbase = regs->isp_zload_store_base, sbase = regs->isp_stencil_load_store_base;
@@ -380,7 +386,7 @@ pvr_laguna_validate_zls(struct pvr_device *pvr_dev, const struct rogue_fwif_cmd_
 	    ((words[0] >> 24) & 31) != ilog2(pixels) ||
 	    xmin > xmax || ymin > ymax || xmax > (screen_max & U16_MAX) ||
 	    ymax > (screen_max >> 16) || xmax >= pixels || ilog2(ymax + 1) > height_log ||
-	    (u64)pixels * bytes_px * max_t(u64, 1ULL << height_log, ymax + 1) > stride)
+	    ((u64)pixels * bytes_px * max_t(u64, 1ULL << height_log, ymax + 1) << aa_mode) > stride)
 		return -EINVAL;
 
 	return 0;
@@ -439,7 +445,7 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 		return -EOPNOTSUPP;
 	if (zls_ext) {
 		err = pvr_laguna_validate_zls(job->pvr_dev, &decoded, zls_words,
-					      common->screen_pixel_max, &zls);
+					      common->screen_pixel_max, set->laguna_aa_mode, &zls);
 		if (err)
 			return err;
 	} else if (regs->isp_zlsctl || regs->isp_zload_store_base ||
@@ -470,9 +476,18 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	if (!tiles || tiles > min(4U, 32U / units - 1))
 		return -EINVAL;
 
+	/* An HWRT dataset with more than one sample needs LGA5 (render job
+	 * init), and then the stream's AA mode must be the dataset's.
+	 */
+	if (regs->isp_aa != set->laguna_aa_mode &&
+	    pvr_device_has_uapi_quirk(job->pvr_dev, PVR_LAGUNA_QUIRK_MULTISAMPLE))
+		return -EINVAL;
+
 	memset(out, 0, sizeof(*out));
 	pvr_fw_object_get_fw_addr(rt->fw_obj, &out->shared.hwrt_data_fw_addr);
 	out->pipe_width = width;
+	out->isp_aa[0] = set->laguna_aa_mode;
+	out->isp_aa[1] = set->laguna_aa_mode;
 	/* SetupTAKick 0xa2340..0xa2350 ORs the background state into
 	 * +0x38, and SetupZLSState ORs the stencil clear byte into it. The
 	 * depth clear at +0x34 is a field of every command; without ZLS
@@ -544,8 +559,12 @@ static int pvr_laguna_render_job_init(struct pvr_job *job, struct drm_pvr_job *a
 	void *stream, *cmd;
 	int err;
 
-	/* CP4A attachment reload is implemented for a single layer at 1x. */
-	if (job->hwrt->hwrt_dataset->max_rts != 1 || job->hwrt->hwrt_dataset->common.teaa)
+	/* CP4A attachment reload is implemented for a single layer, and for
+	 * more than one sample only with the multisample quirk.
+	 */
+	if (job->hwrt->hwrt_dataset->max_rts != 1 ||
+	    (job->hwrt->hwrt_dataset->laguna_aa_mode &&
+	     !pvr_device_has_uapi_quirk(job->pvr_dev, PVR_LAGUNA_QUIRK_MULTISAMPLE)))
 		return -EOPNOTSUPP;
 	if (!geom && args->cmd_stream_len == PVR_LAGUNA_ZLS_STREAM_BYTES &&
 	    pvr_device_has_uapi_quirk(job->pvr_dev, PVR_LAGUNA_QUIRK_D24S8))

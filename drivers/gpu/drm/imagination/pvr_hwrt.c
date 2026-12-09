@@ -340,6 +340,7 @@ static int laguna_hwrt_init_registers(struct pvr_hwrt_dataset *hwrt,
 	hwrt->common.screen_pixel_max = ((args->height - 1) << 16) | (args->width - 1);
 	/* Sample-grid modes for 1x1, 1x2, 2x2 and 2x4 respectively. */
 	hwrt->common.teaa = ((samples_x - 1) << 2) | (samples_y - 1);
+	hwrt->laguna_aa_mode = ilog2(samples);
 	return get_cr_multisamplectl_val(samples, false, &hwrt->common.multi_sample_ctl);
 }
 
