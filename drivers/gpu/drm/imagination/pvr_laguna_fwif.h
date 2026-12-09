@@ -63,7 +63,8 @@ struct pvr_laguna_cmd_3d {
 	u32 words_14[8];
 	u32 depth_clear;
 	u32 background_control;
-	u32 isp_view[2];
+	/* ISP AA mode, log2 of the sample count, in both words. */
+	u32 isp_aa[2];
 	u32 isp_control[2];
 	u32 tiles_control[2];
 	u32 event_data;
@@ -106,7 +107,7 @@ struct pvr_laguna_cmd_3d {
 
 static_assert(sizeof(struct pvr_laguna_cmd_3d) == 584);
 static_assert(offsetof(struct pvr_laguna_cmd_3d, pipe_width) == 0x10);
-static_assert(offsetof(struct pvr_laguna_cmd_3d, isp_view) == 0x3c);
+static_assert(offsetof(struct pvr_laguna_cmd_3d, isp_aa) == 0x3c);
 static_assert(offsetof(struct pvr_laguna_cmd_3d, event_data) == 0x54);
 static_assert(offsetof(struct pvr_laguna_cmd_3d, screen_pixel_max) == 0x68);
 static_assert(offsetof(struct pvr_laguna_cmd_3d, rgn_header) == 0x90);

@@ -81,6 +81,9 @@ struct pvr_hwrt_dataset {
 	/** @laguna_te_psg: Expected Mesa geometry stream word for this dataset. */
 	u32 laguna_te_psg;
 
+	/** @laguna_aa_mode: ISP AA mode on ABI 41, log2 of the sample count. */
+	u32 laguna_aa_mode;
+
 	/** @data: HWRT data structures belonging to this set. */
 	struct pvr_hwrt_data data[ROGUE_FWIF_NUM_RTDATAS];
 
