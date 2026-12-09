@@ -19,9 +19,7 @@
 #include <linux/bitfield.h>
 #include <linux/bitops.h>
 #include <linux/dma-mapping.h>
-#include <linux/kmemleak.h>
 #include <linux/minmax.h>
-#include <linux/property.h>
 #include <linux/sizes.h>
 
 #define PVR_SHIFT_FROM_SIZE(size_) (__builtin_ctzll(size_))
@@ -248,11 +246,18 @@ struct pvr_mmu_backing_page {
  * @page: Target backing page.
  * @pvr_dev: Target PowerVR device.
  *
- * This function performs three distinct operations:
+ * This function performs two distinct operations:
  *
- * 1. Allocate a single page,
- * 2. Map the page to the CPU, and
- * 3. Map the page to DMA-space.
+ * 1. Allocate a single page, and
+ * 2. Map the page to DMA-space.
+ *
+ * The CPU accesses the page through the kernel's cached linear mapping. On a
+ * non-coherent device every change reaches memory through
+ * pvr_mmu_backing_page_sync(), which cleans the page from the CPU caches; the
+ * MMU code syncs each table it changed before the device may walk it. A
+ * write-combined alias would make every read of an entry an uncached access,
+ * and pvr_page_create() reads each entry before it writes it, so mapping a
+ * large buffer would cost one uncached read per page.
  *
  * It is expected that @page be zeroed (e.g. from kzalloc()) before calling
  * this function.
@@ -269,48 +274,25 @@ pvr_mmu_backing_page_init(struct pvr_mmu_backing_page *page,
 	struct device *dev = from_pvr_device(pvr_dev)->dev;
 
 	struct page *raw_page;
-	pgprot_t prot;
-	int err;
-
 	dma_addr_t dma_addr;
-	void *host_ptr;
 
 	raw_page = alloc_page(__GFP_ZERO | GFP_KERNEL);
 	if (!raw_page)
 		return -ENOMEM;
 
-	prot = PAGE_KERNEL;
-	if (device_get_dma_attr(dev) != DEV_DMA_COHERENT)
-		prot = pgprot_writecombine(prot);
-
-	host_ptr = vmap(&raw_page, 1, VM_MAP, prot);
-	if (!host_ptr) {
-		err = -ENOMEM;
-		goto err_free_page;
-	}
-
 	dma_addr = dma_map_page(dev, raw_page, 0, PVR_MMU_BACKING_PAGE_SIZE,
 				DMA_TO_DEVICE);
 	if (dma_mapping_error(dev, dma_addr)) {
-		err = -ENOMEM;
-		goto err_unmap_page;
+		__free_page(raw_page);
+		return -ENOMEM;
 	}
 
 	page->dma_addr = dma_addr;
-	page->host_ptr = host_ptr;
+	page->host_ptr = page_address(raw_page);
 	page->pvr_dev = pvr_dev;
 	page->raw_page = raw_page;
-	kmemleak_alloc(page->host_ptr, PAGE_SIZE, 1, GFP_KERNEL);
 
 	return 0;
-
-err_unmap_page:
-	vunmap(host_ptr);
-
-err_free_page:
-	__free_page(raw_page);
-
-	return err;
 }
 
 /**
@@ -320,9 +302,8 @@ err_free_page:
  * This function performs the mirror operations to pvr_mmu_backing_page_init(),
  * in reverse order:
  *
- * 1. Unmap the page from DMA-space,
- * 2. Unmap the page from the CPU, and
- * 3. Free the page.
+ * 1. Unmap the page from DMA-space, and
+ * 2. Free the page.
  *
  * It also zeros @page.
  *
@@ -341,9 +322,6 @@ pvr_mmu_backing_page_fini(struct pvr_mmu_backing_page *page)
 
 	dma_unmap_page(dev, page->dma_addr, PVR_MMU_BACKING_PAGE_SIZE,
 		       DMA_TO_DEVICE);
-
-	kmemleak_free(page->host_ptr);
-	vunmap(page->host_ptr);
 
 	__free_page(page->raw_page);
 
@@ -1496,6 +1474,10 @@ struct pvr_mmu_op_context {
 	enum pvr_mmu_sync_level sync_level_required;
 };
 
+static void
+pvr_mmu_op_context_require_sync(struct pvr_mmu_op_context *op_ctx,
+				enum pvr_mmu_sync_level level);
+
 /**
  * pvr_page_table_l2_insert() - Insert an entry referring to a level 1 page
  * table into a level 2 page table.
@@ -1551,6 +1533,7 @@ pvr_page_table_l2_remove(struct pvr_mmu_op_context *op_ctx)
 	pvr_page_table_l2_entry_raw_clear(entry_raw);
 
 	l2_table->entries[op_ctx->curr_page.l1_table->parent_idx] = NULL;
+	pvr_mmu_op_context_require_sync(op_ctx, PVR_MMU_SYNC_LEVEL_2);
 	op_ctx->curr_page.l1_table->parent_idx = PVR_IDX_INVALID;
 	op_ctx->curr_page.l1_table->next_free = op_ctx->unmap.l1_free_tables;
 	op_ctx->unmap.l1_free_tables = op_ctx->curr_page.l1_table;
@@ -1614,6 +1597,7 @@ pvr_page_table_l1_remove(struct pvr_mmu_op_context *op_ctx)
 	pvr_page_table_l1_entry_raw_clear(entry_raw);
 
 	op_ctx->curr_page.l1_table->entries[op_ctx->curr_page.l0_table->parent_idx] = NULL;
+	pvr_mmu_op_context_require_sync(op_ctx, PVR_MMU_SYNC_LEVEL_1);
 	op_ctx->curr_page.l0_table->parent_idx = PVR_IDX_INVALID;
 	op_ctx->curr_page.l0_table->next_free = op_ctx->unmap.l0_free_tables;
 	op_ctx->unmap.l0_free_tables = op_ctx->curr_page.l0_table;
