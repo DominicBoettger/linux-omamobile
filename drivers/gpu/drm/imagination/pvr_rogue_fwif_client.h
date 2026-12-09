@@ -368,6 +368,19 @@ struct rogue_fwif_cmd_transfer {
 	u32 padding;
 };
 
+/*
+ * Main stream of a transfer job on a Laguna device with the TDM transfers
+ * quirk (LGA6). The kernel packs it into the firmware's TQ_TDM command.
+ */
+struct pvr_laguna_tdm_stream {
+	u64 ctx_store_base;
+	u64 ctrl_stream_base;
+	u32 eot_pds_info;
+	u32 eot_pds_code;
+	u32 eot_pds_data;
+	u32 reserved;
+};
+
 #include "pvr_rogue_fwif_client_check.h"
 
 #endif /* PVR_ROGUE_FWIF_CLIENT_H */
