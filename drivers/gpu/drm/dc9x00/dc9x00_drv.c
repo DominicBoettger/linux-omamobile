@@ -796,9 +796,6 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 		 readl(priv->base + DC9X00_CHIP_REV),
 		 readl(priv->base + DC9X00_PRODUCT_ID), w, h);
 
-	if (!priv->active_mask)
-		dc9x00_reset_outputs(priv);
-
 	intr_bits = DC9X00_BE_OUTPATH_FRM_START(id) |
 		    DC9X00_BE_OUTPATH_FRM_DONE(id) |
 		    DC9X00_BE_OUTPATH_TE_RISING(id);
@@ -1290,15 +1287,22 @@ static void dc9x00_atomic_commit_tail(struct drm_atomic_commit *state)
 		drm_atomic_helper_commit_modeset_disables(dev, state);
 
 		/*
-		 * Ensure enabling pipes have their DPU-to-DSI clock domain un-isolated
-		 * and output CSR clock active before DSI2H/panel pre_enable runs.
+		 * With no pipe left running, reset FE/BE before any DSI2H link
+		 * starts, so that it starts from the state it has after power-on
+		 * even when this commit kept the DPU powered across the disables.
+		 * Then ensure enabling pipes have their DPU-to-DSI clock domain
+		 * un-isolated and output CSR clock active before DSI2H/panel
+		 * pre_enable runs.
 		 */
-		if (masks.enabling)
+		if (masks.enabling) {
+			if (!priv->active_mask)
+				dc9x00_reset_outputs(priv);
 			dc9x00_prepare_active_pipe_clocks(priv, masks.enabling);
+		}
 
 		/*
-		 * Enable the DSI2H/CDPHY/panel chain before resetting BE and bringing
-		 * up DC9x00 Output, then commit planes after pipe->active is true.
+		 * Enable the DSI2H/CDPHY/panel chain before bringing up DC9x00
+		 * Output, then commit planes after pipe->active is true.
 		 */
 		drm_atomic_helper_commit_encoder_bridge_pre_enable(dev, state);
 		drm_atomic_helper_commit_encoder_bridge_enable(dev, state);
