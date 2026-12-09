@@ -132,6 +132,10 @@ struct dc9x00_drm {
 	/* Protects BE_INTR_ENABLE, POST_PROCESS_OUT, CLK_ISO, and pipe flags */
 	spinlock_t intr_lock;
 	u32 active_mask;
+	/* Pipes disabled in this commit whose runtime-PM reference the commit
+	 * tail drops after the bridges' post_disable (under hw_lock).
+	 */
+	u32 released_mask;
 };
 
 static const struct {
@@ -899,7 +903,7 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct dc9x00_drm *priv = pipe->priv;
 	struct drm_crtc_state *cstate = drm_atomic_get_new_crtc_state(state, crtc);
 	u8 id = pipe->id;
-	u32 intr_bits, intr_en, iso;
+	u32 intr_bits, intr_en;
 	unsigned long flags;
 
 	timer_delete_sync(&pipe->commit_watchdog);
@@ -936,21 +940,15 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 	writel(0, priv->base + DC9X00_OUTPUT_START(id));
 
 	WRITE_ONCE(priv->active_mask, priv->active_mask & ~BIT(id));
-	if (!priv->active_mask) {
-		unsigned int i;
-
-		iso = readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
-		for (i = 0; i < priv->num_pipes; i++) {
-			writel(0, priv->base + DC9X00_SH_OUTPUT_CLK_EN(i));
-			iso |= DC9X00_CLK_DOMAIN_ISO_DSI(i);
-		}
-		writel(iso, priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
-	}
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
 
 	if (!READ_ONCE(pipe->needs_reset))
 		dc9x00_put_scanout_buffers(pipe);
-	pm_runtime_put_sync(priv->dev);
+	/* The DSI host still drains in its post_disable, which runs after
+	 * this. dc9x00_finish_disables() isolates the clock domains and drops
+	 * this pipe's reference once it has.
+	 */
+	priv->released_mask |= BIT(id);
 
 	dc9x00_update_fabric_qos(priv);
 
@@ -1106,6 +1104,43 @@ static void dc9x00_prepare_active_pipe_clocks(struct dc9x00_drm *priv, u32 enabl
 			dc9x00_enable_output_clock(priv, i);
 	}
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
+}
+
+/* Runs after the bridges' post_disable, mirroring
+ * dc9x00_prepare_active_pipe_clocks() before their pre_enable: once no pipe
+ * is left, the DSI clock domains are isolated and the output clocks gated
+ * only after both DSI hosts have drained and powered down. Gating them
+ * first left a host that had not finished draining unable to come back
+ * without a power cycle (R-050). Then the references of the pipes this
+ * commit disabled are dropped, so a commit that enables nothing powers the
+ * DPU down as before.
+ */
+static void dc9x00_finish_disables(struct dc9x00_drm *priv)
+{
+	unsigned long flags;
+	unsigned int i;
+	u32 iso;
+
+	lockdep_assert_held(&priv->hw_lock);
+	if (!priv->released_mask)
+		return;
+
+	if (!priv->active_mask) {
+		spin_lock_irqsave(&priv->intr_lock, flags);
+		iso = readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
+		for (i = 0; i < priv->num_pipes; i++) {
+			writel(0, priv->base + DC9X00_SH_OUTPUT_CLK_EN(i));
+			iso |= DC9X00_CLK_DOMAIN_ISO_DSI(i);
+		}
+		writel(iso, priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
+		spin_unlock_irqrestore(&priv->intr_lock, flags);
+	}
+
+	for (i = 0; i < priv->num_pipes; i++) {
+		if (priv->released_mask & BIT(i))
+			pm_runtime_put_sync(priv->dev);
+	}
+	priv->released_mask = 0;
 }
 
 /* Observe fresh TE edges. In particular, a second switch must not use a
@@ -1288,6 +1323,7 @@ static void dc9x00_atomic_commit_tail(struct drm_atomic_commit *state)
 		drm_atomic_helper_commit_crtc_set_mode(dev, state);
 	} else {
 		drm_atomic_helper_commit_modeset_disables(dev, state);
+		dc9x00_finish_disables(priv);
 
 		/*
 		 * Ensure enabling pipes have their DPU-to-DSI clock domain un-isolated
