@@ -269,6 +269,26 @@ const struct pvr_stream_cmd_defs pvr_cmd_transfer_stream = {
 	.dest_size = sizeof(struct rogue_fwif_cmd_transfer),
 };
 
+static const struct pvr_stream_def pvr_laguna_tdm_stream_def[] = {
+	PVR_STREAM_DEF(pvr_laguna_tdm_stream, ctx_store_base, 64),
+	PVR_STREAM_DEF(pvr_laguna_tdm_stream, ctrl_stream_base, 64),
+	PVR_STREAM_DEF(pvr_laguna_tdm_stream, eot_pds_info, 32),
+	PVR_STREAM_DEF(pvr_laguna_tdm_stream, eot_pds_code, 32),
+	PVR_STREAM_DEF(pvr_laguna_tdm_stream, eot_pds_data, 32),
+	PVR_STREAM_DEF(pvr_laguna_tdm_stream, reserved, 32),
+};
+
+const struct pvr_stream_cmd_defs pvr_laguna_cmd_tdm_stream = {
+	.type = PVR_STREAM_TYPE_TRANSFER,
+
+	.main_stream = pvr_laguna_tdm_stream_def,
+	.main_stream_len = ARRAY_SIZE(pvr_laguna_tdm_stream_def),
+
+	.ext_nr_headers = 0,
+
+	.dest_size = sizeof(struct pvr_laguna_tdm_stream),
+};
+
 static const struct pvr_stream_def rogue_fwif_static_render_context_state_stream[] = {
 	PVR_STREAM_DEF(rogue_fwif_geom_registers_caswitch,
 		       geom_reg_vdm_context_state_base_addr, 64),
