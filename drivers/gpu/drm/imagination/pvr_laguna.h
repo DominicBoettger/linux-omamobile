@@ -53,8 +53,11 @@
  * together with LGA1 (0x4c474131). When the kernel reports it, a fragment
  * job may carry PBE state for any of the eight colour attachments,
  * including none (a depth/stencil-only pass) and several (MRT). The ICD
- * owns what its partial-render background reloads for them. Without
- * LGA4 a fragment job has PBE state for colour attachment zero only.
+ * owns what its partial-render background reloads for them. A pass
+ * with no colour attachment may set ISP_ZLSCTL bit 0 (depth-only
+ * render), as CP4A SetupTAKick does for it. Without LGA4 a fragment job
+ * has PBE state for colour attachment zero only and ISP_ZLSCTL bit 0
+ * clear.
  */
 #define PVR_LAGUNA_QUIRK_COLOR_ATTACHMENTS 0x4c474134U
 /*
