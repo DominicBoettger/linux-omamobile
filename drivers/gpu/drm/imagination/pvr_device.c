@@ -925,6 +925,7 @@ pvr_device_has_uapi_quirk(struct pvr_device *pvr_dev, u32 quirk)
 		if (!laguna_test_d24s8)
 			return false;
 		fallthrough;
+	case PVR_LAGUNA_QUIRK_MULTISAMPLE:
 	case PVR_LAGUNA_QUIRK_COLOR_ATTACHMENTS:
 	case PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS:
 		return IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) &&
