@@ -523,7 +523,15 @@
 };
 
 &i2c14 {
-	clock-frequency = <400000>;
+	/*
+	 * 1 MHz (Fast-mode Plus). stmfts_read_events drains the whole 256-byte
+	 * event stack on every interrupt: ~5.8 ms of bus time at 400 kHz, ~2.3 ms
+	 * at 1 MHz. At 400 kHz a swipe on dipper floors at ~11 reports/s with
+	 * stalls up to 284 ms; at 1 MHz the median is ~8.8 ms between reports,
+	 * with no geni or GPI transfer errors. An ST FTS touchscreen runs at
+	 * 1 MHz on sdm845-google-blueline.
+	 */
+	clock-frequency = <1000000>;
 
 	status = "okay";
 
@@ -539,7 +547,7 @@
 		touchscreen-size-y = <2248>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&dipper_fts5_irq &dipper_fts5_reset>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 
