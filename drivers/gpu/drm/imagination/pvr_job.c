@@ -423,9 +423,15 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	if (err)
 		return err;
 
-	/* The reload bank samples color attachment zero. */
-	if (!memchr_inv(regs->pbe_word[0], 0, sizeof(regs->pbe_word[0])) ||
-	    memchr_inv(&regs->pbe_word[1], 0, sizeof(regs->pbe_word) - sizeof(regs->pbe_word[0])))
+	/* The command carries a PBE state for each of eight colour
+	 * attachments and both background triples whether or not a pass has
+	 * colour. Without the colour attachments
+	 * quirk the ICD's partial-render reload covers colour attachment zero
+	 * only, so exactly that one is taken.
+	 */
+	if (!pvr_device_has_uapi_quirk(job->pvr_dev, PVR_LAGUNA_QUIRK_COLOR_ATTACHMENTS) &&
+	    (!memchr_inv(regs->pbe_word[0], 0, sizeof(regs->pbe_word[0])) ||
+	     memchr_inv(&regs->pbe_word[1], 0, sizeof(regs->pbe_word) - sizeof(regs->pbe_word[0]))))
 		return -EOPNOTSUPP;
 
 	if (regs->isp_oclqry_base || regs->view_idx)
