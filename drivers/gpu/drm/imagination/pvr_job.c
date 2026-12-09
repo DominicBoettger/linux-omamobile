@@ -276,6 +276,7 @@ static int pvr_laguna_pack_geom(struct pvr_job *job, void *stream, u32 len,
 	return 0;
 }
 
+#define PVR_LAGUNA_ZLSCTL_ZONLY		BIT(0)
 #define PVR_LAGUNA_ZLSCTL_SLOAD		BIT(8)
 #define PVR_LAGUNA_ZLSCTL_ZLOAD		BIT(9)
 #define PVR_LAGUNA_ZLSCTL_SSTORE	BIT(12)
@@ -333,7 +334,14 @@ pvr_laguna_validate_zls(struct pvr_device *pvr_dev, const struct rogue_fwif_cmd_
 	/* ZFORMAT and the four LOAD/STORE enables; no resolve, no FBC. */
 	if (regs->isp_zlsctl & ~(u64)(PVR_LAGUNA_ZLSCTL_ZFORMAT | PVR_LAGUNA_ZLSCTL_ZSTORE |
 				      PVR_LAGUNA_ZLSCTL_SSTORE | PVR_LAGUNA_ZLSCTL_ZLOAD |
-				      PVR_LAGUNA_ZLSCTL_SLOAD))
+				      PVR_LAGUNA_ZLSCTL_SLOAD | PVR_LAGUNA_ZLSCTL_ZONLY))
+		return -EINVAL;
+	/* The depth-only render bit belongs to a pass with no colour
+	 * attachment; that pass needs the colour attachments quirk.
+	 */
+	if ((regs->isp_zlsctl & PVR_LAGUNA_ZLSCTL_ZONLY) &&
+	    (!pvr_device_has_uapi_quirk(pvr_dev, PVR_LAGUNA_QUIRK_COLOR_ATTACHMENTS) ||
+	     memchr_inv(regs->pbe_word, 0, sizeof(regs->pbe_word))))
 		return -EINVAL;
 
 	zls->zformat = FIELD_GET(PVR_LAGUNA_ZLSCTL_ZFORMAT, regs->isp_zlsctl);
