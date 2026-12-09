@@ -920,6 +920,7 @@ bool
 pvr_device_has_uapi_quirk(struct pvr_device *pvr_dev, u32 quirk)
 {
 	switch (quirk) {
+	case PVR_LAGUNA_QUIRK_ZLS_FORMATS:
 	case PVR_LAGUNA_QUIRK_D24S8:
 		if (!laguna_test_d24s8)
 			return false;
