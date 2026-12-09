@@ -57,6 +57,20 @@
  * LGA4 a fragment job has PBE state for colour attachment zero only.
  */
 #define PVR_LAGUNA_QUIRK_COLOR_ATTACHMENTS 0x4c474134U
+/*
+ * "LGA5", Laguna multisampling, 0x4c474135: optional, reported only
+ * together with LGA1 (0x4c474131). When the kernel reports it, an HWRT
+ * dataset may have 2, 4 or 8 samples (still one layer), and a fragment
+ * job on it carries ISP_AA = log2(samples) in the fragment stream's
+ * isp_aa; the kernel checks it against the dataset and writes it to
+ * both words at command +0x3c and +0x40. A depth/stencil
+ * attachment keeps its 1x ZLS_WORD0/WORD2; both layer strides are the
+ * layer stride, which holds the samples, and cover
+ * pitch * rows * samples. Without LGA5 an HWRT dataset has one sample
+ * and isp_aa is 0. Depth/stencil resolve (ZLSCTL bits 22/23, third
+ * base) is not covered.
+ */
+#define PVR_LAGUNA_QUIRK_MULTISAMPLE 0x4c474135U
 
 /* A mapping or a page catalogue whose backing must survive an invalidate. */
 struct pvr_laguna_mmu_retirement {
