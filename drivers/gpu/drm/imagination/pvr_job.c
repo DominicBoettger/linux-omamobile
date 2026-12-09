@@ -730,6 +730,91 @@ convert_transfer_flags(u32 in_flags)
 	return out_flags;
 }
 
+/* @size bytes from @addr lie inside one GPU mapping of the job's VM. */
+static int
+pvr_laguna_tdm_check_mapped(struct pvr_job *job, u64 addr, u64 size)
+{
+	struct pvr_gem_object *pvr_obj;
+	u64 mapped_size;
+
+	pvr_obj = pvr_vm_find_gem_object(job->ctx->vm_ctx, addr, NULL, &mapped_size);
+	if (!pvr_obj)
+		return -EINVAL;
+	pvr_gem_object_put(pvr_obj);
+
+	return mapped_size >= size ? 0 : -EINVAL;
+}
+
+/* PDS program info bits the TDM end-of-tile program may set (LGA6). */
+#define PVR_LAGUNA_TDM_EOT_INFO_VALID	(GENMASK(6, 0) | GENMASK(21, 17) | GENMASK(31, 27))
+#define PVR_LAGUNA_TDM_EOT_INFO_DATA	GENMASK(31, 27)
+
+/* A transfer job on Laguna: the TDM stream of LGA6 into TQ_TDM. */
+static int
+pvr_laguna_tdm_job_fw_cmd_init(struct pvr_job *job, struct drm_pvr_job *args)
+{
+	struct pvr_device *pvr_dev = job->pvr_dev;
+	const struct pvr_laguna_tdm_stream *in;
+	struct pvr_laguna_fwif_cmd_tdm *out;
+	u32 cores = 1, xpu_max_slaves, data_bytes;
+	int err;
+
+	if (!pvr_device_has_uapi_quirk(pvr_dev, PVR_LAGUNA_QUIRK_TDM))
+		return -EOPNOTSUPP;
+
+	job->fw_ccb_cmd_type = ROGUE_FWIF_CCB_CMD_TYPE_TQ_TDM;
+	err = pvr_fw_cmd_init(pvr_dev, job, &pvr_laguna_cmd_tdm_stream,
+			      args->cmd_stream, args->cmd_stream_len);
+	if (err)
+		return err;
+
+	in = job->cmd;
+	if (!(args->flags & DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_SINGLE_CORE) &&
+	    !PVR_FEATURE_VALUE(pvr_dev, xpu_max_slaves, &xpu_max_slaves))
+		cores += xpu_max_slaves;
+	data_bytes = FIELD_GET(PVR_LAGUNA_TDM_EOT_INFO_DATA, in->eot_pds_info) * 16;
+
+	if (in->reserved || (in->eot_pds_info & ~PVR_LAGUNA_TDM_EOT_INFO_VALID) ||
+	    !in->ctx_store_base || !IS_ALIGNED(in->ctx_store_base, 128) ||
+	    !in->ctrl_stream_base || !IS_ALIGNED(in->ctrl_stream_base, 4) ||
+	    !IS_ALIGNED(in->eot_pds_code, 16) || !IS_ALIGNED(in->eot_pds_data, 16))
+		return -EINVAL;
+
+	err = pvr_laguna_tdm_check_mapped(job, in->ctx_store_base,
+					  (u64)PVR_LAGUNA_TDM_CTX_STORE_PER_CORE * cores);
+	if (!err)
+		err = pvr_laguna_tdm_check_mapped(job, in->ctrl_stream_base, sizeof(u32));
+	if (!err)
+		err = pvr_laguna_tdm_check_mapped(job, ROGUE_PDSCODEDATA_HEAP_BASE +
+						  in->eot_pds_code, 16);
+	if (!err)
+		err = pvr_laguna_tdm_check_mapped(job, ROGUE_PDSCODEDATA_HEAP_BASE +
+						  in->eot_pds_data, max(data_bytes, 16U));
+	if (err)
+		return err;
+
+	out = kzalloc_obj(*out, GFP_KERNEL);
+	if (!out)
+		return -ENOMEM;
+
+	out->frame_num = 0;
+	out->ctx_store_base = in->ctx_store_base;
+	out->word_10[0] = PVR_LAGUNA_TDM_WORD_10;
+	out->word_10[1] = PVR_LAGUNA_TDM_WORD_10;
+	out->ctrl_stream_base = in->ctrl_stream_base;
+	out->eot_pds_info = in->eot_pds_info;
+	out->eot_pds_code = in->eot_pds_code;
+	out->eot_pds_data = in->eot_pds_data;
+	if (args->flags & DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_SINGLE_CORE)
+		out->flags = PVR_LAGUNA_TDM_FLAG_SINGLE_CORE;
+
+	kfree(job->cmd);
+	job->cmd = out;
+	job->cmd_len = sizeof(*out);
+
+	return 0;
+}
+
 static int
 pvr_transfer_job_fw_cmd_init(struct pvr_job *job,
 			     struct drm_pvr_job *args)
@@ -742,6 +827,10 @@ pvr_transfer_job_fw_cmd_init(struct pvr_job *job,
 
 	if (job->ctx->type != DRM_PVR_CTX_TYPE_TRANSFER_FRAG)
 		return -EINVAL;
+
+	/* The Rogue TQ_3D command does not exist on Laguna; TDM does. */
+	if (job->pvr_dev->laguna)
+		return pvr_laguna_tdm_job_fw_cmd_init(job, args);
 
 	job->fw_ccb_cmd_type = ROGUE_FWIF_CCB_CMD_TYPE_TQ_3D;
 	err = pvr_fw_cmd_init(job->pvr_dev, job, &pvr_cmd_transfer_stream,

@@ -74,6 +74,27 @@
  * base) is not covered.
  */
 #define PVR_LAGUNA_QUIRK_MULTISAMPLE 0x4c474135U
+/*
+ * "LGA6", Laguna TDM transfers, 0x4c474136: optional, reported only
+ * together with LGA1 (0x4c474131). When the kernel reports it, a transfer
+ * job (DRM_PVR_JOB_TYPE_TRANSFER_FRAG on a DRM_PVR_CTX_TYPE_TRANSFER_FRAG
+ * context) is a TDM job: its main stream holds ctx_store_base (u64),
+ * ctrl_stream_base (u64), eot_pds_info, eot_pds_code, eot_pds_data and a
+ * reserved word of 0 (u32 each), and no extension header. The kernel
+ * packs it into the firmware's TQ_TDM command, with the frame number,
+ * 0x20 in the two words at +0x10, and flags
+ * bit 7 for DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_SINGLE_CORE. It checks:
+ * the context store buffer is 128-byte aligned and lies with 0x180 bytes
+ * per core (one core with SINGLE_CORE) inside one GPU mapping of the
+ * context's VM; the control stream base is 4-byte aligned inside a GPU
+ * mapping (the kernel does not parse the stream); the end-of-tile PDS
+ * code and data are 16-byte aligned offsets into the PDS code/data heap,
+ * each inside a GPU mapping, the data mapping covering the data size;
+ * eot_pds_info has bits 7..16 and 22..26 clear (bits 6:0 USC shared size
+ * in 16-dword units, 21:17 PDS temps / 2, 31:27 PDS data size in 4-dword
+ * units). Without LGA6 a Laguna device refuses transfer jobs.
+ */
+#define PVR_LAGUNA_QUIRK_TDM 0x4c474136U
 
 /* A mapping or a page catalogue whose backing must survive an invalidate. */
 struct pvr_laguna_mmu_retirement {

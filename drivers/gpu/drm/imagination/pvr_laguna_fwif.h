@@ -272,6 +272,36 @@ static_assert(offsetof(struct pvr_laguna_fwif_cmd_cdm, max_num_temp_regions) == 
 static_assert(offsetof(struct pvr_laguna_fwif_cmd_cdm, usc_tasks_stride) == 0x4c);
 static_assert(offsetof(struct pvr_laguna_fwif_cmd_cdm, wgp_checksum) == 0x58);
 
+/*
+ * The TQ_TDM command of the ABI 41 production firmware (0x38 bytes).
+ */
+struct pvr_laguna_fwif_cmd_tdm {
+	u32 frame_num;
+	u32 pad_04;
+	/* Context store buffer, 0x180 bytes per core. */
+	u64 ctx_store_base;
+	/* 0x20 in both words. */
+	u32 word_10[2];
+	u64 ctrl_stream_base;
+	u32 eot_pds_info;
+	/* PDS code/data heap offsets of the end-of-tile program. */
+	u32 eot_pds_code;
+	u32 eot_pds_data;
+	u32 pad_2c;
+	u32 flags;
+	u32 pad_34;
+} __aligned(8);
+static_assert(sizeof(struct pvr_laguna_fwif_cmd_tdm) == 0x38);
+static_assert(offsetof(struct pvr_laguna_fwif_cmd_tdm, ctx_store_base) == 0x08);
+static_assert(offsetof(struct pvr_laguna_fwif_cmd_tdm, word_10) == 0x10);
+static_assert(offsetof(struct pvr_laguna_fwif_cmd_tdm, ctrl_stream_base) == 0x18);
+static_assert(offsetof(struct pvr_laguna_fwif_cmd_tdm, eot_pds_info) == 0x20);
+static_assert(offsetof(struct pvr_laguna_fwif_cmd_tdm, flags) == 0x30);
+
+#define PVR_LAGUNA_TDM_WORD_10			0x20U
+#define PVR_LAGUNA_TDM_CTX_STORE_PER_CORE	0x180U
+#define PVR_LAGUNA_TDM_FLAG_SINGLE_CORE		BIT(7)
+
 /* Client CCB control structure size (32 bytes). */
 #define PVR_LAGUNA_FWIF_CCCB_CTL_SIZE		32U
 
