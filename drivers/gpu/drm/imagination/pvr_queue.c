@@ -97,6 +97,11 @@ static int get_ctx_state_size(struct pvr_device *pvr_dev, enum drm_pvr_job_type 
 			return sizeof(struct pvr_laguna_fwif_computectx_state);
 		return sizeof(struct rogue_fwif_compute_ctx_state);
 	case DRM_PVR_JOB_TYPE_TRANSFER_FRAG:
+		/* A Laguna TDM context has no context state: the firmware's
+		 * TDM context is the common context alone.
+		 */
+		if (pvr_dev->laguna)
+			return 0;
 		return get_xfer_ctx_state_size(pvr_dev);
 	}
 
@@ -1652,11 +1657,13 @@ struct pvr_queue *pvr_queue_create(struct pvr_context *ctx,
 	if (err)
 		goto err_free_queue;
 
-	err = pvr_fw_object_create(pvr_dev, ctx_state_size,
-				   pvr_dev->laguna ? 0 : PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
-				   reg_state_init, queue, &queue->reg_state_obj);
-	if (err)
-		goto err_cccb_fini;
+	if (ctx_state_size) {
+		err = pvr_fw_object_create(pvr_dev, ctx_state_size,
+					   pvr_dev->laguna ? 0 : PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
+					   reg_state_init, queue, &queue->reg_state_obj);
+		if (err)
+			goto err_cccb_fini;
+	}
 
 	init_fw_context(queue, fw_ctx_map);
 
@@ -1699,7 +1706,8 @@ err_release_ufo:
 	pvr_fw_object_unmap_and_destroy(queue->timeline_ufo.fw_obj);
 
 err_release_reg_state:
-	pvr_fw_object_destroy(queue->reg_state_obj);
+	if (queue->reg_state_obj)
+		pvr_fw_object_destroy(queue->reg_state_obj);
 
 err_cccb_fini:
 	pvr_cccb_fini(&queue->cccb);
@@ -1905,7 +1913,8 @@ void pvr_queue_destroy(struct pvr_queue *queue, bool cleanup_queue_entity)
 	pvr_queue_cleanup_fw_context(queue);
 
 	pvr_fw_object_unmap_and_destroy(queue->timeline_ufo.fw_obj);
-	pvr_fw_object_destroy(queue->reg_state_obj);
+	if (queue->reg_state_obj)
+		pvr_fw_object_destroy(queue->reg_state_obj);
 	pvr_cccb_fini(&queue->cccb);
 	mutex_destroy(&queue->cccb_fence_ctx.job_lock);
 	kfree(queue);
