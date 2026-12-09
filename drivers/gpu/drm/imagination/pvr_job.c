@@ -364,7 +364,7 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 			return err;
 	} else if (regs->isp_zlsctl || regs->isp_zload_store_base ||
 		   regs->isp_stencil_load_store_base || decoded.zls_stride || decoded.sls_stride ||
-		   regs->isp_bgobjvals != BIT(9)) {
+		   (regs->isp_bgobjvals & ~GENMASK(7, 0)) != BIT(9)) {
 		return -EOPNOTSUPP;
 	}
 
@@ -393,10 +393,13 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	memset(out, 0, sizeof(*out));
 	pvr_fw_object_get_fw_addr(rt->fw_obj, &out->shared.hwrt_data_fw_addr);
 	out->pipe_width = width;
-	/* +0x38 holds the background state. A color-only pass has no
-	 * depth-clear store at +0x34.
+	/* +0x38 holds the background state ORed with the stencil clear
+	 * byte. The depth clear at +0x34 is a field of every command;
+	 * without ZLS state ZFORMAT is F32Z, so it holds the binary32 clear
+	 * depth that the attachment keeps in tile memory.
 	 */
 	out->background_control = regs->isp_bgobjvals;
+	out->depth_clear = regs->isp_bgobjdepth;
 	/* Ordinary triangles and clears with default upfront-depth hint. */
 	out->isp_control[0] = 0x784000;
 	out->isp_control[1] = out->isp_control[0];
@@ -433,7 +436,6 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 		out->flags |= BIT(7) | BIT(8);
 		out->isp_control[0] |= BIT(11);
 		out->isp_control[1] = out->isp_control[0];
-		out->depth_clear = regs->isp_bgobjdepth;
 		out->zls_control = regs->isp_zlsctl;
 		out->depth_load_base = regs->isp_zload_store_base;
 		out->depth_store_base = out->depth_load_base;
