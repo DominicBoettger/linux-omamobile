@@ -7,6 +7,7 @@
 #include <uapi/drm/pvr_drm.h>
 
 #include <linux/kref.h>
+#include <linux/ktime.h>
 #include <linux/types.h>
 
 #include <drm/drm_gem.h>
@@ -71,6 +72,8 @@ struct pvr_job {
 	 */
 	bool fw_retired;
 	u64 kick_epoch;
+	/** @kick_time: When the job reached the KCCB; for reset dumps. */
+	ktime_t kick_time;
 	struct list_head retire_node;
 	struct work_struct retire_work;
 

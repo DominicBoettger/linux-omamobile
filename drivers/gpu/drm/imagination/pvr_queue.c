@@ -11,6 +11,7 @@
 #include "pvr_context.h"
 #include "pvr_device.h"
 #include "pvr_drv.h"
+#include "pvr_hwrt.h"
 #include "pvr_job.h"
 #include "pvr_laguna.h"
 #include "pvr_queue.h"
@@ -926,15 +927,20 @@ static int pvr_queue_publish_jobs(struct pvr_job *job)
 		if (frag)
 			frag_queue->cccb.write_offset = saved_frag_woff;
 	} else {
+		ktime_t now = ktime_get();
+
 		job->fw_published = true;
+		job->kick_time = now;
 		atomic_inc(&queue->in_flight_job_count);
 		pvr_queue_update_active_state_locked(queue);
 		if (frag) {
 			frag->fw_published = true;
 			frag->kick_epoch = job->kick_epoch;
+			frag->kick_time = now;
 			if (frag->group_full) {
 				frag->group_full->fw_published = true;
 				frag->group_full->kick_epoch = job->kick_epoch;
+				frag->group_full->kick_time = now;
 			}
 			atomic_add(frag->group_full ? 2 : 1, &frag_queue->in_flight_job_count);
 			pvr_queue_update_active_state_locked(frag_queue);
@@ -1852,22 +1858,49 @@ static struct pvr_job *pvr_queue_find_job_ref(struct pvr_queue *queue, u32 job_r
 	return NULL;
 }
 
+/* A fragment job's partner in a PR group: the full render after a PR, or
+ * the PR before a full render. Caller holds the queue's job_list_lock.
+ */
+static struct pvr_job *pvr_queue_pr_partner(struct pvr_queue *queue, struct pvr_job *job)
+{
+	struct pvr_job *other;
+
+	if (job->fw_ccb_cmd_type == ROGUE_FWIF_CCB_CMD_TYPE_FRAG_PR)
+		return job->group_full;
+
+	list_for_each_entry(other, &queue->scheduler.pending_list, base.list) {
+		if (other->group_full == job)
+			return other;
+	}
+	return NULL;
+}
+
 /**
  * pvr_queue_copy_job_cmd() - Copy the FW command of a published job.
  * @ctx: Context of the job.
  * @job_ref: Job reference from a reset notification (the job's id).
  * @buf: Destination.
  * @len: Size of @buf; the job's command must have exactly this size.
+ * @info: If not NULL, filled with what a reset dump reports about the job.
+ *
+ * Transfer contexts are searched in their transfer queue, render contexts
+ * in their fragment queue.
  *
  * Return: true if a published job of @ctx with @job_ref was found and copied.
  */
-bool pvr_queue_copy_job_cmd(struct pvr_context *ctx, u32 job_ref, void *buf, size_t len)
+bool pvr_queue_copy_job_cmd(struct pvr_context *ctx, u32 job_ref, void *buf, size_t len,
+			    struct pvr_queue_dump_info *info)
 {
-	struct pvr_queue *queue = ctx->type == DRM_PVR_CTX_TYPE_TRANSFER_FRAG ?
-				  ctx->queues.transfer : NULL;
-	struct pvr_job *job;
+	struct pvr_queue *queue;
+	struct pvr_job *job, *other;
 	bool found = false;
 
+	if (ctx->type == DRM_PVR_CTX_TYPE_TRANSFER_FRAG)
+		queue = ctx->queues.transfer;
+	else if (ctx->type == DRM_PVR_CTX_TYPE_RENDER)
+		queue = ctx->queues.fragment;
+	else
+		queue = NULL;
 	if (!queue)
 		return false;
 
@@ -1876,6 +1909,36 @@ bool pvr_queue_copy_job_cmd(struct pvr_context *ctx, u32 job_ref, void *buf, siz
 	if (job && job->cmd_len == len) {
 		memcpy(buf, job->cmd, len);
 		found = true;
+	}
+	if (found && info) {
+		memset(info, 0, sizeof(*info));
+		info->cmd_type = job->fw_ccb_cmd_type;
+		info->seqno = job->done_fence->seqno;
+		info->done = dma_fence_is_signaled(job->done_fence);
+		info->since_kick_us = ktime_us_delta(ktime_get(), job->kick_time);
+		other = job->paired_job;
+		if (other) {
+			info->paired_id = other->id;
+			info->paired_seqno = other->done_fence->seqno;
+			info->paired_done = dma_fence_is_signaled(other->done_fence);
+		}
+		other = ctx->type == DRM_PVR_CTX_TYPE_RENDER ?
+			pvr_queue_pr_partner(queue, job) : NULL;
+		if (other) {
+			info->partner_id = other->id;
+			info->partner_seqno = other->done_fence->seqno;
+			info->partner_done = dma_fence_is_signaled(other->done_fence);
+			info->partner_published = other->fw_published;
+		}
+		if (job->hwrt) {
+			const struct pvr_hwrt_dataset *set = job->hwrt->hwrt_dataset;
+
+			info->hwrt = true;
+			info->hwrt_common = set->common;
+			info->hwrt_aa_mode = set->laguna_aa_mode;
+			info->hwrt_region_stride = set->laguna_region_stride;
+			info->hwrt_max_rts = set->max_rts;
+		}
 	}
 	spin_unlock(&queue->scheduler.job_list_lock);
 

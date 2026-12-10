@@ -2032,8 +2032,115 @@ static bool pvr_laguna_reset_reason_is_guilty(u32 reason)
 	}
 }
 
-/* At most this many TDM resets are dumped per boot; one is usually enough. */
-#define PVR_LAGUNA_TDM_RESET_DUMPS	8
+/* At most this many 3D or TDM resets are dumped per boot; one is usually enough. */
+#define PVR_LAGUNA_RESET_DUMPS		8
+
+static atomic_t pvr_laguna_reset_dump_budget = ATOMIC_INIT(PVR_LAGUNA_RESET_DUMPS);
+
+/* Print a FW command as raw 32-bit words, 16 to a line, with the offset. */
+static void pvr_laguna_dump_cmd_words(struct drm_device *drm_dev, const char *dm, u32 ctx_id,
+				      u32 job_id, const void *cmd, size_t len)
+{
+	const u32 *w = cmd;
+	char line[16 * 9 + 1];
+
+	for (u32 off = 0; off < len / 4; off += 16) {
+		int n = 0;
+
+		for (u32 i = off; i < len / 4 && i < off + 16; i++)
+			n += scnprintf(line + n, sizeof(line) - n, " %08x", w[i]);
+		drm_warn(drm_dev, "Laguna %s reset ctx=%u job=%u cmd+%03x:%s\n",
+			 dm, ctx_id, job_id, off * 4, line);
+	}
+}
+
+/* Print one CMD3D or CMD3DPR: job state, HWRT data, decoded fields, every
+ * PBE emit and the raw words.
+ */
+static void pvr_laguna_dump_3d_job(struct drm_device *drm_dev, u32 ctx_id, u32 job_id,
+				   const char *role, const struct pvr_laguna_cmd_3d *c,
+				   const struct pvr_queue_dump_info *in)
+{
+	const struct rogue_fwif_hwrtdata_common *h = &in->hwrt_common;
+
+	drm_warn(drm_dev,
+		 "Laguna 3D reset ctx=%u %s job=%u type=%s seqno=%llu done=%u since_kick_us=%lld geom=%u geom_seqno=%llu geom_done=%u partner=%u partner_seqno=%llu partner_done=%u partner_kicked=%u\n",
+		 ctx_id, role, job_id,
+		 in->cmd_type == ROGUE_FWIF_CCB_CMD_TYPE_FRAG_PR ? "pr" : "full",
+		 in->seqno, in->done, in->since_kick_us, in->paired_id, in->paired_seqno,
+		 in->paired_done, in->partner_id, in->partner_seqno, in->partner_done,
+		 in->partner_published);
+	if (in->hwrt)
+		drm_warn(drm_dev,
+			 "Laguna 3D reset ctx=%u job=%u hwrt: aa_mode=%u max_rts=%u region_stride=%u screen=%#x msctl=%#llx teaa=%#x te_screen=%#x te_mtile=%#x/%#x mtile_stride=%u isp_mtile=%#x rgn_size=%#x tpc=%#x/%#x merge=%#x,%#x-%#x,%#x scale=%#x,%#x\n",
+			 ctx_id, job_id, in->hwrt_aa_mode, in->hwrt_max_rts,
+			 in->hwrt_region_stride, h->screen_pixel_max, h->multi_sample_ctl,
+			 h->teaa, h->te_screen, h->te_mtile1, h->te_mtile2, h->mtile_stride,
+			 h->isp_mtile_size, h->rgn_header_size, h->tpc_stride, h->tpc_size,
+			 h->isp_merge_lower_x, h->isp_merge_lower_y, h->isp_merge_upper_x,
+			 h->isp_merge_upper_y, h->isp_merge_scale_x, h->isp_merge_scale_y);
+	drm_warn(drm_dev,
+		 "Laguna 3D reset ctx=%u job=%u isp: aa=%#x/%#x ctl=%#x/%#x zls=%#x dclear=%#x bgctl=%#x flags=%#x pipe_w=%u tiles=%#x/%#x ev=%#x view=%#x screen=%#x/%#x rgn_stride=%u merge=%#x,%#x-%#x,%#x scale=%#x,%#x\n",
+		 ctx_id, job_id, c->isp_aa[0], c->isp_aa[1], c->isp_control[0],
+		 c->isp_control[1], c->zls_control, c->depth_clear, c->background_control,
+		 c->flags, c->pipe_width, c->tiles_control[0], c->tiles_control[1],
+		 c->event_data, c->view, c->screen_pixel_max[0], c->screen_pixel_max[1],
+		 c->region_stride_bytes, c->merge_lower_x, c->merge_lower_y, c->merge_upper_x,
+		 c->merge_upper_y, c->merge_scale_x, c->merge_scale_y);
+	drm_warn(drm_dev,
+		 "Laguna 3D reset ctx=%u job=%u zs: dload=%#llx dstore=%#llx sload=%#llx sstore=%#llx stride=%u/%u zls=%#llx/%#llx/%#llx rgn=%#llx scissor=%#llx dbias=%#llx/%#llx samplepos=%#llx\n",
+		 ctx_id, job_id, c->depth_load_base, c->depth_store_base, c->stencil_load_base,
+		 c->stencil_store_base, c->depth_layer_stride, c->stencil_layer_stride,
+		 c->zls_words[0], c->zls_words[1], c->zls_words[2], c->rgn_header,
+		 c->scissor, c->depth_bias[0], c->depth_bias[1], c->sample_positions);
+	drm_warn(drm_dev,
+		 "Laguna 3D reset ctx=%u job=%u bg: %#llx/%#llx/%#llx spm_bg: %#llx/%#llx/%#llx\n",
+		 ctx_id, job_id, c->background[0], c->background[1], c->background[2],
+		 c->spm_background[0], c->spm_background[1], c->spm_background[2]);
+	for (u32 i = 0; i < ARRAY_SIZE(c->pbe); i++)
+		drm_warn(drm_dev, "Laguna 3D reset ctx=%u job=%u pbe[%u]: %016llx %016llx %016llx\n",
+			 ctx_id, job_id, i, c->pbe[i][0], c->pbe[i][1], c->pbe[i][2]);
+	pvr_laguna_dump_cmd_words(drm_dev, "3D", ctx_id, job_id, c, sizeof(*c));
+}
+
+/*
+ * Dump what the firmware ran when it reset a fragment job: the guilty
+ * CMD3D or CMD3DPR as sent, the HWRT data, and the other command of its PR
+ * group while that is still in flight. Client buffers are not mapped; the
+ * ICD logs each fragment submit with its fence seqno for the match.
+ */
+static void pvr_laguna_dump_3d_reset(struct pvr_device *pvr_dev, struct pvr_context *ctx,
+				     u32 job_ref)
+{
+	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
+	struct pvr_queue_dump_info *info;
+	struct pvr_laguna_cmd_3d *cmd;
+	u32 partner;
+
+	if (atomic_dec_if_positive(&pvr_laguna_reset_dump_budget) < 0)
+		return;
+
+	cmd = kmalloc(sizeof(*cmd), GFP_KERNEL);
+	info = kmalloc(sizeof(*info), GFP_KERNEL);
+	if (!cmd || !info)
+		goto out;
+
+	if (!pvr_queue_copy_job_cmd(ctx, job_ref, cmd, sizeof(*cmd), info)) {
+		drm_warn(drm_dev, "Laguna 3D reset ctx=%u job_ref=%u: job not in flight\n",
+			 ctx->ctx_id, job_ref);
+		goto out;
+	}
+	pvr_laguna_dump_3d_job(drm_dev, ctx->ctx_id, job_ref, "guilty", cmd, info);
+
+	partner = info->partner_id;
+	if (partner && !info->partner_done &&
+	    pvr_queue_copy_job_cmd(ctx, partner, cmd, sizeof(*cmd), info))
+		pvr_laguna_dump_3d_job(drm_dev, ctx->ctx_id, partner, "partner", cmd, info);
+
+out:
+	kfree(info);
+	kfree(cmd);
+}
 
 /*
  * Dump what the firmware ran when it reset a TDM job: the TQ_TDM command
@@ -2045,24 +2152,27 @@ static bool pvr_laguna_reset_reason_is_guilty(u32 reason)
 static void pvr_laguna_dump_tdm_reset(struct pvr_device *pvr_dev, struct pvr_context *ctx,
 				      u32 job_ref)
 {
-	static atomic_t budget = ATOMIC_INIT(PVR_LAGUNA_TDM_RESET_DUMPS);
 	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
 	struct pvr_laguna_fwif_cmd_tdm cmd;
+	struct pvr_queue_dump_info info;
 	u32 pds_csum[VOLCANIC_DXT_48_1536_NUM_SPUS] = {};
 	u32 ics = 0, ev = 0, mc = 0, saved;
 	bool regs;
 
-	if (atomic_dec_if_positive(&budget) < 0)
+	if (atomic_dec_if_positive(&pvr_laguna_reset_dump_budget) < 0)
 		return;
 
-	if (pvr_queue_copy_job_cmd(ctx, job_ref, &cmd, sizeof(cmd))) {
+	if (pvr_queue_copy_job_cmd(ctx, job_ref, &cmd, sizeof(cmd), &info)) {
 		const u32 *w = (const u32 *)&cmd;
 
 		drm_warn(drm_dev,
 			 "Laguna TDM reset ctx=%u job_ref=%u cmd: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
 			 ctx->ctx_id, job_ref, w[0], w[1], w[2], w[3], w[4], w[5], w[6],
 			 w[7], w[8], w[9], w[10], w[11], w[12], w[13]);
+		drm_warn(drm_dev,
+			 "Laguna TDM reset ctx=%u job_ref=%u seqno=%llu done=%u since_kick_us=%lld\n",
+			 ctx->ctx_id, job_ref, info.seqno, info.done, info.since_kick_us);
 	} else {
 		drm_warn(drm_dev, "Laguna TDM reset ctx=%u job_ref=%u: job not in flight\n",
 			 ctx->ctx_id, job_ref);
@@ -2129,6 +2239,9 @@ pvr_laguna_handle_context_reset(struct pvr_device *pvr_dev,
 
 		if (data->dm == PVR_LAGUNA_DM_TDM)
 			pvr_laguna_dump_tdm_reset(pvr_dev, ctx, data->reset_job_ref);
+		else if (data->dm == PVR_LAGUNA_DM_3D &&
+			 pvr_laguna_reset_reason_is_guilty(data->reset_reason))
+			pvr_laguna_dump_3d_reset(pvr_dev, ctx, data->reset_job_ref);
 
 		pvr_context_put_deferred(ctx);
 	}
