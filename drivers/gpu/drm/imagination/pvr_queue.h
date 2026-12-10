@@ -141,7 +141,10 @@ struct pvr_queue {
 	/** @cccb: Client Circular Command Buffer. */
 	struct pvr_cccb cccb;
 
-	/** @reg_state_obj: FW object representing the register state of this queue. */
+	/**
+	 * @reg_state_obj: FW object representing the register state of this
+	 * queue, or NULL if the FW context has none (a Laguna TDM queue).
+	 */
 	struct pvr_fw_object *reg_state_obj;
 
 	/** @ctx_offset: Offset of the queue context in the FW context object. */
