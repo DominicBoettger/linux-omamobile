@@ -26,6 +26,13 @@
  * revision or a wrong strap is visible in the log. A read failure (-EIO,
  * 0xffffffff) is the real failure and is reported as such.
  *
+ * Reference dump (audio M2): after the IDs the probe reads every register
+ * that regmap debugfs prints for the codec driver, minus the DSP memories
+ * (cs35l43-id-regs.h, generated from the codec's readable/precious tables),
+ * and logs each as "REF <addr>=<value>". That is the state of the part right
+ * after reset, in the same boot, before the codec driver binds; the M2 run
+ * compares the codec's debugfs dump against it. Still reads only.
+ *
  * Enabled only through CONFIG_CS35L43_ID; the driver is removed again once
  * the real codec driver (sound/soc/codecs/cs35l43) has taken over the nodes.
  */
@@ -42,6 +49,8 @@
 #define CS35L43_DEVID_REG	0x00000000
 #define CS35L43_REVID_REG	0x00000004
 
+#include "cs35l43-id-regs.h"
+
 /*
  * Same bus view as cs35l41_regmap_spi(): 32-bit address, 32-bit data, and the
  * 16 pad bits the part clocks between address and data on a read. Without
@@ -55,7 +64,7 @@ static const struct regmap_config cs35l43_id_regmap_config = {
 	.reg_stride = 4,
 	.reg_format_endian = REGMAP_ENDIAN_BIG,
 	.val_format_endian = REGMAP_ENDIAN_BIG,
-	.max_register = 0x3fffff,
+	.max_register = 0x3804fe8,	/* CS35L43_DSP1_PMEM_5114, as the codec */
 	.cache_type = REGCACHE_NONE,
 };
 
@@ -70,6 +79,7 @@ static int cs35l43_id_read_ids(struct cs35l43_id *id, struct regmap *map,
 			       const char *name)
 {
 	unsigned int devid = 0, revid = 0;
+	unsigned int i;
 	int ret;
 
 	/* release reset, the data sheet asks for >= 2 ms after the pulse */
@@ -90,6 +100,19 @@ static int cs35l43_id_read_ids(struct cs35l43_id *id, struct regmap *map,
 	dev_info(id->dev, "%s: DEVID=0x%06x REVID=0x%06x%s\n", name,
 		 devid, revid,
 		 (devid & 0xffff) == 0x5a43 ? " (CS35L43)" : " (unexpected)");
+
+	/* the reference for the codec's dump: reads only, failures logged */
+	for (i = 0; i < ARRAY_SIZE(cs35l43_id_ref_regs); i++) {
+		unsigned int val;
+
+		if (regmap_read(map, cs35l43_id_ref_regs[i], &val))
+			dev_info(id->dev, "REF %07x=XXXXXXXX\n",
+				 cs35l43_id_ref_regs[i]);
+		else
+			dev_info(id->dev, "REF %07x=%08x\n",
+				 cs35l43_id_ref_regs[i], val);
+	}
+	dev_info(id->dev, "REF_DONE %zu\n", ARRAY_SIZE(cs35l43_id_ref_regs));
 out:
 	/* always back into reset: nothing may stay enabled */
 	gpiod_set_value_cansleep(id->reset, 0);
@@ -194,5 +217,5 @@ static struct spi_driver cs35l43_id_driver = {
 };
 module_spi_driver(cs35l43_id_driver);
 
-MODULE_DESCRIPTION("Cirrus CS35L43 chip-ID bring-up probe (audio M1, test only)");
+MODULE_DESCRIPTION("Cirrus CS35L43 chip-ID and reference-dump probe (audio M1/M2, test only)");
 MODULE_LICENSE("GPL");
