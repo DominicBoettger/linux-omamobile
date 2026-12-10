@@ -600,6 +600,19 @@ source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
 source "drivers/misc/issei/Kconfig"
 source "drivers/misc/bcm4775x/Kconfig"
+config SPI18_ENABLE
+	tristate "Late enable of the Rango SPI18 controller (test only)"
+	depends on OF_DYNAMIC
+	help
+	  Test module for the audio bring-up of the Pixel 10 Pro Fold (Rango,
+	  M1 retry). The device tree carries the SPI18 controller with
+	  status = "disabled" so that a probe fault cannot cost the boot; this
+	  module changes that one property to "okay" through a device-tree
+	  changeset, which makes the kernel create the platform device and run
+	  the probe. Unloading reverts it.
+
+	  If unsure, say N.
+
 config CS35L43_ID
 	tristate "Cirrus CS35L43 chip-ID bring-up probe (test only)"
 	depends on SPI
