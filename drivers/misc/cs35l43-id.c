@@ -106,7 +106,6 @@ static int cs35l43_id_probe(struct spi_device *spi)
 		return -ENOMEM;
 	id->dev = &spi->dev;
 
-	/* The two amplifiers share one reset line; assert it first. */
 	/*
 	 * GPIOD_OUT_LOW drives the line low, which is reset asserted with the
 	 * DT's GPIO_ACTIVE_HIGH. Non-exclusive: the second amplifier shares the
