@@ -1620,12 +1620,18 @@ static int lga_aoc_tdm0_be_fixup(struct snd_soc_pcm_runtime *rtd,
 						      SNDRV_PCM_HW_PARAM_RATE);
 	struct snd_interval *chan = hw_param_interval(params,
 						      SNDRV_PCM_HW_PARAM_CHANNELS);
+	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
 
 	rate->min = LGA_AOC_TDM0_RATE;
 	rate->max = LGA_AOC_TDM0_RATE;
 	chan->min = LGA_AOC_TDM0_SLOTS;
 	chan->max = LGA_AOC_TDM0_SLOTS;
-	params_set_format(params, SNDRV_PCM_FORMAT_S32_LE);
+	/*
+	 * Replace the front end's format, do not add to it: params_format()
+	 * takes the lowest bit of the mask, so an S16 front end would win.
+	 */
+	snd_mask_none(fmt);
+	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S32_LE);
 	return 0;
 }
 
@@ -1665,8 +1671,11 @@ static int lga_aoc_tdm0_hw_params(struct snd_pcm_substream *substream,
 		if (ret)
 			return ret;
 	}
-	dev_info(rtd->dev, "TDM0 BE hw_params: %u Hz x %u ch, BCLK %u\n",
-		 params_rate(params), params_channels(params), bclk);
+	dev_info(rtd->dev,
+		 "TDM0 BE hw_params: %u Hz x %u ch, format %d (%d/%d bit), BCLK %u\n",
+		 params_rate(params), params_channels(params),
+		 (__force int)params_format(params), params_width(params),
+		 params_physical_width(params), bclk);
 	return 0;
 }
 
