@@ -189,7 +189,7 @@ static int cs35l43_delta_select_get(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *component;
 	struct cs35l43_private *cs35l43;
 
-	component = snd_soc_kcontrol_component(kcontrol);
+	component = snd_kcontrol_chip(kcontrol);
 	cs35l43 = snd_soc_component_get_drvdata(component);
 
 	ucontrol->value.integer.value[0] = cs35l43->delta_applied;
@@ -199,45 +199,26 @@ static int cs35l43_delta_select_get(struct snd_kcontrol *kcontrol,
 
 static int cs35l43_apply_delta_tuning(struct cs35l43_private *cs35l43)
 {
-	const struct firmware *firmware;
-	struct wm_adsp *dsp = &cs35l43->dsp;
-	int ret = 0;
-	char filename[NAME_MAX];
-
-	if (!cs35l43->delta_requested ||
-	     cs35l43->delta_applied == cs35l43->delta_requested)
-		return 0;
-
-	dev_dbg(cs35l43->dev, "Applying delta file %d\n", cs35l43->delta_requested);
-
-	snprintf(filename, NAME_MAX, "%s-delta-%d-spk-prot.bin",
-			cs35l43->pdata.dsp_part_name, cs35l43->delta_requested);
-
-	ret = request_firmware(&firmware, filename, cs35l43->dev);
-	if (ret != 0) {
-		dev_err(cs35l43->dev, "Failed to request '%s'\n", filename);
-		return -EINVAL;
+	/*
+	 * Delta tuning loads a second coefficient file (CS35L43-delta-N-spk-prot.bin)
+	 * into the running DSP. 7.3 has no public cs_dsp entry point for that, and
+	 * the deltas only matter together with the speaker protection firmware.
+	 * Deferred to M5 (records/audio/M2-PORTING.md): M2 binds the codecs only.
+	 */
+	if (cs35l43->delta_requested && cs35l43->delta_requested != cs35l43->delta_applied) {
+		dev_warn_once(cs35l43->dev,
+			      "delta tuning is not wired in this kernel yet (M5), ignoring %d\n",
+			      cs35l43->delta_requested);
 	}
-
-	mutex_lock(&dsp->cs_dsp.pwr_lock);
-
-	ret = cs_dsp_load_coeff(&dsp->cs_dsp, firmware, filename);
-	if (ret)
-		dev_err(cs35l43->dev, "Error applying delta file %s: %d\n",
-				filename, ret);
-	else
-		cs35l43->delta_applied = cs35l43->delta_requested;
-
-	mutex_unlock(&dsp->cs_dsp.pwr_lock);
-
-	return ret;
+	return 0;
 }
+
 
 static int cs35l43_delta_select_put(struct snd_kcontrol *kcontrol,
 			   struct snd_ctl_elem_value *ucontrol)
 {
 	struct snd_soc_component *component =
-				 snd_soc_kcontrol_component(kcontrol);
+				 snd_kcontrol_chip(kcontrol);
 	struct cs35l43_private *cs35l43 =
 				 snd_soc_component_get_drvdata(component);
 
@@ -257,7 +238,7 @@ static int cs35l43_ultrasonic_mode_get(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *component;
 	struct cs35l43_private *cs35l43;
 
-	component = snd_soc_dapm_kcontrol_component(kcontrol);
+	component = snd_soc_dapm_kcontrol_to_component(kcontrol);
 	cs35l43 = snd_soc_component_get_drvdata(component);
 
 	ucontrol->value.integer.value[0] = cs35l43->ultrasonic_mode;
@@ -272,7 +253,7 @@ static int cs35l43_ultrasonic_mode_put(struct snd_kcontrol *kcontrol,
 	struct cs35l43_private *cs35l43;
 	unsigned int mon_rates, rx_rates, tx_rates, high_rate_enable;
 
-	component = snd_soc_dapm_kcontrol_component(kcontrol);
+	component = snd_soc_dapm_kcontrol_to_component(kcontrol);
 	cs35l43 = snd_soc_component_get_drvdata(component);
 
 	cs35l43->ultrasonic_mode = ucontrol->value.integer.value[0];
@@ -390,7 +371,7 @@ static int cs35l43_reinit_put(struct snd_kcontrol *kcontrol,
 	struct cs35l43_private *cs35l43;
 	int ret = 0;
 
-	component = snd_soc_kcontrol_component(kcontrol);
+	component = snd_kcontrol_chip(kcontrol);
 	cs35l43 = snd_soc_component_get_drvdata(component);
 
 	if (ucontrol->value.integer.value[0]) {
@@ -818,7 +799,7 @@ err_free:
 
 static int cs35l43_dsp_reset(struct cs35l43_private *cs35l43)
 {
-	struct snd_soc_dapm_context *dapm = snd_soc_component_get_dapm(cs35l43->component);
+	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(cs35l43->component);
 	struct snd_soc_dapm_widget fake_dapm_widget = {.dapm = dapm};
 
 	unsigned int val = 0;
@@ -1947,7 +1928,7 @@ static int cs35l43_set_dai_fmt(struct snd_soc_dai *codec_dai, unsigned int fmt)
 	dev_dbg(cs35l43->dev, "%s\n", __func__);
 
 	switch (fmt & SND_SOC_DAIFMT_MASTER_MASK) {
-	case SND_SOC_DAIFMT_CBS_CFS:
+	case SND_SOC_DAIFMT_CBC_CFC:
 		break;
 	default:
 		dev_warn(cs35l43->dev,
@@ -2849,4 +2830,4 @@ static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43)
 MODULE_DESCRIPTION("ASoC CS35L43 driver");
 MODULE_AUTHOR("David Rhodes, Cirrus Logic Inc, <david.rhodes@cirrus.com>");
 MODULE_LICENSE("GPL");
-MODULE_IMPORT_NS(FW_CS_DSP);
+MODULE_IMPORT_NS("FW_CS_DSP");
