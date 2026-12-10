@@ -1787,8 +1787,7 @@ static irqreturn_t cs35l43_irq(int irq, void *data)
 	if (status[0] & CS35L43_BST_OVP_ERR_EINT1_MASK) {
 		dev_crit(cs35l43->dev, "VBST Over Voltage error\n");
 		regmap_update_bits(cs35l43->regmap, CS35L43_BLOCK_ENABLES,
-					CS35L43_BST_EN_MASK <<
-					CS35L43_BST_EN_SHIFT, 0);
+					CS35L43_BST_EN_MASK, 0);
 		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
 					CS35L43_BST_OVP_ERR_EINT1_MASK);
 		regmap_write(cs35l43->regmap, CS35L43_ERROR_RELEASE, 0);
@@ -1798,8 +1797,7 @@ static irqreturn_t cs35l43_irq(int irq, void *data)
 		regmap_update_bits(cs35l43->regmap, CS35L43_ERROR_RELEASE,
 					CS35L43_BST_OVP_ERR_RLS_MASK, 0);
 		regmap_update_bits(cs35l43->regmap, CS35L43_BLOCK_ENABLES,
-					CS35L43_BST_EN_MASK <<
-					CS35L43_BST_EN_SHIFT,
+					CS35L43_BST_EN_MASK,
 					CS35L43_BST_EN_DEFAULT <<
 					CS35L43_BST_EN_SHIFT);
 	}
@@ -1807,8 +1805,7 @@ static irqreturn_t cs35l43_irq(int irq, void *data)
 	if (status[0] & CS35L43_BST_DCM_UVP_ERR_EINT1_MASK) {
 		dev_crit(cs35l43->dev, "DCM VBST Under Voltage Error\n");
 		regmap_update_bits(cs35l43->regmap, CS35L43_BLOCK_ENABLES,
-					CS35L43_BST_EN_MASK <<
-					CS35L43_BST_EN_SHIFT, 0);
+					CS35L43_BST_EN_MASK, 0);
 		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
 					CS35L43_BST_DCM_UVP_ERR_EINT1_MASK);
 		regmap_write(cs35l43->regmap, CS35L43_ERROR_RELEASE, 0);
@@ -1818,8 +1815,7 @@ static irqreturn_t cs35l43_irq(int irq, void *data)
 		regmap_update_bits(cs35l43->regmap, CS35L43_ERROR_RELEASE,
 					CS35L43_BST_UVP_ERR_RLS_MASK, 0);
 		regmap_update_bits(cs35l43->regmap, CS35L43_BLOCK_ENABLES,
-					CS35L43_BST_EN_MASK <<
-					CS35L43_BST_EN_SHIFT,
+					CS35L43_BST_EN_MASK,
 					CS35L43_BST_EN_DEFAULT <<
 					CS35L43_BST_EN_SHIFT);
 	}
@@ -1827,8 +1823,7 @@ static irqreturn_t cs35l43_irq(int irq, void *data)
 	if (status[0] & CS35L43_BST_SHORT_ERR_EINT1_MASK) {
 		dev_crit(cs35l43->dev, "LBST error: powering off!\n");
 		regmap_update_bits(cs35l43->regmap, CS35L43_BLOCK_ENABLES,
-					CS35L43_BST_EN_MASK <<
-					CS35L43_BST_EN_SHIFT, 0);
+					CS35L43_BST_EN_MASK, 0);
 		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
 					CS35L43_BST_SHORT_ERR_EINT1_MASK);
 		regmap_write(cs35l43->regmap, CS35L43_ERROR_RELEASE, 0);
@@ -1838,8 +1833,7 @@ static irqreturn_t cs35l43_irq(int irq, void *data)
 		regmap_update_bits(cs35l43->regmap, CS35L43_ERROR_RELEASE,
 					CS35L43_BST_SHORT_ERR_RLS_MASK, 0);
 		regmap_update_bits(cs35l43->regmap, CS35L43_BLOCK_ENABLES,
-					CS35L43_BST_EN_MASK <<
-					CS35L43_BST_EN_SHIFT,
+					CS35L43_BST_EN_MASK,
 					CS35L43_BST_EN_DEFAULT <<
 					CS35L43_BST_EN_SHIFT);
 	}
