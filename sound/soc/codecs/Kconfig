@@ -821,6 +821,21 @@ config SND_SOC_CS35L36
 config SND_SOC_CS35L41_LIB
 	tristate
 
+config SND_SOC_CS35L43
+	tristate
+	select SND_SOC_WM_ADSP
+
+config SND_SOC_CS35L43_SPI
+	tristate "Cirrus Logic CS35L43 CODEC (SPI)"
+	depends on SPI_MASTER
+	select SND_SOC_CS35L43
+	select REGMAP_SPI
+	help
+	  Enable support for Cirrus Logic CS35L43 smart amplifiers with SPI
+	  control. The CS35L43 is the speaker amplifier of the Pixel 10 series
+	  (Rango: two of them on SPI18) and carries its own Halo DSP for the
+	  speaker protection firmware.
+
 config SND_SOC_CS35L41
 	tristate
 	select SND_SOC_WM_ADSP
