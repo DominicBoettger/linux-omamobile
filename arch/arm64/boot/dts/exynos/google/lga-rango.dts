@@ -121,6 +121,29 @@
 
 &pinctrl_cpm {
 	status = "okay";
+
+	/* shared open-drain interrupt line of the two speaker amplifiers */
+	amp2ap_irq_od_l_1v2: amp2ap_irq_od_l_1v2 {
+		pins = "XCPM_SRC_OPT1";
+		function = "cpm_int";
+		bias-pull-up;
+		input-enable;
+		output-disable;
+	};
+};
+
+&pinctrl_lsion {
+	status = "okay";
+
+	/* shared reset line (XLSION_CLI16_PIN2), driven as plain GPIO */
+	ap2amp_reset_l_1v2: ap2amp_reset_l_1v2 {
+		pins = "XLSION_CLI16_PIN2";
+		function = "lsion_gpio";
+		bias-disable;
+		drive-strength = <0>;
+		input-enable;
+		output-enable;
+	};
 };
 
 &pinctrl_aoc {
@@ -157,6 +180,62 @@
 		regulator-name = "s2dos07x02-inner-pmic";
 		regulator-min-microvolt = <850000>;
 		regulator-max-microvolt = <2100000>;
+	};
+};
+
+/*
+ * Speaker amplifiers, audio bring-up M1: SPI18 exists and both CS35L43 answer
+ * their chip ID. Nothing here enables the output stage; the test driver
+ * (CONFIG_CS35L43_ID) only releases reset, reads DEVID/REVID, asserts reset
+ * again and disables the rails.
+ *
+ * The two amplifiers share the reset line (pinctrl_lsion 6) and the interrupt
+ * line (pinctrl_cpm 0x29), so both pin groups are owned by the SPI node above
+ * and not by the amplifier nodes: the pinmux core rejects a second owner.
+ */
+&spi18 {
+	status = "okay";
+	pinctrl-0 = <&xaoc_spi1_sclk &xaoc_spi1_mosi &xaoc_spi1_miso
+		     &cli18_int1_spi_cs1_cs2_gpio_func &cli_int1_spi_conf
+		     &ap2amp_reset_l_1v2 &amp2ap_irq_od_l_1v2>;
+
+	amp_l: cs35l43@0 {
+		compatible = "cirrus,cs35l43";
+		reg = <0>;
+		#sound-dai-cells = <1>;
+		spi-max-frequency = <10000000>;
+		interrupt-parent = <&pinctrl_cpm>;
+		interrupts = <0x29 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&pinctrl_lsion 0x6 GPIO_ACTIVE_HIGH>;
+		VA-supply = <&buck_12s_reg>;
+		VP-supply = <&v_sys_dummy>;
+		cirrus,bst-ipk-ma = <4000>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-sel = <2>;
+		cirrus,tuning-has-prefix;
+		cirrus,hw-noise-gate-select = <0x3f>;
+		cirrus,low-pwr-mode-standby;
+		status = "okay";
+	};
+
+	amp_r: cs35l43@1 {
+		compatible = "cirrus,cs35l43";
+		reg = <1>;
+		#sound-dai-cells = <1>;
+		spi-max-frequency = <10000000>;
+		sound-name-prefix = "R";
+		interrupt-parent = <&pinctrl_cpm>;
+		interrupts = <0x29 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&pinctrl_lsion 0x6 GPIO_ACTIVE_HIGH>;
+		VA-supply = <&buck_12s_reg>;
+		VP-supply = <&v_sys_dummy>;
+		cirrus,bst-ipk-ma = <4000>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-sel = <2>;
+		cirrus,tuning-has-prefix;
+		cirrus,hw-noise-gate-select = <0x3f>;
+		cirrus,low-pwr-mode-standby;
+		status = "okay";
 	};
 };
 

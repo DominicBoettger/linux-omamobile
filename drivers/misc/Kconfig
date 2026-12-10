@@ -600,4 +600,20 @@ source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
 source "drivers/misc/issei/Kconfig"
 source "drivers/misc/bcm4775x/Kconfig"
+config CS35L43_ID
+	tristate "Cirrus CS35L43 chip-ID bring-up probe (test only)"
+	depends on SPI
+	select REGMAP_SPI
+	help
+	  Test driver for the audio bring-up of devices with two Cirrus
+	  CS35L43 speaker amplifiers (Pixel 10 Pro Fold, "Rango", M1). It
+	  releases the shared reset line, reads CS35L43_DEVID and REVID over
+	  SPI, prints them, and puts the amplifier back into reset.
+
+	  It writes no register, requests no DSP firmware and enables no
+	  audio path. It is not the codec driver; remove it once
+	  sound/soc/codecs/cs35l43 exists.
+
+	  If unsure, say N.
+
 endmenu
