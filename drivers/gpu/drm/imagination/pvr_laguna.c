@@ -2338,8 +2338,11 @@ void pvr_laguna_init_fw_common_context(struct pvr_queue *queue, void *fw_ctx_map
 
 	pvr_fw_object_get_fw_addr(fw_mem_ctx_obj,
 				  &cctx_fw->fw_mem_context_fw_addr);
-	pvr_fw_object_get_fw_addr(queue->reg_state_obj,
-				  &cctx_fw->context_state_fw_addr);
+	if (queue->reg_state_obj)
+		pvr_fw_object_get_fw_addr(queue->reg_state_obj,
+					  &cctx_fw->context_state_fw_addr);
+	else
+		cctx_fw->context_state_fw_addr = 0;
 }
 
 /* The DXT-48-1536 LLS TA state buffer has 468 bytes, aligned to 32 bytes. */
