@@ -9,6 +9,7 @@
 
 #include "pvr_cccb.h"
 #include "pvr_device.h"
+#include "pvr_rogue_fwif.h"
 
 struct pvr_context;
 struct pvr_queue;
@@ -173,7 +174,46 @@ void pvr_queue_kill(struct pvr_queue *queue);
 
 void pvr_queue_context_reset(struct pvr_context *ctx, u32 job_ref);
 
-bool pvr_queue_copy_job_cmd(struct pvr_context *ctx, u32 job_ref, void *buf, size_t len);
+/**
+ * struct pvr_queue_dump_info - What a reset dump reports about a job.
+ */
+struct pvr_queue_dump_info {
+	/** @cmd_type: FW client CCB command type of the job. */
+	u32 cmd_type;
+	/** @seqno: Done-fence seqno of the job. */
+	u64 seqno;
+	/** @done: The job's done fence was signalled. */
+	bool done;
+	/** @since_kick_us: Microseconds since the job reached the KCCB. */
+	s64 since_kick_us;
+	/** @paired_id: Geometry job paired with a fragment job, or 0. */
+	u32 paired_id;
+	/** @paired_seqno: Done-fence seqno of the paired job. */
+	u64 paired_seqno;
+	/** @paired_done: The paired job's done fence was signalled. */
+	bool paired_done;
+	/** @partner_id: PR or full render of the same PR group, or 0. */
+	u32 partner_id;
+	/** @partner_seqno: Done-fence seqno of the partner. */
+	u64 partner_seqno;
+	/** @partner_done: The partner's done fence was signalled. */
+	bool partner_done;
+	/** @partner_published: The partner reached the KCCB. */
+	bool partner_published;
+	/** @hwrt: The job has HWRT data; the hwrt_* fields are valid. */
+	bool hwrt;
+	/** @hwrt_common: Common HWRT data of the job's dataset. */
+	struct rogue_fwif_hwrtdata_common hwrt_common;
+	/** @hwrt_aa_mode: ISP AA mode of the dataset (ABI 41). */
+	u32 hwrt_aa_mode;
+	/** @hwrt_region_stride: Region-header layer stride in pages (ABI 41). */
+	u32 hwrt_region_stride;
+	/** @hwrt_max_rts: Maximum render targets of the dataset. */
+	u16 hwrt_max_rts;
+};
+
+bool pvr_queue_copy_job_cmd(struct pvr_context *ctx, u32 job_ref, void *buf, size_t len,
+			    struct pvr_queue_dump_info *info);
 
 void pvr_queue_destroy(struct pvr_queue *queue, bool cleanup_queue_entity);
 
