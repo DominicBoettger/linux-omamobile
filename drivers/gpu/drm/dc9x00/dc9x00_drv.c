@@ -936,16 +936,30 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 	writel(0, priv->base + DC9X00_OUTPUT_START(id));
 
 	WRITE_ONCE(priv->active_mask, priv->active_mask & ~BIT(id));
-	if (!priv->active_mask) {
+	/*
+	 * Bridge post_disable has already powered this pipe's DSI2H host and
+	 * D-PHY down. Stop its output clock and isolate its DSI clock domain
+	 * also while another pipe keeps the DPU running, so that its next link
+	 * start begins from the same state as after the last disable. A pipe
+	 * left un-isolated with its output clock running cannot start its link
+	 * again while the other pipe runs: the DSI2H CRI never goes idle and
+	 * every link start fails until the DPU power-cycles.
+	 * dc9x00_prepare_active_pipe_clocks() releases the domain before the
+	 * next bridge pre_enable.
+	 */
+	iso = readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
+	if (priv->active_mask) {
+		writel(0, priv->base + DC9X00_SH_OUTPUT_CLK_EN(id));
+		iso |= DC9X00_CLK_DOMAIN_ISO_DSI(id);
+	} else {
 		unsigned int i;
 
-		iso = readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
 		for (i = 0; i < priv->num_pipes; i++) {
 			writel(0, priv->base + DC9X00_SH_OUTPUT_CLK_EN(i));
 			iso |= DC9X00_CLK_DOMAIN_ISO_DSI(i);
 		}
-		writel(iso, priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
 	}
+	writel(iso, priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
 
 	if (!READ_ONCE(pipe->needs_reset))
@@ -1093,19 +1107,33 @@ static struct dc9x00_modeset_pipes dc9x00_modeset_pipes(struct drm_atomic_commit
 
 static void dc9x00_prepare_active_pipe_clocks(struct dc9x00_drm *priv, u32 enabling)
 {
+	u32 clk_en[DC9X00_MAX_PIPES] = {};
 	unsigned long flags;
 	unsigned int i;
+	u32 iso;
 
 	lockdep_assert_held(&priv->hw_lock);
 	if (!priv->active_mask)
 		dc9x00_force_be_csr_read(priv);
 
 	spin_lock_irqsave(&priv->intr_lock, flags);
+	iso = readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
 	for (i = 0; i < priv->num_pipes; i++) {
-		if (enabling & BIT(i))
-			dc9x00_enable_output_clock(priv, i);
+		if (!(enabling & BIT(i)))
+			continue;
+		clk_en[i] = readl(priv->base + DC9X00_SH_OUTPUT_CLK_EN(i));
+		dc9x00_enable_output_clock(priv, i);
 	}
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
+
+	/* The state each link start begins from, for R-050 evidence. */
+	for (i = 0; i < priv->num_pipes; i++) {
+		if (enabling & BIT(i))
+			dev_info(priv->dev,
+				 "DC9x00 pipe%u link clocks: iso=%u clk_en=%u active_mask=%#x\n",
+				 i, !!(iso & DC9X00_CLK_DOMAIN_ISO_DSI(i)), clk_en[i],
+				 priv->active_mask);
+	}
 }
 
 /* Observe fresh TE edges. In particular, a second switch must not use a
