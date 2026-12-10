@@ -828,8 +828,6 @@ config SND_SOC_CS35L43
 config SND_SOC_CS35L43_SPI
 	tristate "Cirrus Logic CS35L43 CODEC (SPI)"
 	depends on SPI_MASTER
-	default m if SND_SOC_CS35L43=m
-	default y if SND_SOC_CS35L43=y
 	select SND_SOC_CS35L43
 	select REGMAP_SPI
 	help
