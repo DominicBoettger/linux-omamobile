@@ -708,6 +708,20 @@
 			rates = <0x0 0x0bebc200>; /* 200 MHz */
 		};
 
+		lsion_cli_int1_spi_clk: lsion_cli_int1_spi_clk {
+			#clock-cells = <0>;
+			lpcm-id = <0x3>;
+			clock-id = <0x9>;
+			rates = <0x0 0x0bebc200>; /* 200 MHz */
+		};
+
+		lsion_cli_int1_cfg_clk: lsion_cli_int1_cfg_clk {
+			#clock-cells = <0>;
+			lpcm-id = <0x3>;
+			clock-id = <0xa>;
+			rates = <0x0 0x11e1a300>; /* 300 MHz */
+		};
+
 		lsion_cli_int2_spi_clk: lsion_cli_int2_spi_clk {
 			#clock-cells = <0>;
 			lpcm-id = <0x3>;
@@ -944,6 +958,15 @@
 						google,buck-rail;
 						google,monitor-only;
 						regulator-always-on;
+					};
+
+					buck_12s_reg: buck_12s {
+						regulator-name = "buck_12s";
+						regulator-min-microvolt = <1850000>;
+						regulator-max-microvolt = <1850000>;
+						google,buck-rail;
+						google,schematic-name = "S12S";
+						google,subsystem-name = "MIX";
 					};
 
 					ldo_1s_reg: ldo_1s {
@@ -1531,6 +1554,72 @@
 				input-enable;
 				output-disable;
 				function = "aoc_cpm_eint";
+			};
+
+			/* CS35L43 amplifiers: SPI18 on the AoC pads (stock board overlay) */
+			xaoc_spi1_sclk: xaoc_spi1_sclk {
+				pins = "XAOC_SPI1_SCLK";
+				function = "aoc_cli_int_1";
+				bias-disable;
+				drive-strength = <0x1>;
+				input-enable;
+				output-enable;
+			};
+
+			xaoc_spi1_mosi: xaoc_spi1_mosi {
+				pins = "XAOC_SPI1_MOSI";
+				function = "aoc_cli_int_1";
+				bias-disable;
+				drive-strength = <0x1>;
+				input-enable;
+				output-enable;
+			};
+
+			xaoc_spi1_miso: xaoc_spi1_miso {
+				pins = "XAOC_SPI1_MISO";
+				function = "aoc_cli_int_1";
+				bias-pull-down;
+				drive-strength = <0x1>;
+				input-enable;
+				output-disable;
+			};
+
+			xaoc_spi1_sclk_sleep: xaoc_spi1_sclk_sleep {
+				pins = "XAOC_SPI1_SCLK";
+				function = "aoc_int_gpio";
+				input-enable;
+				output-low;
+			};
+
+			xaoc_spi1_mosi_sleep: xaoc_spi1_mosi_sleep {
+				pins = "XAOC_SPI1_MOSI";
+				function = "aoc_int_gpio";
+				input-enable;
+				output-low;
+			};
+
+			xaoc_spi1_miso_sleep: xaoc_spi1_miso_sleep {
+				pins = "XAOC_SPI1_MISO";
+				function = "aoc_int_gpio";
+				bias-pull-down;
+				input-enable;
+				output-disable;
+			};
+
+			cli18_int1_spi_cs1_cs2_gpio_func: cli18_int1_spi_cs1_cs2_gpio_func {
+				pins = "XAOC_GPIO6", "XAOC_GPIO7";
+				function = "aoc_cpm_eint";
+				output-enable;
+			};
+
+			cli18_int1_spi_cs1_cs2_gpio_sleep: cli18_int1_spi_cs1_cs2_gpio_sleep {
+				pins = "XAOC_GPIO6", "XAOC_GPIO7";
+				function = "aoc_int_gpio";
+				output-high;
+			};
+
+			cli_int1_spi_conf: cli_int1_spi {
+				pinctrl-single,pins = <0x0 0x4 0x4 0x0 0x8 0x0>;
 			};
 
 			cli19_int2_spi_clk_mosi_miso_func: cli19_int2_spi_clk_mosi_miso_func {
@@ -2124,6 +2213,38 @@
 			pinctrl-2 = <&cli14_i2c_conf>;
 			pinctrl-names = "default", "sleep", "cli";
 			clock-frequency = <400000>;
+			status = "disabled";
+		};
+
+		/*
+		 * SPI18 (LSION CLI18 INT1) carries the two Cirrus CS35L43 speaker
+		 * amplifiers of the Pixel 10 Pro Fold. Stock wires it through the AoC
+		 * pads (XAOC_SPI1_*) with two chip selects on XAOC_GPIO6/7 at 10 MHz.
+		 * Disabled until a board enables it (rango does, audio bring-up M1).
+		 */
+		spi18: spi@db13000 {
+			compatible = "google,spi";
+			reg = <0x0 0x0db13000 0x0 0x100>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			num-cs = <2>;
+			interrupts-extended = <&lsion_level_gia_4 1>;
+			clocks = <&lsion_cli_int1_spi_clk>, <&lsion_cli_int1_cfg_clk>;
+			clock-names = "ssi_clk", "pclk";
+			resets = <&lsion_resets 0x0f>;
+			reset-names = "spi";
+			power-domains = <&lsio_n_cli_gpio_pd>;
+			pinctrl-0 = <&xaoc_spi1_sclk &xaoc_spi1_mosi &xaoc_spi1_miso
+				     &cli18_int1_spi_cs1_cs2_gpio_func
+				     &cli_int1_spi_conf>;
+			pinctrl-1 = <&xaoc_spi1_sclk_sleep &xaoc_spi1_mosi_sleep
+				     &xaoc_spi1_miso_sleep
+				     &cli18_int1_spi_cs1_cs2_gpio_sleep>;
+			pinctrl-names = "default", "sleep";
+			cs-gpios = <&pinctrl_aoc 0x2a GPIO_ACTIVE_LOW>,
+				   <&pinctrl_aoc 0x29 GPIO_ACTIVE_LOW>;
+			google,cs-clock-delay-us = <10>;
+			polling-busy-wait-mode;
 			status = "disabled";
 		};
 
@@ -3045,6 +3166,16 @@
 		mbox-channels = <1>;
 		channel-max-pending-msgs = <1>;
 		status = "disabled";
+	};
+
+	/* Stock's VP rail for the speaker amplifiers (board overlay pumps it) */
+	v_sys_dummy: cs35l41_dummy_regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "V_SYS_DUMMY";
+		regulator-min-microvolt = <4200000>;
+		regulator-max-microvolt = <4200000>;
+		regulator-boot-on;
+		regulator-always-on;
 	};
 
 	trusty: trusty {
