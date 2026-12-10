@@ -92,8 +92,8 @@
 #define LGA_AOC_CMD_IN_MIC_SET_PARAMS2	359
 
 /* AoC audio output sink identifiers */
+/* AoC output sinks (gs201 SINK_ID); sink 1 is unused on Laguna */
 #define LGA_AOC_SINK_SPEAKER		0
-#define LGA_AOC_SINK_AUX		1
 #define LGA_AOC_SINK_BT			2
 #define LGA_AOC_SINK_USB		3
 #define LGA_AOC_SINK_MODEM		4
@@ -362,14 +362,29 @@ static const struct snd_pcm_hardware lga_aoc_pcm_hw = {
 	.periods_max = 16,
 };
 
+/*
+ * TDM0 carries both amplifiers, so the earpiece is an amplifier setting on
+ * the speaker sink, not a sink of its own (stock maps TDM_0_RX to
+ * SINK_SPEAKER for its earpiece paths as well).
+ */
 static const char * const lga_aoc_pb_route_texts[] = {
 	"Speaker",
-	"Earpiece",
 	"BT-SCO",
 	"USB",
 	"Modem",
 	"None",
 };
+
+static const u8 lga_aoc_pb_route_sinks[] = {
+	LGA_AOC_SINK_SPEAKER,
+	LGA_AOC_SINK_BT,
+	LGA_AOC_SINK_USB,
+	LGA_AOC_SINK_MODEM,
+	LGA_AOC_SINK_NONE,
+};
+
+static_assert(ARRAY_SIZE(lga_aoc_pb_route_texts) ==
+	      ARRAY_SIZE(lga_aoc_pb_route_sinks));
 
 static const char * const lga_aoc_cap_src_texts[] = {
 	"Internal Mic",
@@ -1292,9 +1307,13 @@ static int lga_aoc_pb_route_get(struct snd_kcontrol *kcontrol,
 {
 	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
+	unsigned int i;
 
 	mutex_lock(&audio->mixer_lock);
-	ucontrol->value.enumerated.item[0] = audio->pb_route;
+	ucontrol->value.enumerated.item[0] = 0;
+	for (i = 0; i < ARRAY_SIZE(lga_aoc_pb_route_sinks); i++)
+		if (lga_aoc_pb_route_sinks[i] == audio->pb_route)
+			ucontrol->value.enumerated.item[0] = i;
 	mutex_unlock(&audio->mixer_lock);
 	return 0;
 }
@@ -1306,15 +1325,18 @@ static int lga_aoc_pb_route_put(struct snd_kcontrol *kcontrol,
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
 	unsigned int val = ucontrol->value.enumerated.item[0];
 
-	if (val >= ARRAY_SIZE(lga_aoc_pb_route_texts))
+	u8 sink;
+
+	if (val >= ARRAY_SIZE(lga_aoc_pb_route_sinks))
 		return -EINVAL;
+	sink = lga_aoc_pb_route_sinks[val];
 
 	mutex_lock(&audio->mixer_lock);
-	if (audio->pb_route == val) {
+	if (audio->pb_route == sink) {
 		mutex_unlock(&audio->mixer_lock);
 		return 0;
 	}
-	audio->pb_route = val;
+	audio->pb_route = sink;
 	mutex_unlock(&audio->mixer_lock);
 	return 1;
 }
