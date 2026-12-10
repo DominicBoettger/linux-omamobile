@@ -960,10 +960,17 @@
 						regulator-always-on;
 					};
 
+					/*
+					 * S12S ("MIX") feeds the speaker amplifiers' VA, the
+					 * inner panel's VDDI and the USB2 redriver, so it must
+					 * never be cleaned up: stock's board overlay sets
+					 * regulator-always-on as well (1.85 V there and here).
+					 */
 					buck_12s_reg: buck_12s {
 						regulator-name = "buck_12s";
 						regulator-min-microvolt = <1850000>;
 						regulator-max-microvolt = <1850000>;
+						regulator-always-on;
 						google,buck-rail;
 						google,schematic-name = "S12S";
 						google,subsystem-name = "MIX";
