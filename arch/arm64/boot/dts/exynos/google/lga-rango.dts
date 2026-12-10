@@ -212,6 +212,7 @@
 		reset-gpios = <&pinctrl_lsion 0x6 GPIO_ACTIVE_HIGH>;
 		VA-supply = <&buck_12s_reg>;
 		VP-supply = <&v_sys_dummy>;
+		cirrus,bst-ipk-ma = <4000>;
 		cirrus,asp-sdout-hiz = <3>;
 		cirrus,gpio2-src-sel = <2>;
 		cirrus,tuning-has-prefix;
@@ -231,6 +232,7 @@
 		reset-gpios = <&pinctrl_lsion 0x6 GPIO_ACTIVE_HIGH>;
 		VA-supply = <&buck_12s_reg>;
 		VP-supply = <&v_sys_dummy>;
+		cirrus,bst-ipk-ma = <4000>;
 		cirrus,asp-sdout-hiz = <3>;
 		cirrus,gpio2-src-sel = <2>;
 		cirrus,tuning-has-prefix;
