@@ -1625,10 +1625,6 @@
 				output-high;
 			};
 
-			cli_int1_spi_conf: cli_int1_spi {
-				pinctrl-single,pins = <0x0 0x4 0x4 0x0 0x8 0x0>;
-			};
-
 			cli19_int2_spi_clk_mosi_miso_func: cli19_int2_spi_clk_mosi_miso_func {
 				pins = "XAOC_SPI2_SCLK", "XAOC_SPI2_MOSI", "XAOC_SPI2_MISO";
 				function = "aoc_cli_int_2";
@@ -2158,6 +2154,24 @@
 
 			cli4_i2c_conf: cli4_i2c {
 				pinctrl-single,pins = <0x0 0x1 0x4 0x3 0x8 0x3>;
+			};
+		};
+
+		/*
+		 * CLI1 mode register block (0xdb10000). Stock has the same node; the
+		 * SPI mode of the CLI1 instance is selected here (offset 0 = 0x04),
+		 * not in the pad mux. Without it the SPI18 register block is not
+		 * reachable and the first SSI access faults (M1 SError, t33's finding).
+		 */
+		lsion_cli_int1: pinctrl@db10000 {
+			compatible = "pinctrl-single";
+			reg = <0x0 0x0db10000 0x0 0x10>;
+			pinctrl-single,register-width = <0x20>;
+			pinctrl-single,function-mask = <0xffffffff>;
+			#pinctrl-cells = <1>;
+
+			cli_int1_spi_conf: cli_int1_spi {
+				pinctrl-single,pins = <0x0 0x4 0x4 0x0 0x8 0x0>;
 			};
 		};
 

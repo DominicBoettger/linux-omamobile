@@ -184,17 +184,20 @@
 };
 
 /*
- * Speaker amplifiers, audio bring-up M1: SPI18 exists and both CS35L43 answer
- * their chip ID. Nothing here enables the output stage; the test driver
- * (CONFIG_CS35L43_ID) only releases reset, reads DEVID/REVID, asserts reset
- * again and disables the rails.
+ * Speaker amplifiers, audio bring-up M1: SPI18 and both CS35L43, complete in
+ * the device tree but **disabled**. A probe fault of the controller at boot
+ * costs slot-B retries and can end in the rescue when nobody is at the phone
+ * (it did on 2026-12-10: asynchronous SError). The test module
+ * spi18-enable (CONFIG_SPI18_ENABLE) flips only `status` to "okay" after the
+ * boot is up, so the probe runs synchronously then and a fault costs one
+ * reboot, not the boot.
  *
  * The two amplifiers share the reset line (pinctrl_lsion 6) and the interrupt
- * line (pinctrl_cpm 0x29), so both pin groups are owned by the SPI node above
- * and not by the amplifier nodes: the pinmux core rejects a second owner.
+ * line (pinctrl_cpm 0x29), so both pin groups are owned by the SPI node and
+ * not by the amplifier nodes: the pinmux core rejects a second owner.
  */
 &spi18 {
-	status = "okay";
+	status = "disabled";
 	pinctrl-0 = <&xaoc_spi1_sclk &xaoc_spi1_mosi &xaoc_spi1_miso
 		     &cli18_int1_spi_cs1_cs2_gpio_func &cli_int1_spi_conf
 		     &ap2amp_reset_l_1v2 &amp2ap_irq_od_l_1v2>;
