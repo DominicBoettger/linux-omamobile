@@ -1583,6 +1583,12 @@ static struct snd_soc_dai_driver lga_aoc_be_dai_drv[] = {
 static const struct snd_soc_component_driver lga_aoc_be_component_drv = {
 	.name = LGA_AOC_AUDIO_DRV_NAME "-be",
 	.debugfs_prefix = "be",
+	/*
+	 * The component lives on this driver's own device: a module reference
+	 * taken at card bind would pin the module for as long as the card is
+	 * bound, and the card is only unbound by unloading the module.
+	 */
+	.module_get_upon_open = 1,
 };
 
 static int lga_aoc_tdm0_be_fixup(struct snd_soc_pcm_runtime *rtd,
