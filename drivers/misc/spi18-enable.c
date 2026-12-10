@@ -18,65 +18,121 @@
  * it returns NULL for a disabled node.
  *
  * Safety: the module refuses to touch a node that does not look like the one it
- * was written for - google,spi, status disabled, pinctrl-0 referencing the CLI1
- * SPI conf, and the CLI1 mode block present and available.
+ * was written for - google,spi, status disabled, a pinctrl-0 entry under the
+ * CLI1 mode block, and that block present and available. After applying it
+ * reports whether the platform driver really bound, because
+ * of_changeset_apply() returns 0 even when the probe fails later
+ * (-EPROBE_DEFER and friends).
  */
 
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/string.h>
 
 #define SPI18_PATH		"/soc/spi@db13000"
 #define CLI1_PATH		"/soc/pinctrl@db10000"
+#define SPI18_DRIVER		"dw_spi_mmio"
 
 static struct of_changeset cs;
 static struct device_node *spi18;
 
-static int __init spi18_enable_init(void)
+/* "pinctrl-0" holds several states; exactly one of them must be under CLI1. */
+static int spi18_enable_conf_under(void)
 {
 	struct device_node *cli1, *conf;
+	int i, found = 0;
+
+	cli1 = of_find_node_by_path(CLI1_PATH);
+	if (!cli1 || !of_device_is_available(cli1)) {
+		pr_err("spi18-enable: %s missing or unavailable\n", CLI1_PATH);
+		of_node_put(cli1);
+		return -ENODEV;
+	}
+
+	for (i = 0; (conf = of_parse_phandle(spi18, "pinctrl-0", i)); i++) {
+		if (conf->parent == cli1)
+			found++;
+		of_node_put(conf);
+	}
+	of_node_put(cli1);
+
+	if (found != 1) {
+		pr_err("spi18-enable: %s pinctrl-0 has %d states under %s, expected 1\n",
+		       SPI18_PATH, found, CLI1_PATH);
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static void spi18_enable_report(void)
+{
+	struct platform_device *pdev;
+	struct device *dev;
+	const char *driver = "none";
+
+	pdev = of_find_device_by_node(spi18);
+	if (!pdev) {
+		pr_info("spi18-enable: SPI18_DEVICE=none DRIVER=none\n");
+		return;
+	}
+	dev = &pdev->dev;
+	if (dev->driver && dev->driver->name)
+		driver = dev->driver->name;
+	pr_info("spi18-enable: SPI18_DEVICE=%s DRIVER=%s\n", dev_name(dev), driver);
+	put_device(dev);
+}
+
+static int __init spi18_enable_init(void)
+{
 	const char *status;
 	int ret;
 
 	spi18 = of_find_node_by_path(SPI18_PATH);
-	if (!spi18)
+	if (!spi18) {
 		pr_err("spi18-enable: %s not found\n", SPI18_PATH);
 		return -ENODEV;
-	if (!of_device_is_compatible(spi18, "google,spi"))
-		pr_err("spi18-enable: %s is not google,spi\n", SPI18_PATH);
-		return -EINVAL;
-	if (of_property_read_string(spi18, "status", &status) ||
-	    strcmp(status, "disabled"))
-		pr_err("spi18-enable: %s is not disabled\n", SPI18_PATH);
-		return -EINVAL;
+	}
 
-	/* pinctrl-0 has to point at the CLI1 SPI mode state. */
-	cli1 = of_find_node_by_path(CLI1_PATH);
-	if (!cli1 || !of_device_is_available(cli1))
-		pr_err("spi18-enable: %s missing or unavailable\n", CLI1_PATH);
-		return -ENODEV;
-	conf = of_parse_phandle(spi18, "pinctrl-0", 0);
-	if (!conf || conf->parent != cli1)
-		pr_err("spi18-enable: %s pinctrl-0 does not start at %s/cli_int1_spi\n",
-		       SPI18_PATH, CLI1_PATH);
-		return -EINVAL;
+	if (!of_device_is_compatible(spi18, "google,spi")) {
+		pr_err("spi18-enable: %s is not google,spi\n", SPI18_PATH);
+		ret = -EINVAL;
+		goto err_put;
+	}
+
+	if (of_property_read_string(spi18, "status", &status) ||
+	    strcmp(status, "disabled")) {
+		pr_err("spi18-enable: %s is not disabled\n", SPI18_PATH);
+		ret = -EINVAL;
+		goto err_put;
+	}
+
+	ret = spi18_enable_conf_under();
+	if (ret)
+		goto err_put;
 
 	of_changeset_init(&cs);
 	ret = of_changeset_update_prop_string(&cs, spi18, "status", "okay");
-	if (ret)
-		goto err;
+	if (ret) {
+		pr_err("spi18-enable: update_prop_string failed: %d\n", ret);
+		goto err_destroy;
+	}
 	ret = of_changeset_apply(&cs);
 	if (ret) {
 		pr_err("spi18-enable: changeset apply failed: %d\n", ret);
-		goto err;
+		goto err_destroy;
 	}
 
-	pr_info("spi18-enable: %s status=okay, platform device created\n", SPI18_PATH);
+	/* The apply returns 0 even if the probe fails, so report the binding. */
+	spi18_enable_report();
 	return 0;
 
-err:
+err_destroy:
 	of_changeset_destroy(&cs);
+err_put:
 	of_node_put(spi18);
 	spi18 = NULL;
 	return ret;
@@ -89,6 +145,7 @@ static void __exit spi18_enable_exit(void)
 	of_changeset_revert(&cs);
 	of_changeset_destroy(&cs);
 	of_node_put(spi18);
+	spi18 = NULL;
 	pr_info("spi18-enable: reverted, %s disabled again\n", SPI18_PATH);
 }
 
