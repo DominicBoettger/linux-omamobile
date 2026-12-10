@@ -61,6 +61,10 @@
 #define VOLCANIC_CR_USC_TASKS_STRIDE			0x4360U
 #define VOLCANIC_CR_CDM_MULTI_SPU			0x4378U
 #define VOLCANIC_CR_PDS_CDM_CHECKSUM			0x5130U
+/* TDM state for a reset dump (DDK 26.1 hwdefs/volcanic rgx_cr_defs_km.h). */
+#define VOLCANIC_CR_MULTICORE_TDM_CTRL_COMMON		0x24B8U
+#define VOLCANIC_CR_TDM_ICS				0x4B28U
+#define VOLCANIC_CR_TDM_PDS_CHECKSUM			0x5148U
 
 /* Volcanic moved OS0 IRQ and RISC-V FW wrapper registers vs Rogue. */
 #define VOLCANIC_CR_IRQ_OS0_EVENT_STATUS		0x0BD0U

@@ -2032,6 +2032,63 @@ static bool pvr_laguna_reset_reason_is_guilty(u32 reason)
 	}
 }
 
+/* At most this many TDM resets are dumped per boot; one is usually enough. */
+#define PVR_LAGUNA_TDM_RESET_DUMPS	8
+
+/*
+ * Dump what the firmware ran when it reset a TDM job: the TQ_TDM command
+ * as sent, the context state address of the TDM context and the TDM
+ * registers. The control stream and the end-of-tile program stay with the
+ * client (Mesa prints them with PVR_DEBUG=cs); this path does not map
+ * client buffers.
+ */
+static void pvr_laguna_dump_tdm_reset(struct pvr_device *pvr_dev, struct pvr_context *ctx,
+				      u32 job_ref)
+{
+	static atomic_t budget = ATOMIC_INIT(PVR_LAGUNA_TDM_RESET_DUMPS);
+	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
+	struct pvr_laguna_data *laguna = pvr_dev->laguna;
+	struct pvr_laguna_fwif_cmd_tdm cmd;
+	u32 pds_csum[VOLCANIC_DXT_48_1536_NUM_SPUS] = {};
+	u32 ics = 0, ev = 0, mc = 0, saved;
+	bool regs;
+
+	if (atomic_dec_if_positive(&budget) < 0)
+		return;
+
+	if (pvr_queue_copy_job_cmd(ctx, job_ref, &cmd, sizeof(cmd))) {
+		const u32 *w = (const u32 *)&cmd;
+
+		drm_warn(drm_dev,
+			 "Laguna TDM reset ctx=%u job_ref=%u cmd: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			 ctx->ctx_id, job_ref, w[0], w[1], w[2], w[3], w[4], w[5], w[6],
+			 w[7], w[8], w[9], w[10], w[11], w[12], w[13]);
+	} else {
+		drm_warn(drm_dev, "Laguna TDM reset ctx=%u job_ref=%u: job not in flight\n",
+			 ctx->ctx_id, job_ref);
+	}
+
+	regs = pvr_dev->regs && laguna && READ_ONCE(laguna->fw_running) &&
+	       !READ_ONCE(laguna->fw_wedged) && !pm_runtime_status_suspended(drm_dev->dev);
+	if (regs) {
+		ics = pvr_cr_read32(pvr_dev, VOLCANIC_CR_TDM_ICS);
+		ev = pvr_cr_read32(pvr_dev, VOLCANIC_CR_EVENT_STATUS);
+		mc = pvr_cr_read32(pvr_dev, VOLCANIC_CR_MULTICORE_TDM_CTRL_COMMON);
+		saved = pvr_cr_read32(pvr_dev, VOLCANIC_CR_SPU_PDS_INDIRECT);
+		for (u32 i = 0; i < VOLCANIC_DXT_48_1536_NUM_SPUS; i++) {
+			pvr_cr_write32(pvr_dev, VOLCANIC_CR_SPU_PDS_INDIRECT, i);
+			(void)pvr_cr_read32(pvr_dev, VOLCANIC_CR_SPU_PDS_INDIRECT);
+			pds_csum[i] = pvr_cr_read32(pvr_dev, VOLCANIC_CR_TDM_PDS_CHECKSUM);
+		}
+		pvr_cr_write32(pvr_dev, VOLCANIC_CR_SPU_PDS_INDIRECT, saved);
+	}
+	drm_warn(drm_dev,
+		 "Laguna TDM reset ctx=%u job_ref=%u: state_obj=%u regs=%u ics=%#x ev=%#x mc_tdm=%#x pds_csum=%#x/%#x\n",
+		 ctx->ctx_id, job_ref,
+		 ctx->queues.transfer && ctx->queues.transfer->reg_state_obj ? 1U : 0U,
+		 regs ? 1U : 0U, ics, ev, mc, pds_csum[0], pds_csum[1]);
+}
+
 static void
 pvr_laguna_handle_context_reset(struct pvr_device *pvr_dev,
 				const struct pvr_laguna_fwif_fwccb_ctx_reset *data)
@@ -2069,6 +2126,9 @@ pvr_laguna_handle_context_reset(struct pvr_device *pvr_dev,
 				       data->server_common_context_id, data->reset_job_ref,
 				       data->pc_address, ctx->diag_selected);
 		}
+
+		if (data->dm == PVR_LAGUNA_DM_TDM)
+			pvr_laguna_dump_tdm_reset(pvr_dev, ctx, data->reset_job_ref);
 
 		pvr_context_put_deferred(ctx);
 	}

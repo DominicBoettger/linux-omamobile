@@ -1852,6 +1852,36 @@ static struct pvr_job *pvr_queue_find_job_ref(struct pvr_queue *queue, u32 job_r
 	return NULL;
 }
 
+/**
+ * pvr_queue_copy_job_cmd() - Copy the FW command of a published job.
+ * @ctx: Context of the job.
+ * @job_ref: Job reference from a reset notification (the job's id).
+ * @buf: Destination.
+ * @len: Size of @buf; the job's command must have exactly this size.
+ *
+ * Return: true if a published job of @ctx with @job_ref was found and copied.
+ */
+bool pvr_queue_copy_job_cmd(struct pvr_context *ctx, u32 job_ref, void *buf, size_t len)
+{
+	struct pvr_queue *queue = ctx->type == DRM_PVR_CTX_TYPE_TRANSFER_FRAG ?
+				  ctx->queues.transfer : NULL;
+	struct pvr_job *job;
+	bool found = false;
+
+	if (!queue)
+		return false;
+
+	spin_lock(&queue->scheduler.job_list_lock);
+	job = pvr_queue_find_job_ref(queue, job_ref);
+	if (job && job->cmd_len == len) {
+		memcpy(buf, job->cmd, len);
+		found = true;
+	}
+	spin_unlock(&queue->scheduler.job_list_lock);
+
+	return found;
+}
+
 /* Mark @queue's jobs from the done-fence seqno @seqno on. Keep an earlier mark. */
 static void pvr_queue_mark_reset_locked(struct pvr_queue *queue, u64 seqno)
 {
