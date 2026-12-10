@@ -38,8 +38,9 @@
 #include <linux/regulator/consumer.h>
 #include <linux/spi/spi.h>
 
-#define CS35L43_DEVID_REG	0x0000000c
-#define CS35L43_REVID_REG	0x00000010
+/* From cs35l43.h: DEVID sits at 0x0, REVID at 0x4 (same layout as cs35l41). */
+#define CS35L43_DEVID_REG	0x00000000
+#define CS35L43_REVID_REG	0x00000004
 
 /*
  * Same bus view as cs35l41_regmap_spi(): 32-bit address, 32-bit data, and the
@@ -171,12 +172,25 @@ static const struct of_device_id cs35l43_id_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, cs35l43_id_of_match);
 
+/*
+ * The chip is instantiated from the device tree. The SPI core strips the
+ * vendor prefix from the of_match compatible and looks the remainder up in
+ * this table (__spi_register_driver), so the entry has to be "cs35l43" - that
+ * also silences the "no spi_device_id" warning.
+ */
+static const struct spi_device_id cs35l43_id_spi_ids[] = {
+	{ "cs35l43", 0 },
+	{ }
+};
+MODULE_DEVICE_TABLE(spi, cs35l43_id_spi_ids);
+
 static struct spi_driver cs35l43_id_driver = {
 	.driver = {
 		.name = "cs35l43-id",
 		.of_match_table = cs35l43_id_of_match,
 	},
 	.probe = cs35l43_id_probe,
+	.id_table = cs35l43_id_spi_ids,
 };
 module_spi_driver(cs35l43_id_driver);
 
