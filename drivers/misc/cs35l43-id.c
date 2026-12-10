@@ -172,10 +172,14 @@ static const struct of_device_id cs35l43_id_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, cs35l43_id_of_match);
 
-/* The chip is instantiated from the device tree; this entry only stops the
- * "no spi_device_id for cirrus,cs35l43" warning of the SPI core. */
+/*
+ * The chip is instantiated from the device tree. The SPI core strips the
+ * vendor prefix from the of_match compatible and looks the remainder up in
+ * this table (__spi_register_driver), so the entry has to be "cs35l43" - that
+ * also silences the "no spi_device_id" warning.
+ */
 static const struct spi_device_id cs35l43_id_spi_ids[] = {
-	{ "cirrus,cs35l43", 0 },
+	{ "cs35l43", 0 },
 	{ }
 };
 MODULE_DEVICE_TABLE(spi, cs35l43_id_spi_ids);
