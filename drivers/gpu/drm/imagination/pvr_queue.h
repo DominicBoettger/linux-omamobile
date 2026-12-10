@@ -173,6 +173,8 @@ void pvr_queue_kill(struct pvr_queue *queue);
 
 void pvr_queue_context_reset(struct pvr_context *ctx, u32 job_ref);
 
+bool pvr_queue_copy_job_cmd(struct pvr_context *ctx, u32 job_ref, void *buf, size_t len);
+
 void pvr_queue_destroy(struct pvr_queue *queue, bool cleanup_queue_entity);
 
 void pvr_queue_process(struct pvr_queue *queue);
