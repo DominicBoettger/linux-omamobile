@@ -515,19 +515,22 @@ static const struct snd_kcontrol_new cs35l43_aud_controls[] = {
 	WM_ADSP_FW_CONTROL("DSP1", 0),
 };
 
-/* Amp Gain and Digital PCM Volume as control values, from the part */
+/*
+ * Read the part directly. A failed SPI write can leave the regcache
+ * reporting the requested value while the part still holds the old one.
+ */
 static int cs35l43_read_levels(struct cs35l43_private *cs35l43,
 			       unsigned int *gain, int *pcm)
 {
 	unsigned int v;
 	int ret;
 
-	ret = regmap_read(cs35l43->regmap, CS35L43_AMP_GAIN, &v);
+	ret = regmap_read_bypassed(cs35l43->regmap, CS35L43_AMP_GAIN, &v);
 	if (ret)
 		return ret;
 	*gain = (v & CS35L43_AMP_GAIN_PCM_MASK) >> CS35L43_AMP_GAIN_PCM_SHIFT;
 
-	ret = regmap_read(cs35l43->regmap, CS35L43_AMP_CTRL, &v);
+	ret = regmap_read_bypassed(cs35l43->regmap, CS35L43_AMP_CTRL, &v);
 	if (ret)
 		return ret;
 	/* 11-bit two's complement in 0.25 dB steps, 0 = 0 dB = control 817 */
@@ -548,19 +551,19 @@ static int cs35l43_apply_cap(struct cs35l43_private *cs35l43)
 		return ret;
 
 	if (gain > cs35l43_cap_gain()) {
-		ret = regmap_update_bits(cs35l43->regmap, CS35L43_AMP_GAIN,
-					 CS35L43_AMP_GAIN_PCM_MASK,
-					 cs35l43_cap_gain() <<
-					 CS35L43_AMP_GAIN_PCM_SHIFT);
+		ret = regmap_write_bits(cs35l43->regmap, CS35L43_AMP_GAIN,
+					CS35L43_AMP_GAIN_PCM_MASK,
+					cs35l43_cap_gain() <<
+					CS35L43_AMP_GAIN_PCM_SHIFT);
 		if (ret)
 			return ret;
 	}
 	if (pcm > (int)cs35l43_cap_pcm()) {
-		ret = regmap_update_bits(cs35l43->regmap, CS35L43_AMP_CTRL,
-					 CS35L43_AMP_VOL_PCM_MASK,
-					 ((cs35l43_cap_pcm() - CS35L43_PCM_VOL_0DB) <<
-					  CS35L43_AMP_VOL_PCM_SHIFT) &
-					 CS35L43_AMP_VOL_PCM_MASK);
+		ret = regmap_write_bits(cs35l43->regmap, CS35L43_AMP_CTRL,
+					CS35L43_AMP_VOL_PCM_MASK,
+					((cs35l43_cap_pcm() - CS35L43_PCM_VOL_0DB) <<
+					 CS35L43_AMP_VOL_PCM_SHIFT) &
+					CS35L43_AMP_VOL_PCM_MASK);
 		if (ret)
 			return ret;
 	}
@@ -579,8 +582,10 @@ static bool cs35l43_within_cap(struct cs35l43_private *cs35l43)
 	int pcm;
 
 	if (cs35l43_read_levels(cs35l43, &gain, &pcm) ||
-	    regmap_read(cs35l43->regmap, CS35L43_DACPCM1_INPUT, &src))
+	    regmap_read_bypassed(cs35l43->regmap, CS35L43_DACPCM1_INPUT, &src)) {
+		dev_err(cs35l43->dev, "amplifier level or source readback failed\n");
 		return false;
+	}
 
 	src &= CS35L43_INPUT_MASK;
 	if (gain > cs35l43_cap_gain() || pcm > (int)cs35l43_cap_pcm() ||
@@ -1697,7 +1702,7 @@ static int cs35l43_hibernate_dapm(struct snd_soc_dapm_widget *w,
 static int cs35l43_amp_off(struct cs35l43_private *cs35l43)
 {
 	struct regmap *map = cs35l43->regmap;
-	unsigned int global;
+	unsigned int global, blocks;
 	int ret, err;
 
 	lockdep_assert_held(&cs35l43->amp_lock);
@@ -1718,6 +1723,10 @@ static int cs35l43_amp_off(struct cs35l43_private *cs35l43)
 	ret = ret ?: err;
 	err = regmap_read_bypassed(map, CS35L43_GLOBAL_ENABLES, &global);
 	if (!err && global)
+		err = -EIO;
+	ret = ret ?: err;
+	err = regmap_read_bypassed(map, CS35L43_BLOCK_ENABLES, &blocks);
+	if (!err && (blocks & CS35L43_AMP_EN_MASK))
 		err = -EIO;
 	ret = ret ?: err;
 	if (ret)
