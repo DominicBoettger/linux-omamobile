@@ -2057,7 +2057,54 @@ static void pvr_laguna_dump_cmd_words(struct drm_device *drm_dev, const char *dm
 /* Print one CMD3D or CMD3DPR: job state, HWRT data, decoded fields, every
  * PBE emit and the raw words.
  */
-static void pvr_laguna_dump_3d_job(struct drm_device *drm_dev, u32 ctx_id, u32 job_id,
+/* Print @count dwords of client memory at @va (at most 32), 8 to a line. */
+static void pvr_laguna_dump_client_words(struct drm_device *drm_dev, struct pvr_vm_context *vm,
+					 u32 ctx_id, u32 job_id, const char *what, u64 va,
+					 u32 count)
+{
+	u32 w[32];
+	char line[8 * 9 + 1];
+	int got = pvr_vm_peek_dwords(vm, va, w, min_t(u32, count, ARRAY_SIZE(w)));
+
+	if (got <= 0) {
+		drm_warn(drm_dev, "Laguna 3D reset ctx=%u job=%u %s@%#llx: none (%d)\n",
+			 ctx_id, job_id, what, va, got);
+		return;
+	}
+	for (int off = 0; off < got; off += 8) {
+		int n = 0;
+
+		for (int i = off; i < got && i < off + 8; i++)
+			n += scnprintf(line + n, sizeof(line) - n, " %08x", w[i]);
+		drm_warn(drm_dev, "Laguna 3D reset ctx=%u job=%u %s@%#llx+%02x:%s\n",
+			 ctx_id, job_id, what, va, off * 4, line);
+	}
+}
+
+/*
+ * The end-of-tile program as the GPU reads it at the reset, from the
+ * client's own buffers: the PDS data segment at EVENT_PIXEL_PDS_DATA (an
+ * offset into the PDS code/data heap, bits 31:4) and the USC code its DOUTU
+ * starts (data[0] bits 29:0, a dword offset into the USC code heap). The
+ * PBE state words with the emit addresses are immediates in that USC code.
+ */
+static void pvr_laguna_dump_3d_eot(struct drm_device *drm_dev, struct pvr_vm_context *vm,
+				   u32 ctx_id, u32 job_id, const struct pvr_laguna_cmd_3d *c)
+{
+	u64 pds_data = ROGUE_PDSCODEDATA_HEAP_BASE + (c->event_data & ~0xfu);
+	u32 doutu_src0;
+
+	if (!vm || !(c->event_data & ~0xfu))
+		return;
+	pvr_laguna_dump_client_words(drm_dev, vm, ctx_id, job_id, "eot_pds_data", pds_data, 16);
+	if (pvr_vm_peek_dwords(vm, pds_data, &doutu_src0, 1) == 1)
+		pvr_laguna_dump_client_words(drm_dev, vm, ctx_id, job_id, "eot_usc",
+					     ROGUE_USCCODE_HEAP_BASE +
+					     ((u64)(doutu_src0 & 0x3fffffff) << 2), 32);
+}
+
+static void pvr_laguna_dump_3d_job(struct drm_device *drm_dev, struct pvr_vm_context *vm,
+				   u32 ctx_id, u32 job_id,
 				   const char *role, const struct pvr_laguna_cmd_3d *c,
 				   const struct pvr_queue_dump_info *in)
 {
@@ -2100,14 +2147,16 @@ static void pvr_laguna_dump_3d_job(struct drm_device *drm_dev, u32 ctx_id, u32 j
 	for (u32 i = 0; i < ARRAY_SIZE(c->pbe); i++)
 		drm_warn(drm_dev, "Laguna 3D reset ctx=%u job=%u pbe[%u]: %016llx %016llx %016llx\n",
 			 ctx_id, job_id, i, c->pbe[i][0], c->pbe[i][1], c->pbe[i][2]);
+	pvr_laguna_dump_3d_eot(drm_dev, vm, ctx_id, job_id, c);
 	pvr_laguna_dump_cmd_words(drm_dev, "3D", ctx_id, job_id, c, sizeof(*c));
 }
 
 /*
  * Dump what the firmware ran when it reset a fragment job: the guilty
- * CMD3D or CMD3DPR as sent, the HWRT data, and the other command of its PR
- * group while that is still in flight. Client buffers are not mapped; the
- * ICD logs each fragment submit with its fence seqno for the match.
+ * CMD3D or CMD3DPR as sent, the HWRT data, the end-of-tile program read
+ * from the client's buffers at the reset, and the other command of its PR
+ * group while that is still in flight. The ICD logs each fragment submit
+ * with its fence seqno for the match.
  */
 static void pvr_laguna_dump_3d_reset(struct pvr_device *pvr_dev, struct pvr_context *ctx,
 				     u32 job_ref)
@@ -2130,12 +2179,13 @@ static void pvr_laguna_dump_3d_reset(struct pvr_device *pvr_dev, struct pvr_cont
 			 ctx->ctx_id, job_ref);
 		goto out;
 	}
-	pvr_laguna_dump_3d_job(drm_dev, ctx->ctx_id, job_ref, "guilty", cmd, info);
+	pvr_laguna_dump_3d_job(drm_dev, ctx->vm_ctx, ctx->ctx_id, job_ref, "guilty", cmd, info);
 
 	partner = info->partner_id;
 	if (partner && !info->partner_done &&
 	    pvr_queue_copy_job_cmd(ctx, partner, cmd, sizeof(*cmd), info))
-		pvr_laguna_dump_3d_job(drm_dev, ctx->ctx_id, partner, "partner", cmd, info);
+		pvr_laguna_dump_3d_job(drm_dev, ctx->vm_ctx, ctx->ctx_id, partner, "partner", cmd,
+				       info);
 
 out:
 	kfree(info);

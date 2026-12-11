@@ -65,6 +65,9 @@ struct pvr_gem_object *pvr_vm_find_gem_object(struct pvr_vm_context *vm_ctx,
 					      u64 *mapped_offset_out,
 					      u64 *mapped_size_out);
 
+int pvr_vm_peek_dwords(struct pvr_vm_context *vm_ctx, u64 device_addr, u32 *out,
+		       u32 count);
+
 /* A firmware-owned segment of a protected userspace buffer. The BO and
  * its unique GPU mapping stay live until the last firmware user is gone.
  */

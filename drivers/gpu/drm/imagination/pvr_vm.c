@@ -22,6 +22,7 @@
 #include <linux/container_of.h>
 #include <linux/err.h>
 #include <linux/errno.h>
+#include <linux/highmem.h>
 #include <linux/gfp_types.h>
 #include <linux/kref.h>
 #include <linux/mutex.h>
@@ -1524,6 +1525,60 @@ err_unlock:
 	mutex_unlock(&vm_ctx->lock);
 
 	return NULL;
+}
+
+/**
+ * pvr_vm_peek_dwords() - Copy dwords from the buffer mapped at a device address.
+ * @vm_ctx: Target VM context.
+ * @device_addr: Device-virtual address of the first dword (4-byte aligned).
+ * @out: Destination.
+ * @count: Number of dwords wanted.
+ *
+ * For the reset dumps only. The VM lock is only tried, never waited for, so
+ * a dump cannot block behind a VM bind. The pages of a mapped shmem buffer
+ * stay pinned while the mapping exists, which the held lock guarantees.
+ * Imported buffers are not read. The copy stops at the end of the mapping.
+ *
+ * Return: the number of dwords copied, -EBUSY when the VM lock is taken,
+ * -ENOENT when nothing is mapped there, -EOPNOTSUPP for an imported or
+ * unpinned buffer, -EINVAL for an unaligned address.
+ */
+int pvr_vm_peek_dwords(struct pvr_vm_context *vm_ctx, u64 device_addr, u32 *out,
+		       u32 count)
+{
+	struct drm_gem_shmem_object *shmem;
+	struct drm_gpuva *va;
+	u64 offset, end;
+	int n = 0;
+
+	if (device_addr & 3)
+		return -EINVAL;
+	if (!mutex_trylock(&vm_ctx->lock))
+		return -EBUSY;
+
+	va = drm_gpuva_find_first(&vm_ctx->gpuvm_mgr, device_addr, 4);
+	if (!va || !va->gem.obj) {
+		n = -ENOENT;
+		goto out_unlock;
+	}
+	shmem = to_drm_gem_shmem_obj(va->gem.obj);
+	if (drm_gem_is_imported(va->gem.obj) || !shmem->pages) {
+		n = -EOPNOTSUPP;
+		goto out_unlock;
+	}
+
+	offset = va->gem.offset + (device_addr - va->va.addr);
+	end = min_t(u64, va->gem.offset + va->va.range, va->gem.obj->size);
+	for (; n < count && offset + 4 <= end; n++, offset += 4) {
+		u32 *map = kmap_local_page(shmem->pages[offset >> PAGE_SHIFT]);
+
+		out[n] = map[offset_in_page(offset) / 4];
+		kunmap_local(map);
+	}
+
+out_unlock:
+	mutex_unlock(&vm_ctx->lock);
+	return n;
 }
 
 /* On this driver the GEM reservation protects the GPUVA lists across VMs.
