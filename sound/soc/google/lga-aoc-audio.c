@@ -92,6 +92,13 @@
 #define LGA_AOC_CMD_IN_MIC_SET_PARAMS2	359
 
 /* AoC audio output sink identifiers */
+/*
+ * Stream volume sent with OUT_SET_PARAM. The vendor AoC driver always
+ * sends 1000 for PCM playback (chip->volume, never changed), so 1000 is
+ * full scale. The AoC's curve below that is not documented.
+ */
+#define LGA_AOC_PB_VOL_MAX		1000
+
 /* AoC output sinks (gs201 SINK_ID); sink 1 is unused on Laguna */
 #define LGA_AOC_SINK_SPEAKER		0
 #define LGA_AOC_SINK_BT			2
@@ -1431,7 +1438,7 @@ static int lga_aoc_pb_vol_put(struct snd_kcontrol *kcontrol,
 	bool apply;
 	u8 sink;
 
-	if (val < 0 || val > 100)
+	if (val < 0 || val > LGA_AOC_PB_VOL_MAX)
 		return -EINVAL;
 
 	mutex_lock(&audio->mixer_lock);
@@ -1510,7 +1517,7 @@ static const struct snd_kcontrol_new lga_aoc_controls[] = {
 		     lga_aoc_cap_src_get, lga_aoc_cap_src_put),
 	SOC_SINGLE_BOOL_EXT("Playback Switch", 0,
 			    lga_aoc_pb_switch_get, lga_aoc_pb_switch_put),
-	SOC_SINGLE_EXT("Playback Volume", 0, 0, 100, 0,
+	SOC_SINGLE_EXT("Playback Volume", 0, 0, LGA_AOC_PB_VOL_MAX, 0,
 		       lga_aoc_pb_vol_get, lga_aoc_pb_vol_put),
 	SOC_SINGLE_EXT("Mic Mask", 0, 0, GENMASK(LGA_AOC_PDM_MAX_MICS - 1, 0),
 		       0, lga_aoc_mic_mask_get, lga_aoc_mic_mask_put),
@@ -1832,11 +1839,11 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 	mutex_init(&audio->mixer_lock);
 	atomic_set(&audio->cmd_seq, 0);
 
-	/* Default mixer policy: Speaker route, Internal Mic, unmuted, 80% */
+	/* Default mixer policy: Speaker route, Internal Mic, unmuted, full scale */
 	audio->pb_route = LGA_AOC_SINK_SPEAKER;
 	audio->cap_src = 0;
 	audio->pb_unmuted = true;
-	audio->pb_volume = 80;
+	audio->pb_volume = LGA_AOC_PB_VOL_MAX;
 	audio->mic_mask = GENMASK(LGA_AOC_PDM_MAX_MICS - 1, 0);
 
 	audio->pb.audio = audio;
