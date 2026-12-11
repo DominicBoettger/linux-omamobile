@@ -253,7 +253,8 @@ static int google_wdt_watchdog_op_set_timeout(struct watchdog_device *wdd,
 static const struct watchdog_info google_wdt_watchdog_info = {
 	.identity = "Google Watchdog",
 	.options = WDIOF_MAGICCLOSE | // To support "echo V > /dev/watchdog"
-		   WDIOF_SETTIMEOUT,
+		   WDIOF_SETTIMEOUT |
+		   WDIOF_KEEPALIVEPING,
 };
 
 static struct watchdog_ops google_wdt_watchdog_ops = {
