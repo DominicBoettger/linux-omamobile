@@ -2054,9 +2054,6 @@ static void pvr_laguna_dump_cmd_words(struct drm_device *drm_dev, const char *dm
 	}
 }
 
-/* Print one CMD3D or CMD3DPR: job state, HWRT data, decoded fields, every
- * PBE emit and the raw words.
- */
 /* Print @count dwords of client memory at @va (at most 32), 8 to a line. */
 static void pvr_laguna_dump_client_words(struct drm_device *drm_dev, struct pvr_vm_context *vm,
 					 u32 ctx_id, u32 job_id, const char *what, u64 va,
@@ -2103,6 +2100,9 @@ static void pvr_laguna_dump_3d_eot(struct drm_device *drm_dev, struct pvr_vm_con
 					     ((u64)(doutu_src0 & 0x3fffffff) << 2), 32);
 }
 
+/* Print one CMD3D or CMD3DPR: job state, HWRT data, decoded fields, every
+ * PBE emit and the raw words.
+ */
 static void pvr_laguna_dump_3d_job(struct drm_device *drm_dev, struct pvr_vm_context *vm,
 				   u32 ctx_id, u32 job_id,
 				   const char *role, const struct pvr_laguna_cmd_3d *c,
