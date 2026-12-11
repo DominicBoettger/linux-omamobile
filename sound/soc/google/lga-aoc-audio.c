@@ -794,10 +794,12 @@ static void lga_aoc_capture_health(struct lga_aoc_audio *audio)
 
 	ret = lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_GET_PARAM,
 				&get_cmd, sizeof(get_cmd), &rsp, sizeof(rsp));
+	if (!debug_cmd)
+		return;
 	if (ret < 0)
-		dev_dbg(audio->dev, "mic health read failed: %d\n", ret);
+		dev_info(audio->dev, "mic health read failed: %d\n", ret);
 	else
-		dev_dbg(audio->dev, "mic health %#x\n", le32_to_cpu(rsp.val));
+		dev_info(audio->dev, "mic health %#x\n", le32_to_cpu(rsp.val));
 }
 
 static void lga_aoc_capture_teardown(struct lga_aoc_stream *st)
@@ -1394,6 +1396,12 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 			/* IN_AP_START was sent by prepare. */
 			if (!st->active_in_aoc)
 				return -EINVAL;
+			/* The AoC kept writing during a pause or suspend. */
+			if (cmd != SNDRV_PCM_TRIGGER_START) {
+				ret = lga_aoc_capture_flush(st);
+				if (ret < 0)
+					return ret;
+			}
 			if (st->cap_builtin_mic) {
 				ret = lga_aoc_audio_cmd(audio, true,
 							LGA_AOC_CMD_IN_MIC_START_DATA,
