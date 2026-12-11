@@ -128,6 +128,11 @@ struct cs35l43_private {
 	bool write_seq_initialized;
 	unsigned int max_spi_freq;
 	struct gpio_desc *reset_gpio;
+	struct mutex amp_lock; /* Serializes DAPM requests and clock work */
+	struct delayed_work clock_work;
+	bool amp_requested;
+	bool clock_ready;
+	bool amp_powered;
 	struct mutex hb_lock;
 	struct workqueue_struct *mbox_wq;
 	struct work_struct mbox_work;
