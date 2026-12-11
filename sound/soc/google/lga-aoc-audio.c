@@ -66,6 +66,7 @@
 #define LGA_AOC_AUDIO_TX_TIMEOUT_MS	500
 #define LGA_AOC_AUDIO_PUMP_POLL_MS	20
 #define LGA_AOC_AUDIO_PUMP_CHUNK_MAX	4096U
+#define LGA_AOC_CAPTURE_FLUSH_LIMIT	64
 #define LGA_AOC_AUDIO_PCM_BUF_MAX	(128 * 1024)
 #define LGA_AOC_AUDIO_RSP_MAX		1024
 #define LGA_AOC_AUDIO_DRAIN_LIMIT	16
@@ -89,6 +90,8 @@
 #define LGA_AOC_CMD_IN_AP_STOP		209
 #define LGA_AOC_CMD_IN_MIC_SET_PARAMS	224
 #define LGA_AOC_CMD_IN_MIC_START_DATA	293
+#define LGA_AOC_CMD_IN_SET_PARAM	233
+#define LGA_AOC_CMD_IN_GET_PARAM	235
 #define LGA_AOC_CMD_IN_MIC_SET_PARAMS2	359
 
 /* AoC audio output sink identifiers */
@@ -126,6 +129,12 @@
 #define LGA_AOC_PDM_SLOTS		4
 #define LGA_AOC_PDM_SLOT_UNUSED		0xff
 #define LGA_AOC_MIC_PROC_RAW		0
+
+/* Capture parameters, as the vendor driver sends them for audio_capture0 */
+#define LGA_AOC_UC_AUDIO_RECORD		8	/* IN_MIC_SET_PARAMS2 channel */
+#define LGA_AOC_IN_BLOCK_MIC		139
+#define LGA_AOC_IN_KEY_PDM_LIST		0	/* val: the 4 interleaving bytes */
+#define LGA_AOC_IN_KEY_MIC_HEALTH	16	/* read at each stop, diagnosis */
 
 /* AoC channel metadata format encodings */
 #define LGA_AOC_FMT_FIXED_POINT		1
@@ -284,6 +293,15 @@ struct lga_aoc_cmd_in_mic_params2 {
 	__le32 period_size;
 } __packed;
 
+/* IN_SET_PARAM 233 and IN_GET_PARAM 235: the layout of OUT_SET_PARAM 209 */
+struct lga_aoc_cmd_in_param {
+	struct lga_aoc_audio_hdr hdr;
+	u8 block;
+	u8 component;
+	__le32 key;
+	__le32 val;
+} __packed;
+
 struct lga_aoc_stream {
 	struct lga_aoc_audio *audio;
 	struct snd_pcm_substream *substream;
@@ -299,6 +317,7 @@ struct lga_aoc_stream {
 	bool available;
 	bool configured;
 	bool active_in_aoc;
+	bool cap_builtin_mic;
 	u8 ep_idx;
 	u8 bound_sink;
 	u8 powered_mics;
@@ -752,6 +771,24 @@ static void lga_aoc_playback_teardown(struct lga_aoc_stream *st)
 	}
 }
 
+static void lga_aoc_capture_health(struct lga_aoc_audio *audio)
+{
+	struct lga_aoc_cmd_in_param get_cmd = {
+		.block = LGA_AOC_IN_BLOCK_MIC,
+		.component = 0,
+		.key = cpu_to_le32(LGA_AOC_IN_KEY_MIC_HEALTH),
+	};
+	struct lga_aoc_cmd_in_param rsp = { };
+	int ret;
+
+	ret = lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_GET_PARAM,
+				&get_cmd, sizeof(get_cmd), &rsp, sizeof(rsp));
+	if (ret < 0)
+		dev_dbg(audio->dev, "mic health read failed: %d\n", ret);
+	else
+		dev_dbg(audio->dev, "mic health %#x\n", le32_to_cpu(rsp.val));
+}
+
 static void lga_aoc_capture_teardown(struct lga_aoc_stream *st)
 {
 	struct lga_aoc_audio *audio = st->audio;
@@ -871,6 +908,7 @@ static int lga_aoc_capture_setup(struct lga_aoc_stream *st,
 {
 	struct lga_aoc_audio *audio = st->audio;
 	struct lga_aoc_cmd_in_mic_params params_cmd = { };
+	struct lga_aoc_cmd_in_ap_start start_cmd = { };
 	u8 sr_code, bits_code, cap_src, mic_mask;
 	u8 i, slot = 0;
 	int ret;
@@ -911,35 +949,73 @@ static int lga_aoc_capture_setup(struct lga_aoc_stream *st,
 	params_cmd.sample_rate = sr_code;
 	params_cmd.mic_process_index = LGA_AOC_MIC_PROC_RAW;
 
+	/*
+	 * The vendor driver's prepare: IN_MIC_SET_PARAMS 224, then
+	 * IN_MIC_SET_PARAMS2 359 on channel UC_AUDIO_RECORD, then the PDM
+	 * list (IN_SET_PARAM 233, the same interleaving bytes as 224), then
+	 * IN_AP_START 208, then the uplink ring is flushed. The trigger only
+	 * sends IN_MIC_START_DATA 293; IN_AP_STOP 209 follows at close.
+	 */
 	ret = lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_MIC_SET_PARAMS,
 				&params_cmd, sizeof(params_cmd), NULL, 0);
-	if (ret < 0) {
-		if (st->powered_mics) {
-			lga_aoc_set_mic_power(audio, st->powered_mics, false);
-			st->powered_mics = 0;
-		}
-		return ret;
-	}
+	if (ret < 0)
+		goto err_mics;
 
 	if (ep_setup2) {
 		struct lga_aoc_cmd_in_mic_params2 p2_cmd = {
-			.channel = 0,
+			.channel = LGA_AOC_UC_AUDIO_RECORD,
 			.buffer_size = cpu_to_le32(snd_pcm_lib_buffer_bytes(st->substream)),
 			.period_size = cpu_to_le32(snd_pcm_lib_period_bytes(st->substream)),
 		};
-		int rc2;
 
-		rc2 = lga_aoc_audio_cmd(audio, true,
+		ret = lga_aoc_audio_cmd(audio, true,
 					LGA_AOC_CMD_IN_MIC_SET_PARAMS2,
 					&p2_cmd, sizeof(p2_cmd), NULL, 0);
-		if (rc2 < 0)
-			dev_info(audio->dev,
-				 "optional IN_MIC_SET_PARAMS2 returned %d; continuing\n",
-				 rc2);
+		if (ret < 0)
+			goto err_mics;
+	}
+
+	if (cap_src == 0) {
+		struct lga_aoc_cmd_in_param list_cmd = {
+			.block = LGA_AOC_IN_BLOCK_MIC,
+			.component = 0,
+			.key = cpu_to_le32(LGA_AOC_IN_KEY_PDM_LIST),
+		};
+
+		static_assert(sizeof(list_cmd.val) ==
+			      sizeof(params_cmd.interleaving));
+		memcpy(&list_cmd.val, params_cmd.interleaving,
+		       sizeof(list_cmd.val));
+		ret = lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_SET_PARAM,
+					&list_cmd, sizeof(list_cmd), NULL, 0);
+		if (ret < 0)
+			goto err_mics;
+	}
+
+	start_cmd.mic_input_source = lga_aoc_cap_src_to_fw(cap_src);
+	ret = lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_AP_START,
+				&start_cmd, sizeof(start_cmd), NULL, 0);
+	if (ret < 0)
+		goto err_mics;
+	st->active_in_aoc = true;
+	st->cap_builtin_mic = cap_src == 0;
+
+	/* Drop what the uplink ring holds from before this start. */
+	for (i = 0; i < LGA_AOC_CAPTURE_FLUSH_LIMIT; i++) {
+		if (lga_aoc_ipc_read(audio->aoc_dev, st->svc.index, st->scratch,
+				     LGA_AOC_AUDIO_PUMP_CHUNK_MAX) <= 0)
+			break;
 	}
 
 	st->configured = true;
 	return 0;
+
+err_mics:
+	if (st->powered_mics) {
+		lga_aoc_set_mic_power(audio, st->powered_mics, false);
+		st->powered_mics = 0;
+	}
+	return ret;
 }
 
 static int lga_aoc_playback_pump(void *data)
@@ -1193,10 +1269,12 @@ static int lga_aoc_pcm_hw_free(struct snd_soc_component *component,
 	wake_up(&st->pump_wq);
 	wait_event(st->idle_wq, !atomic_read_acquire(&st->in_pump));
 
+	/*
+	 * Capture keeps its AoC state until close or the next prepare, as
+	 * in the vendor driver (IN_AP_STOP at close).
+	 */
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		lga_aoc_playback_teardown(st);
-	else
-		lga_aoc_capture_teardown(st);
 
 	return 0;
 }
@@ -1246,33 +1324,26 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 						LGA_AOC_CMD_OUT_SOURCE,
 						&src_cmd, sizeof(src_cmd),
 						NULL, 0);
+			if (ret < 0)
+				return ret;
+			st->active_in_aoc = true;
 		} else {
-			struct lga_aoc_cmd_in_ap_start start_cmd = { };
-			u8 cap_src;
+			struct lga_aoc_audio_hdr data_cmd = { };
 
-			mutex_lock(&audio->mixer_lock);
-			cap_src = audio->cap_src;
-			mutex_unlock(&audio->mixer_lock);
-
-			start_cmd.mic_input_source = lga_aoc_cap_src_to_fw(cap_src);
-			ret = lga_aoc_audio_cmd(audio, true,
-						LGA_AOC_CMD_IN_AP_START,
-						&start_cmd, sizeof(start_cmd),
-						NULL, 0);
-			if (!ret && cap_src == 0) {
-				struct lga_aoc_audio_hdr data_cmd = { };
-
+			/* IN_AP_START was sent by prepare. */
+			if (!st->active_in_aoc)
+				return -EINVAL;
+			if (st->cap_builtin_mic) {
 				ret = lga_aoc_audio_cmd(audio, true,
 							LGA_AOC_CMD_IN_MIC_START_DATA,
 							&data_cmd,
 							sizeof(data_cmd),
 							NULL, 0);
+				if (ret < 0)
+					return ret;
 			}
 		}
-		if (ret < 0)
-			return ret;
 
-		st->active_in_aoc = true;
 		atomic_set(&st->running, 1);
 		wake_up(&st->pump_wq);
 		return 0;
@@ -1285,9 +1356,9 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 		 * dai_link.nonatomic = true, trigger() holds the PCM stream
 		 * mutex which snd_pcm_period_elapsed() also acquires.
 		 */
-		atomic_set(&st->running, 0);
-		if (st->active_in_aoc) {
-			if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+			atomic_set(&st->running, 0);
+			if (st->active_in_aoc) {
 				struct lga_aoc_cmd_out_source src_cmd = {
 					.source = st->ep_idx,
 					.on = 0,
@@ -1297,16 +1368,19 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 						  LGA_AOC_CMD_OUT_SOURCE,
 						  &src_cmd, sizeof(src_cmd),
 						  NULL, 0);
-			} else {
-				struct lga_aoc_audio_hdr stop_cmd = { };
-
-				lga_aoc_audio_cmd(audio, true,
-						  LGA_AOC_CMD_IN_AP_STOP,
-						  &stop_cmd, sizeof(stop_cmd),
-						  NULL, 0);
+				st->active_in_aoc = false;
 			}
-			st->active_in_aoc = false;
+			return 0;
 		}
+
+		/*
+		 * Capture: the vendor driver sends no stop command here (its
+		 * IN_AP_STOP comes at close); it reads the microphones'
+		 * health parameter after each running built-in mic stream,
+		 * for diagnosis only.
+		 */
+		if (atomic_xchg(&st->running, 0) && st->cap_builtin_mic)
+			lga_aoc_capture_health(audio);
 		return 0;
 
 	default:
