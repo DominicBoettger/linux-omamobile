@@ -302,6 +302,16 @@ struct lga_aoc_cmd_in_param {
 	__le32 val;
 } __packed;
 
+struct lga_aoc_cap_cfg {
+	unsigned int rate;
+	unsigned int channels;
+	snd_pcm_format_t format;
+	size_t buffer_bytes;
+	size_t period_bytes;
+	u8 cap_src;
+	u8 mic_mask;
+};
+
 struct lga_aoc_stream {
 	struct lga_aoc_audio *audio;
 	struct snd_pcm_substream *substream;
@@ -318,6 +328,7 @@ struct lga_aoc_stream {
 	bool configured;
 	bool active_in_aoc;
 	bool cap_builtin_mic;
+	struct lga_aoc_cap_cfg cap_cfg;	/* what the AoC capture runs with */
 	u8 ep_idx;
 	u8 bound_sink;
 	u8 powered_mics;
@@ -903,6 +914,46 @@ static int lga_aoc_playback_setup(struct lga_aoc_stream *st,
 	return 0;
 }
 
+static void lga_aoc_capture_cfg(struct lga_aoc_stream *st,
+				struct snd_pcm_runtime *runtime,
+				struct lga_aoc_cap_cfg *cfg)
+{
+	struct lga_aoc_audio *audio = st->audio;
+
+	memset(cfg, 0, sizeof(*cfg));
+	cfg->rate = runtime->rate;
+	cfg->channels = runtime->channels;
+	cfg->format = runtime->format;
+	cfg->buffer_bytes = snd_pcm_lib_buffer_bytes(st->substream);
+	cfg->period_bytes = snd_pcm_lib_period_bytes(st->substream);
+	mutex_lock(&audio->mixer_lock);
+	cfg->cap_src = audio->cap_src;
+	cfg->mic_mask = audio->mic_mask;
+	mutex_unlock(&audio->mixer_lock);
+}
+
+/* Drop what the uplink ring holds from before this start. */
+static int lga_aoc_capture_flush(struct lga_aoc_stream *st)
+{
+	struct lga_aoc_audio *audio = st->audio;
+	ssize_t nread;
+	int i;
+
+	for (i = 0; i < LGA_AOC_CAPTURE_FLUSH_LIMIT; i++) {
+		nread = lga_aoc_ipc_read(audio->aoc_dev, st->svc.index,
+					 st->scratch,
+					 LGA_AOC_AUDIO_PUMP_CHUNK_MAX);
+		if (nread == -EAGAIN || !nread)	/* empty */
+			break;
+		if (nread < 0) {
+			dev_warn(audio->dev, "uplink flush failed: %zd\n",
+				 nread);
+			return nread;
+		}
+	}
+	return 0;
+}
+
 static int lga_aoc_capture_setup(struct lga_aoc_stream *st,
 				 struct snd_pcm_runtime *runtime)
 {
@@ -999,16 +1050,12 @@ static int lga_aoc_capture_setup(struct lga_aoc_stream *st,
 		goto err_mics;
 	st->active_in_aoc = true;
 	st->cap_builtin_mic = cap_src == 0;
-
-	/* Drop what the uplink ring holds from before this start. */
-	for (i = 0; i < LGA_AOC_CAPTURE_FLUSH_LIMIT; i++) {
-		if (lga_aoc_ipc_read(audio->aoc_dev, st->svc.index, st->scratch,
-				     LGA_AOC_AUDIO_PUMP_CHUNK_MAX) <= 0)
-			break;
-	}
-
+	lga_aoc_capture_cfg(st, runtime, &st->cap_cfg);
+	st->cap_cfg.cap_src = cap_src;
+	st->cap_cfg.mic_mask = mic_mask;
 	st->configured = true;
-	return 0;
+
+	return lga_aoc_capture_flush(st);
 
 err_mics:
 	if (st->powered_mics) {
@@ -1297,6 +1344,20 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		lga_aoc_playback_teardown(st);
 		return lga_aoc_playback_setup(st, substream->runtime);
+	}
+
+	/*
+	 * A second prepare with the capture already started in the AoC only
+	 * flushes the uplink ring, as the vendor driver does. A changed
+	 * configuration restarts it (IN_AP_STOP, then the full sequence);
+	 * the vendor driver has no such case.
+	 */
+	if (st->active_in_aoc) {
+		struct lga_aoc_cap_cfg cfg;
+
+		lga_aoc_capture_cfg(st, substream->runtime, &cfg);
+		if (!memcmp(&cfg, &st->cap_cfg, sizeof(cfg)))
+			return lga_aoc_capture_flush(st);
 	}
 
 	lga_aoc_capture_teardown(st);
