@@ -143,10 +143,19 @@
 #define LGA_AOC_SR_96K			6
 #define LGA_AOC_SR_192K			7
 
-static char *playback_service = "audio_playback0";
+/*
+ * Media playback goes through audio_playback1, entry point 1, as in the
+ * vendor driver: its device tree links audio_playback0 to fe_ep1_rx (the
+ * MMAP front end, AOC_MMAP_PLAYBACK_SERVICE) and audio_playback1 to
+ * fe_ep2_rx (a normal stream), and its media path is "TDM_0_RX Mixer EP2".
+ * The AoC takes entry point 0's samples at the stream's rate but routes
+ * nothing from it to TDM0; entry point 1 reaches the speaker amplifier.
+ * The parameter stays for diagnosis only.
+ */
+static char *playback_service = "audio_playback1";
 module_param(playback_service, charp, 0444);
 MODULE_PARM_DESC(playback_service,
-		 "AoC playback IPC ring service name (default audio_playback0)");
+		 "AoC playback IPC ring service name (default audio_playback1, the media entry point; for diagnosis only)");
 
 static char *capture_service = "audio_capture0";
 module_param(capture_service, charp, 0444);
