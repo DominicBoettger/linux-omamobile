@@ -316,7 +316,15 @@ struct pvr_laguna_zls {
  * its 1x size and pitch, and ImageGetSubresourceInfo reserves
  * samples * bpp * width * height per layer, so the samples are part of
  * the layer stride only.
+ *
+ * Stock lays out every optimal depth/stencil image twiddled: word 0 bit 22
+ * set, each axis padded to a power of two with its exact log2 in bits
+ * 24..28 and 29..33, word 2 (the linear pitch) zero, and the samples of a
+ * pixel interleaved in its texel, so the layer stride covers the padded
+ * plane times samples * bpp. Test build: that form is taken as well.
  */
+#define PVR_LAGUNA_ZLS_WORD0_TWIDDLED	BIT_ULL(22)
+
 static int
 pvr_laguna_validate_zls(struct pvr_device *pvr_dev, const struct rogue_fwif_cmd_frag *cmd,
 			const u64 words[3], u32 screen_max, u32 aa_mode,
@@ -328,7 +336,9 @@ pvr_laguna_validate_zls(struct pvr_device *pvr_dev, const struct rogue_fwif_cmd_
 	u32 stride = cmd->zls_stride;
 	u32 xmin = words[1] >> 48, xmax = (words[1] >> 32) & U16_MAX;
 	u32 ymin = (words[1] >> 16) & U16_MAX, ymax = words[1] & U16_MAX;
-	u32 pixels = ((words[2] >> 32) & U16_MAX) + 1;
+	bool twiddled = words[0] & PVR_LAGUNA_ZLS_WORD0_TWIDDLED;
+	u32 width_log = (words[0] >> 24) & 31;
+	u32 pixels = twiddled ? 0 : ((words[2] >> 32) & U16_MAX) + 1;
 	u32 height_log = (words[0] >> 29) & 31;
 	u32 bytes_px, depth_max;
 
@@ -390,8 +400,20 @@ pvr_laguna_validate_zls(struct pvr_device *pvr_dev, const struct rogue_fwif_cmd_
 	    base > ROGUE_GENERAL_HEAP_BASE + ROGUE_GENERAL_HEAP_SIZE - stride)
 		return -EINVAL;
 
+	if (twiddled) {
+		/* Both axes padded to a power of two; no pitch. */
+		if ((words[0] & ~(GENMASK_ULL(33, 24) | PVR_LAGUNA_ZLS_WORD0_TWIDDLED)) ||
+		    words[2] || width_log > 15 || height_log > 15 ||
+		    xmin > xmax || ymin > ymax || xmax > (screen_max & U16_MAX) ||
+		    ymax > (screen_max >> 16) || xmax >= (1U << width_log) ||
+		    ymax >= (1U << height_log) ||
+		    ((u64)bytes_px << (width_log + height_log + aa_mode)) > stride)
+			return -EINVAL;
+		return 0;
+	}
+
 	if ((words[0] & ~GENMASK_ULL(33, 24)) || (words[2] & ~GENMASK_ULL(47, 32)) ||
-	    ((words[0] >> 24) & 31) != ilog2(pixels) ||
+	    width_log != ilog2(pixels) ||
 	    xmin > xmax || ymin > ymax || xmax > (screen_max & U16_MAX) ||
 	    ymax > (screen_max >> 16) || xmax >= pixels || ilog2(ymax + 1) > height_log ||
 	    ((u64)pixels * bytes_px * max_t(u64, 1ULL << height_log, ymax + 1) << aa_mode) > stride)
