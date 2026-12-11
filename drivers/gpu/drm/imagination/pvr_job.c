@@ -23,6 +23,7 @@
 #include <drm/drm_exec.h>
 #include <drm/drm_gem.h>
 #include <linux/bitfield.h>
+#include <linux/sched.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
 #include <uapi/drm/pvr_drm.h>
@@ -315,7 +316,17 @@ struct pvr_laguna_zls {
  * These words have no sample factor: a multisampled image keeps its 1x
  * size and pitch, and a layer holds samples * bpp * width * height
  * bytes, so the samples are part of the layer stride only.
+ *
+ * The ZLS stores a linear plane with its row pitch rounded up to 8
+ * pixels, whatever word 2 says (r7diag-7: a 611-pixel plane programmed
+ * with a 612-pixel pitch was stored at 616, 0x30b0 bytes past its end
+ * into the next allocation). With every depth/stencil pitch aligned to 8
+ * pixels, for every format and sample count, the programmed pitch is the
+ * stored one. Take only such a pitch; then the stride check below
+ * covers what the store writes. A refusal is logged (rate limited), as
+ * the client would otherwise only see -EINVAL from the submit.
  */
+#define PVR_LAGUNA_ZLS_PITCH_ALIGN	8
 static int
 pvr_laguna_validate_zls(struct pvr_device *pvr_dev, const struct rogue_fwif_cmd_frag *cmd,
 			const u64 words[3], u32 screen_max, u32 aa_mode,
@@ -388,6 +399,13 @@ pvr_laguna_validate_zls(struct pvr_device *pvr_dev, const struct rogue_fwif_cmd_
 	    base < ROGUE_GENERAL_HEAP_BASE ||
 	    base > ROGUE_GENERAL_HEAP_BASE + ROGUE_GENERAL_HEAP_SIZE - stride)
 		return -EINVAL;
+
+	if (!IS_ALIGNED(pixels, PVR_LAGUNA_ZLS_PITCH_ALIGN)) {
+		dev_warn_ratelimited(from_pvr_device(pvr_dev)->dev,
+				     "Laguna ZLS refused: linear pitch %u px not a multiple of %u (comm=%s)\n",
+				     pixels, PVR_LAGUNA_ZLS_PITCH_ALIGN, current->comm);
+		return -EINVAL;
+	}
 
 	if ((words[0] & ~GENMASK_ULL(33, 24)) || (words[2] & ~GENMASK_ULL(47, 32)) ||
 	    ((words[0] >> 24) & 31) != ilog2(pixels) ||
