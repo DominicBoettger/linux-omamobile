@@ -45,6 +45,7 @@
 #include "wm_adsp.h"
 #include "cs35l43.h"
 #include <sound/cs35l43.h>
+#include <sound/cs35l43-amp.h>
 
 #define DRV_NAME "cs35l43"
 
@@ -1111,6 +1112,12 @@ static int cs35l43_dsp_preload_ev(struct snd_soc_dapm_widget *w,
 	struct cs35l43_private *cs35l43 =
 		snd_soc_component_get_drvdata(component);
 
+	/* DAPM paths other than the preload switch can reach this supply. */
+	if (SND_SOC_DAPM_EVENT_ON(event))
+		return -EPERM;
+	if (!cs35l43->dsp.cs_dsp.booted)
+		return 0;
+
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
 		if (cs35l43->dsp.cs_dsp.booted)
@@ -1682,56 +1689,128 @@ static int cs35l43_hibernate_dapm(struct snd_soc_dapm_widget *w,
 	return ret;
 }
 
-static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
-		struct snd_kcontrol *kcontrol, int event)
+/*
+ * Keep the DAPM graph intact. A powered path requests output, but only
+ * the AoC front end knows when OUT_SOURCE has succeeded. Neither the FE
+ * trigger nor the worker may take the DAPM or PCM stream lock here.
+ */
+static int cs35l43_amp_off(struct cs35l43_private *cs35l43)
 {
-	struct snd_soc_component *component =
-				snd_soc_dapm_to_component(w->dapm);
-	struct cs35l43_private *cs35l43 =
-				snd_soc_component_get_drvdata(component);
-	int ret = 0;
+	struct regmap *map = cs35l43->regmap;
+	unsigned int global;
+	int ret, err;
 
-	dev_dbg(cs35l43->dev, "%s\n", __func__);
+	lockdep_assert_held(&cs35l43->amp_lock);
+	if (!cs35l43->amp_powered)
+		return 0;
 
-	switch (event) {
-	case SND_SOC_DAPM_POST_PMU:
-		dev_info(cs35l43->dev, "%s PMU\n", __func__);
-		if (!cs35l43_within_cap(cs35l43))
-			return -EPERM;
-		if (cs35l43->dsp.cs_dsp.running)
-			cs35l43_apply_delta_tuning(cs35l43);
-		regmap_multi_reg_write_bypassed(cs35l43->regmap,
-					cs35l43_pup_patch,
-					ARRAY_SIZE(cs35l43_pup_patch));
-		regmap_write(cs35l43->regmap, CS35L43_GLOBAL_ENABLES, 1);
-		regmap_update_bits(cs35l43->regmap, CS35L43_BLOCK_ENABLES,
-				CS35L43_AMP_EN_MASK, CS35L43_AMP_EN_MASK);
-		if (cs35l43->limit_spi_clock)
-			cs35l43->limit_spi_clock(cs35l43, false);
+	dev_info(cs35l43->dev, "cs35l43_main_amp_event PMD\n");
+	if (cs35l43->limit_spi_clock)
+		cs35l43->limit_spi_clock(cs35l43, true);
 
-		cs35l43_log_status(cs35l43);
-		break;
-	case SND_SOC_DAPM_POST_PMD:
-		dev_info(cs35l43->dev, "%s PMD\n", __func__);
-		if (cs35l43->limit_spi_clock)
-			cs35l43->limit_spi_clock(cs35l43, true);
-		regmap_update_bits(cs35l43->regmap, CS35L43_BLOCK_ENABLES,
-				CS35L43_AMP_EN_MASK, 0);
-		regmap_multi_reg_write_bypassed(cs35l43->regmap,
-					cs35l43_pdn_patch,
-					ARRAY_SIZE(cs35l43_pdn_patch));
-		if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_STANDBY) {
-			usleep_range(1000, 1100);
-			regmap_write(cs35l43->regmap, CS35L43_GLOBAL_ENABLES, 0);
-		}
+	/* Complete the shutdown even if an earlier transfer failed. */
+	ret = regmap_write_bits(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0);
+	err = regmap_multi_reg_write_bypassed(map, cs35l43_pdn_patch,
+					      ARRAY_SIZE(cs35l43_pdn_patch));
+	ret = ret ?: err;
+	usleep_range(1000, 1100);
+	err = regmap_write(map, CS35L43_GLOBAL_ENABLES, 0);
+	ret = ret ?: err;
+	err = regmap_read_bypassed(map, CS35L43_GLOBAL_ENABLES, &global);
+	if (!err && global)
+		err = -EIO;
+	ret = ret ?: err;
+	if (ret)
+		dev_err(cs35l43->dev, "amplifier shutdown failed: %d\n", ret);
+	else
+		cs35l43->amp_powered = false;
 
-		break;
-	default:
-		dev_err(cs35l43->dev, "Invalid event = 0x%x\n", event);
-		ret = -EINVAL;
-	}
 	return ret;
 }
+
+static int cs35l43_amp_sync(struct cs35l43_private *cs35l43)
+{
+	struct regmap *map = cs35l43->regmap;
+	int ret;
+
+	lockdep_assert_held(&cs35l43->amp_lock);
+	if (!cs35l43->amp_requested || !cs35l43->clock_ready)
+		return cs35l43_amp_off(cs35l43);
+	if (cs35l43->amp_powered)
+		return 0;
+	if (!cs35l43_within_cap(cs35l43))
+		return -EPERM;
+
+	dev_info(cs35l43->dev, "cs35l43_main_amp_event PMU\n");
+	/* Even a failed transfer may have reached the part. */
+	cs35l43->amp_powered = true;
+	ret = regmap_multi_reg_write_bypassed(map, cs35l43_pup_patch,
+					      ARRAY_SIZE(cs35l43_pup_patch));
+	if (!ret)
+		ret = regmap_write(map, CS35L43_GLOBAL_ENABLES, 1);
+	if (!ret)
+		ret = regmap_update_bits(map, CS35L43_BLOCK_ENABLES,
+					 CS35L43_AMP_EN_MASK, CS35L43_AMP_EN_MASK);
+	if (ret) {
+		cs35l43_amp_off(cs35l43);
+		return ret;
+	}
+
+	if (cs35l43->limit_spi_clock)
+		cs35l43->limit_spi_clock(cs35l43, false);
+	cs35l43_log_status(cs35l43);
+	return 0;
+}
+
+static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
+				  struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
+
+	guard(mutex)(&cs35l43->amp_lock);
+	cs35l43->amp_requested = event == SND_SOC_DAPM_POST_PMU;
+	return cs35l43_amp_sync(cs35l43);
+}
+
+static void cs35l43_clock_work(struct work_struct *work)
+{
+	struct cs35l43_private *cs35l43 = container_of(to_delayed_work(work),
+						      struct cs35l43_private, clock_work);
+	int ret;
+
+	guard(mutex)(&cs35l43->amp_lock);
+	cs35l43->clock_ready = true;
+	ret = cs35l43_amp_sync(cs35l43);
+	if (ret)
+		dev_err(cs35l43->dev, "delayed amplifier enable failed: %d\n", ret);
+}
+
+/* The FE serializes clock edges. Never wait for work holding amp_lock. */
+int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running)
+{
+	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
+
+	if (!running)
+		cancel_delayed_work_sync(&cs35l43->clock_work);
+
+	guard(mutex)(&cs35l43->amp_lock);
+	if (!running) {
+		cs35l43->clock_ready = false;
+		return cs35l43_amp_off(cs35l43);
+	}
+	if (!cs35l43->component || cs35l43->amp_powered || cs35l43->clock_ready)
+		return -EBUSY;
+
+	/*
+	 * Match the measured Rango sequence. PLL lock requires GLOBAL_EN,
+	 * so the lock bit cannot establish BCLK presence before power-up.
+	 */
+	if (!schedule_delayed_work(&cs35l43->clock_work, msecs_to_jiffies(3000)))
+		return -EBUSY;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(cs35l43_set_tdm_clock);
 
 static const struct snd_soc_dapm_widget cs35l43_dapm_widgets[] = {
 
@@ -2641,7 +2720,13 @@ static int cs35l43_component_probe(struct snd_soc_component *component)
 
 static void cs35l43_component_remove(struct snd_soc_component *component)
 {
+	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
 
+	scoped_guard(mutex, &cs35l43->amp_lock) {
+		cs35l43->component = NULL;
+		cs35l43->amp_requested = false;
+	}
+	cs35l43_set_tdm_clock(component, false);
 }
 
 static const struct cs_dsp_region cs35l43_dsp1_regions[] = {
@@ -2898,6 +2983,8 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 	}
 
 	cs35l43->hibernate_state = CS35L43_HIBERNATE_NOT_LOADED;
+	mutex_init(&cs35l43->amp_lock);
+	INIT_DELAYED_WORK(&cs35l43->clock_work, cs35l43_clock_work);
 	mutex_init(&cs35l43->hb_lock);
 	mutex_init(&cs35l43->err_lock);
 
@@ -2977,8 +3064,8 @@ int cs35l43_remove(struct cs35l43_private *cs35l43)
 {
 	pm_runtime_get_sync(cs35l43->dev);
 	pm_runtime_disable(cs35l43->dev);
-	regulator_bulk_disable(cs35l43->num_supplies, cs35l43->supplies);
 	snd_soc_unregister_component(cs35l43->dev);
+	regulator_bulk_disable(cs35l43->num_supplies, cs35l43->supplies);
 	wm_adsp2_remove(&cs35l43->dsp);
 	pm_runtime_put_noidle(cs35l43->dev);
 	mutex_destroy(&cs35l43->hb_lock);

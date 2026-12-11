@@ -26,6 +26,7 @@
 
 #include <sound/control.h>
 #include <sound/core.h>
+#include <sound/cs35l43-amp.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -182,6 +183,10 @@ static bool debug_cmd;
 module_param(debug_cmd, bool, 0644);
 MODULE_PARM_DESC(debug_cmd,
 		 "Log AoC audio control command exchanges (default false)");
+
+static bool amp_interlock = IS_REACHABLE(CONFIG_SND_SOC_CS35L43);
+module_param(amp_interlock, bool, 0444);
+MODULE_PARM_DESC(amp_interlock, "Require clock-gated CS35L43 output for TDM0");
 
 static bool tdm0_amps = true;
 module_param(tdm0_amps, bool, 0444);
@@ -365,6 +370,7 @@ struct lga_aoc_audio {
 
 	/* DPCM back ends, used when both amplifiers are available */
 	bool use_dpcm;
+	struct snd_soc_pcm_runtime *tdm0;
 	struct device_node *amp_np[LGA_AOC_AMP_NUM];
 	struct snd_soc_dai_link_component tdm0_cpu_dlc;
 	struct snd_soc_dai_link_component amp_dlc[LGA_AOC_AMP_NUM];
@@ -736,22 +742,63 @@ static int lga_aoc_set_mic_power(struct lga_aoc_audio *audio, u8 mic_mask,
 	return ret;
 }
 
-static void lga_aoc_playback_teardown(struct lga_aoc_stream *st)
+static int lga_aoc_amp_clock(struct lga_aoc_stream *st, bool running)
+{
+	struct lga_aoc_audio *audio = st->audio;
+	struct snd_soc_dai *dai;
+	int i, ret = 0;
+
+	if (!audio->use_dpcm || st->bound_sink != LGA_AOC_SINK_SPEAKER)
+		return 0;
+	if (!audio->tdm0)
+		return -ENODEV;
+
+	/* Always attempt both shutdowns, even if the first one fails. */
+	for_each_rtd_codec_dais(audio->tdm0, i, dai) {
+		int err = cs35l43_set_tdm_clock(dai->component, running);
+
+		if (err) {
+			dev_err(dai->dev, "TDM0 clock %s failed: %d\n",
+				running ? "start" : "stop", err);
+			ret = err;
+		}
+	}
+	return ret;
+}
+
+static int lga_aoc_playback_stop(struct lga_aoc_stream *st)
+{
+	struct lga_aoc_cmd_out_source cmd = { .source = st->ep_idx };
+	int ret;
+
+	if (!st->active_in_aoc)
+		return 0;
+
+	/*
+	 * Leave the source and binding intact on a shutdown error. A later
+	 * hw_free, close or prepare can then retry with BCLK still present.
+	 */
+	ret = lga_aoc_amp_clock(st, false);
+	if (ret)
+		return ret;
+
+	ret = lga_aoc_audio_cmd(st->audio, false, LGA_AOC_CMD_OUT_SOURCE,
+				&cmd, sizeof(cmd), NULL, 0);
+	if (!ret)
+		st->active_in_aoc = false;
+	return ret;
+}
+
+static int lga_aoc_playback_teardown(struct lga_aoc_stream *st)
 {
 	struct lga_aoc_audio *audio = st->audio;
 	u8 sink;
 	bool was_configured;
+	int ret;
 
-	if (st->active_in_aoc) {
-		struct lga_aoc_cmd_out_source src_cmd = {
-			.source = st->ep_idx,
-			.on = 0,
-		};
-
-		lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SOURCE,
-				  &src_cmd, sizeof(src_cmd), NULL, 0);
-		st->active_in_aoc = false;
-	}
+	ret = lga_aoc_playback_stop(st);
+	if (ret)
+		return ret;
 
 	mutex_lock(&audio->mixer_lock);
 	was_configured = st->configured;
@@ -761,7 +808,7 @@ static void lga_aoc_playback_teardown(struct lga_aoc_stream *st)
 	mutex_unlock(&audio->mixer_lock);
 
 	if (!was_configured)
-		return;
+		return 0;
 
 	if (sink < LGA_AOC_SINK_NONE) {
 		struct lga_aoc_cmd_out_bind2 bind_cmd = {
@@ -780,6 +827,7 @@ static void lga_aoc_playback_teardown(struct lga_aoc_stream *st)
 		lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SINK2,
 				  &sink_cmd, sizeof(sink_cmd), NULL, 0);
 	}
+	return 0;
 }
 
 static void lga_aoc_capture_health(struct lga_aoc_audio *audio)
@@ -1288,6 +1336,7 @@ static int lga_aoc_pcm_close(struct snd_soc_component *component,
 {
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(component);
 	struct lga_aoc_stream *st = lga_aoc_substream_to_stream(audio, substream);
+	int ret = 0;
 
 	atomic_set(&st->running, 0);
 	wake_up(&st->pump_wq);
@@ -1298,12 +1347,12 @@ static int lga_aoc_pcm_close(struct snd_soc_component *component,
 	}
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
-		lga_aoc_playback_teardown(st);
+		ret = lga_aoc_playback_teardown(st);
 	else
 		lga_aoc_capture_teardown(st);
 
 	st->substream = NULL;
-	return 0;
+	return ret;
 }
 
 static int lga_aoc_pcm_hw_free(struct snd_soc_component *component,
@@ -1323,7 +1372,7 @@ static int lga_aoc_pcm_hw_free(struct snd_soc_component *component,
 	 * in the vendor driver (IN_AP_STOP at close).
 	 */
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
-		lga_aoc_playback_teardown(st);
+		return lga_aoc_playback_teardown(st);
 
 	return 0;
 }
@@ -1344,7 +1393,10 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 	st->period_accum = 0;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		lga_aoc_playback_teardown(st);
+		int ret = lga_aoc_playback_teardown(st);
+
+		if (ret)
+			return ret;
 		return lga_aoc_playback_setup(st, substream->runtime);
 	}
 
@@ -1390,6 +1442,12 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 			if (ret < 0)
 				return ret;
 			st->active_in_aoc = true;
+			ret = lga_aoc_amp_clock(st, true);
+			if (ret) {
+				int err = lga_aoc_playback_stop(st);
+
+				return err ?: ret;
+			}
 		} else {
 			struct lga_aoc_audio_hdr data_cmd = { };
 
@@ -1427,19 +1485,7 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 		 */
 		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 			atomic_set(&st->running, 0);
-			if (st->active_in_aoc) {
-				struct lga_aoc_cmd_out_source src_cmd = {
-					.source = st->ep_idx,
-					.on = 0,
-				};
-
-				lga_aoc_audio_cmd(audio, false,
-						  LGA_AOC_CMD_OUT_SOURCE,
-						  &src_cmd, sizeof(src_cmd),
-						  NULL, 0);
-				st->active_in_aoc = false;
-			}
-			return 0;
+			return lga_aoc_playback_stop(st);
 		}
 
 		/*
@@ -1802,8 +1848,12 @@ static int lga_aoc_tdm0_be_fixup(struct snd_soc_pcm_runtime *rtd,
 
 static int lga_aoc_tdm0_init(struct snd_soc_pcm_runtime *rtd)
 {
+	struct lga_aoc_audio *audio = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *codec_dai;
 	int i, ret;
+
+	if (!amp_interlock || !IS_REACHABLE(CONFIG_SND_SOC_CS35L43))
+		return dev_err_probe(rtd->dev, -ENODEV, "TDM0 interlock unavailable\n");
 
 	/* Playback mask: each amplifier reads two of the four slots */
 	for_each_rtd_codec_dais(rtd, i, codec_dai) {
@@ -1816,7 +1866,16 @@ static int lga_aoc_tdm0_init(struct snd_soc_pcm_runtime *rtd)
 					     "TDM0: %s set_tdm_slot\n",
 					     codec_dai->name);
 	}
+	audio->tdm0 = rtd;
 	return 0;
+}
+
+static void lga_aoc_tdm0_exit(struct snd_soc_pcm_runtime *rtd)
+{
+	struct lga_aoc_audio *audio = snd_soc_card_get_drvdata(rtd->card);
+
+	lga_aoc_amp_clock(&audio->pb, false);
+	audio->tdm0 = NULL;
 }
 
 static int lga_aoc_tdm0_hw_params(struct snd_pcm_substream *substream,
@@ -1945,6 +2004,7 @@ static void lga_aoc_setup_dpcm(struct lga_aoc_audio *audio)
 				SND_SOC_DAIFMT_CBC_CFC;
 		link->be_hw_params_fixup = lga_aoc_tdm0_be_fixup;
 		link->init = lga_aoc_tdm0_init;
+		link->exit = lga_aoc_tdm0_exit;
 		link->ops = &lga_aoc_tdm0_ops;
 		link++;
 
