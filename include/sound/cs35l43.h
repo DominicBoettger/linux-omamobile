@@ -123,6 +123,8 @@ struct cs35l43_private {
 	int slot_width;
 	int delta_requested;
 	int delta_applied;
+	bool calibrated;
+	bool play_verified;
 	int low_pwr_mode;
 	bool first_event;
 	bool write_seq_initialized;

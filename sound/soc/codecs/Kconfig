@@ -823,6 +823,7 @@ config SND_SOC_CS35L41_LIB
 
 config SND_SOC_CS35L43
 	tristate
+	select CRYPTO_LIB_SHA256
 	select SND_SOC_WM_ADSP
 
 config SND_SOC_CS35L43_SPI

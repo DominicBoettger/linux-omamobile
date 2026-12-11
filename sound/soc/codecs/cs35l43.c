@@ -40,6 +40,9 @@
 #include <linux/spi/spi.h>
 #include <linux/err.h>
 #include <linux/firmware.h>
+#include <linux/hex.h>
+#include <linux/unaligned.h>
+#include <crypto/sha2.h>
 #include <linux/timekeeping.h>
 
 #include "wm_adsp.h"
@@ -192,44 +195,214 @@ static int cs35l43_delta_select_get(struct snd_kcontrol *kcontrol,
 	component = snd_kcontrol_chip(kcontrol);
 	cs35l43 = snd_soc_component_get_drvdata(component);
 
+	guard(mutex)(&cs35l43->hb_lock);
 	ucontrol->value.integer.value[0] = cs35l43->delta_applied;
 
 	return 0;
 }
 
-static int cs35l43_apply_delta_tuning(struct cs35l43_private *cs35l43)
+/*
+ * CP4A has a shared program but distinct speaker models. Keep the factory
+ * spelling (including upper-case R) and never fall back to the other side.
+ * The pinned program also fixes the XM layouts used below.
+ */
+struct cs35l43_image {
+	const char *name;
+	const char *sha256;
+};
+
+static const struct cs35l43_image cs35l43_program[] = {
+	{ "cs35l43-dsp1-spk-prot.wmfw",
+	  "8cc9da15eb630f1a957c40ce5b7f46fca472044d101e2024b4afe97cc95154de" },
+	{ "R-cs35l43-dsp1-spk-prot.wmfw",
+	  "8cc9da15eb630f1a957c40ce5b7f46fca472044d101e2024b4afe97cc95154de" },
+};
+
+static const struct cs35l43_image cs35l43_model[] = {
+	{ "cs35l43-dsp1-spk-prot.bin",
+	  "565f9604eb64c87c6749fe6537d8f40b784b1880d97f5dbb63250ba7a51870e6" },
+	{ "R-cs35l43-dsp1-spk-prot.bin",
+	  "13a799b6288e17ef6cbc54aabcb2db85d0d4c313a6868df1b770766587294856" },
+};
+
+static const struct cs35l43_image cs35l43_media[] = {
+	{ "cs35l43-delta-3-spk-prot.bin",
+	  "c0849977f835579dd2ee6ea74046d6e320043045e3dde96d4553cc31190d76f7" },
+	{ "cs35l43-delta-4-spk-prot.bin",
+	  "579f477fa8c3f652d0071f5249e2f6693859b955c2f70eed2dbd7d650e1172ae" },
+};
+
+static int cs35l43_request_image(struct device *dev, const struct cs35l43_image *image,
+				  const struct firmware **fw)
 {
-	/*
-	 * Delta tuning loads a second coefficient file (CS35L43-delta-N-spk-prot.bin)
-	 * into the running DSP. 7.3 has no public cs_dsp entry point for that, and
-	 * the deltas only matter together with the speaker protection firmware.
-	 * Deferred to M5 (records/audio/M2-PORTING.md): M2 binds the codecs only.
-	 */
-	if (cs35l43->delta_requested && cs35l43->delta_requested != cs35l43->delta_applied) {
-		dev_warn_once(cs35l43->dev,
-			      "delta tuning is not wired in this kernel yet (M5), ignoring %d\n",
-			      cs35l43->delta_requested);
+	u8 digest[SHA256_DIGEST_SIZE], expected[SHA256_DIGEST_SIZE];
+	int ret;
+
+	ret = request_firmware(fw, image->name, dev);
+	if (ret)
+		return ret;
+
+	sha256((*fw)->data, (*fw)->size, digest);
+	if (hex2bin(expected, image->sha256, sizeof(expected)) ||
+	    memcmp(expected, digest, sizeof(expected))) {
+		release_firmware(*fw);
+		*fw = NULL;
+		return -EBADMSG;
 	}
 	return 0;
 }
 
+/* Caller holds pwr_lock. Check hardware, not the ALSA coefficient cache. */
+static int cs35l43_set_xm(struct cs_dsp *dsp, u32 addr, u32 value)
+{
+	u32 actual;
+	int ret;
+
+	if (addr >= 8192 || value > 0xffffff)
+		return -ERANGE;
+
+	ret = cs_dsp_write_data_word(dsp, WMFW_ADSP2_XM, addr, value);
+	if (ret)
+		return ret;
+	ret = cs_dsp_read_data_word(dsp, WMFW_ADSP2_XM, addr, &actual);
+	if (ret)
+		return ret;
+	return actual == value ? 0 : -EIO;
+}
+
+/* Two six-word LE records. Only CAL_R goes to the speaker algorithm. */
+static int cs35l43_calibrate(struct cs35l43_private *amp, unsigned int side)
+{
+	struct cs_dsp *dsp = &amp->dsp.cs_dsp;
+	const struct firmware *cal;
+	struct cs_dsp_alg_region *region;
+	u32 resistance, status, checksum;
+	int ret;
+
+	ret = request_firmware_direct(&cal, "cirrus/rango/speaker.cal", amp->dev);
+	if (ret)
+		return ret;
+	if (cal->size != 48 || side > 1) {
+		release_firmware(cal);
+		return -EINVAL;
+	}
+	resistance = get_unaligned_le32(cal->data + side * 24);
+	status = get_unaligned_le32(cal->data + side * 24 + 4);
+	checksum = get_unaligned_le32(cal->data + side * 24 + 8);
+	release_firmware(cal);
+	if (status != 1 || checksum != resistance + status)
+		return -EBADMSG;
+	if (!resistance || resistance >= 0xfffffd)
+		return -ERANGE;
+
+	/*
+	 * CAL_R is a prefix of CAL_R_SEL. The generic subname lookup may
+	 * return CAL_R first. Use the pinned CAL_R_SEL word offset instead.
+	 */
+	guard(mutex)(&dsp->pwr_lock);
+	region = cs_dsp_find_alg_region(dsp, WMFW_ADSP2_XM, 0x5f210);
+	if (!region || region->base >= 8192 - 0x193)
+		return -EINVAL;
+	return cs35l43_set_xm(dsp, region->base + 0x193, resistance);
+}
+
+/*
+ * Only the two pinned media WMDR files are accepted. Both contain 14
+ * unpacked XM blocks with byte offsets and BE32 payloads. Validate all
+ * destinations before the first write. Do not export cs_dsp_load_coeff().
+ */
+static int cs35l43_write_delta(struct cs_dsp *dsp, const struct firmware *fw)
+{
+	const struct wmfw_coeff_hdr *hdr = (const void *)fw->data;
+	const struct wmfw_coeff_item *item;
+	struct cs_dsp_alg_region *region;
+	u32 addr[15], data[15];
+	unsigned int pos, len, off, i, n = 0;
+	int ret;
+
+	guard(mutex)(&dsp->pwr_lock);
+	if (!dsp->running || fw->size != 356 || memcmp(hdr->magic, "WMDR", 4))
+		return -EINVAL;
+
+	pos = le32_to_cpu(hdr->len);
+	while (pos < fw->size) {
+		if (fw->size - pos < sizeof(*item))
+			return -EINVAL;
+		item = (const void *)(fw->data + pos);
+		pos += sizeof(*item);
+		len = le32_to_cpu(item->len);
+		off = le16_to_cpu(item->offset);
+		if (le16_to_cpu(item->type) != WMFW_ADSP2_XM || !len ||
+		    len > fw->size - pos || (len | off) & 3 ||
+		    len / 4 > ARRAY_SIZE(addr) - n)
+			return -EINVAL;
+		region = cs_dsp_find_alg_region(dsp, WMFW_ADSP2_XM, le32_to_cpu(item->id));
+		if (!region || region->ver != (le32_to_cpu(item->ver) >> 8) ||
+		    region->base >= 8192 || region->base + (off + len) / 4 > 8192)
+			return -EINVAL;
+		for (i = 0; i < len; i += 4) {
+			addr[n] = region->base + (off + i) / 4;
+			data[n++] = get_unaligned_be32(item->data + i);
+		}
+		pos += len;
+	}
+	if (n != ARRAY_SIZE(addr))
+		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		ret = cs35l43_set_xm(dsp, addr[i], data[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int cs35l43_apply_delta_tuning(struct cs35l43_private *amp)
+{
+	const struct firmware *fw;
+	unsigned int side = spi_get_chipselect(to_spi_device(amp->dev), 0);
+	int ret;
+
+	lockdep_assert_held(&amp->hb_lock);
+	if (!amp->delta_requested || amp->delta_applied == amp->delta_requested)
+		return 0;
+	if (side > 1 || amp->delta_requested != side + 3 || !amp->calibrated)
+		return -EINVAL;
+
+	ret = cs35l43_request_image(amp->dev, &cs35l43_media[side], &fw);
+	if (ret)
+		return ret;
+	ret = cs35l43_write_delta(&amp->dsp.cs_dsp, fw);
+	release_firmware(fw);
+	if (!ret) {
+		amp->delta_applied = amp->delta_requested;
+		dev_info(amp->dev, "Verified media delta %d\n", amp->delta_applied);
+	}
+	return ret;
+}
 
 static int cs35l43_delta_select_put(struct snd_kcontrol *kcontrol,
-			   struct snd_ctl_elem_value *ucontrol)
+				     struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *component =
-				 snd_kcontrol_chip(kcontrol);
-	struct cs35l43_private *cs35l43 =
-				 snd_soc_component_get_drvdata(component);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct cs35l43_private *amp = snd_soc_component_get_drvdata(component);
+	unsigned int side = spi_get_chipselect(to_spi_device(amp->dev), 0);
+	long delta = ucontrol->value.integer.value[0];
+	int ret;
 
-	cs35l43->delta_requested = ucontrol->value.integer.value[0];
-
-	mutex_lock(&cs35l43->hb_lock);
-	if (cs35l43->hibernate_state == CS35L43_HIBERNATE_AWAKE)
-		cs35l43_apply_delta_tuning(cs35l43);
-	mutex_unlock(&cs35l43->hb_lock);
-
-	return 0;
+	if (side > 1 || (delta && delta != side + 3))
+		return -EINVAL;
+	guard(mutex)(&amp->hb_lock);
+	if (amp->delta_applied == delta && amp->delta_requested == delta)
+		return 0;
+	if (amp->delta_applied)
+		return -EBUSY;
+	amp->delta_requested = delta;
+	if (amp->dsp.cs_dsp.running) {
+		ret = cs35l43_apply_delta_tuning(amp);
+		if (ret)
+			return ret;
+	}
+	return 1;
 }
 
 static int cs35l43_ultrasonic_mode_get(struct snd_kcontrol *kcontrol,
@@ -347,8 +520,9 @@ static int cs35l43_ultrasonic_mode_put(struct snd_kcontrol *kcontrol,
 				CS35L43_VIMON_DUAL_RATE_MASK, 0);
 	}
 
-	regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
-			CS35L43_MBOX_CMD_AUDIO_REINIT);
+	if (cs35l43->dsp.cs_dsp.running)
+		regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
+			     CS35L43_MBOX_CMD_AUDIO_REINIT);
 
 	pm_runtime_mark_last_busy(cs35l43->dev);
 	pm_runtime_put_autosuspend(cs35l43->dev);
@@ -374,7 +548,7 @@ static int cs35l43_reinit_put(struct snd_kcontrol *kcontrol,
 	component = snd_kcontrol_chip(kcontrol);
 	cs35l43 = snd_soc_component_get_drvdata(component);
 
-	if (ucontrol->value.integer.value[0]) {
+	if (ucontrol->value.integer.value[0] && cs35l43->dsp.cs_dsp.running) {
 		pm_runtime_get_sync(cs35l43->dev);
 
 		ret = regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
@@ -391,7 +565,45 @@ static const struct snd_kcontrol_new ultra_mux =
 	SOC_DAPM_ENUM_EXT("Ultrasonic Mode", cs35l43_ultrasonic_mode_enum,
 			cs35l43_ultrasonic_mode_get, cs35l43_ultrasonic_mode_put);
 
+/* Sample the volatile firmware counter twice without exposing calibration. */
+static int cs35l43_health_get(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct cs35l43_private *amp = snd_soc_component_get_drvdata(component);
+	struct cs_dsp *dsp = &amp->dsp.cs_dsp;
+	__be32 before, after;
+	int ret;
+
+	guard(mutex)(&amp->hb_lock);
+	ucontrol->value.integer.value[0] = 0;
+	if (!dsp->running || !amp->calibrated || !amp->delta_applied)
+		return 0;
+
+	ret = wm_adsp_read_ctl(&amp->dsp, "HALO_HEARTBEAT", WMFW_ADSP2_XM,
+			       dsp->fw_id, &before, sizeof(before));
+	if (ret)
+		return ret;
+	msleep(50);
+	ret = wm_adsp_read_ctl(&amp->dsp, "HALO_HEARTBEAT", WMFW_ADSP2_XM,
+			       dsp->fw_id, &after, sizeof(after));
+	if (ret)
+		return ret;
+	ret = cs35l43_check_dsp_regs(amp);
+	if (ret)
+		return ret;
+	ucontrol->value.integer.value[0] = before != after;
+	return 0;
+}
+
 static const struct snd_kcontrol_new cs35l43_aud_controls[] = {
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Protection DSP Live",
+		.access = SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+		.info = snd_ctl_boolean_mono_info,
+		.get = cs35l43_health_get,
+	},
 	SOC_SINGLE("DC Watchdog Enable", CS35L43_ALIVE_DCIN_WD,
 			CS35L43_DCIN_WD_EN_SHIFT, 1, 0),
 	SOC_SINGLE("DC Watchdog Threshold", CS35L43_ALIVE_DCIN_WD,
@@ -797,195 +1009,126 @@ err_free:
 	return ret;
 }
 
-static int cs35l43_dsp_reset(struct cs35l43_private *cs35l43)
+static void cs35l43_stop_protection(struct cs35l43_private *amp)
 {
-	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(cs35l43->component);
-	struct snd_soc_dapm_widget fake_dapm_widget = {.dapm = dapm};
-
-	unsigned int val = 0;
-	int ret, retry = 10;
-
-	if (!dapm || !cs35l43->component || !cs35l43->dsp.cs_dsp.booted)
-		return -EINVAL;
-
-	dev_info(cs35l43->dev, "%s\n", __func__);
-
-	if (pm_runtime_enabled(cs35l43->dev))
-		pm_runtime_get_sync(cs35l43->dev);
-
-	regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
-					CS35L43_MBOX_CMD_PREVENT_HIBERNATE);
-	regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
-					CS35L43_MBOX_CMD_AUDIO_PAUSE);
-	usleep_range(5000, 5100);
-
-	/* Disable DSP and reset state variables */
-	regmap_write(cs35l43->regmap, CS35L43_DSP1_CCM_CORE_CONTROL, 0x80);
-	regmap_write(cs35l43->regmap, CS35L43_PWRMGT_CTL, 0);
-
-	/* Disable WDT */
-	regmap_write(cs35l43->regmap, CS35L43_DSP1_WDT_CONTROL, 0x111000);
-
-	/* Clear WDT status */
-	regmap_write(cs35l43->regmap, CS35L43_DSP1_WDT_STATUS, 0x03);
-
-	ret = wm_adsp_write_ctl(&cs35l43->dsp, "CALL_RAM_INIT", WMFW_ADSP2_XM,
-				cs35l43->dsp.cs_dsp.fw_id,
-				&val, sizeof(u32));
-	if (ret < 0)
-		dev_err(cs35l43->dev, "Failed to clear CALL_RAM_INIT\n");
-
-	ret = wm_adsp_write_ctl(&cs35l43->dsp, "HALO_STATE", WMFW_ADSP2_XM,
-				cs35l43->dsp.cs_dsp.fw_id,
-				&val, sizeof(u32));
-	if (ret < 0)
-		dev_err(cs35l43->dev, "Failed to clear HALO_STATE\n");
-
-	ret = wm_adsp_write_ctl(&cs35l43->dsp, "AUDIO_STATE", WMFW_ADSP2_XM, 0x5f212,
-				&val, sizeof(u32));
-	if (ret < 0)
-		dev_err(cs35l43->dev, "Failed to clear AUDIO_STATE\n");
-
-	regmap_write(cs35l43->regmap, CS35L43_DSP1_MPU_LOCK_STATE, 0x5555);
-	regmap_write(cs35l43->regmap, CS35L43_DSP1_MPU_LOCK_STATE, 0xAAAA);
-
-	regmap_read(cs35l43->regmap, CS35L43_DSP1_MPU_XM_VIO_STATUS, &val);
-	regmap_write(cs35l43->regmap, CS35L43_DSP1_MPU_XM_VIO_STATUS, val);
-	regmap_read(cs35l43->regmap, CS35L43_DSP1_MPU_YM_VIO_STATUS, &val);
-	regmap_write(cs35l43->regmap, CS35L43_DSP1_MPU_YM_VIO_STATUS, val);
-	regmap_read(cs35l43->regmap, CS35L43_DSP1_MPU_PM_VIO_STATUS, &val);
-	regmap_write(cs35l43->regmap, CS35L43_DSP1_MPU_PM_VIO_STATUS, val);
-
-	regmap_write(cs35l43->regmap, CS35L43_DSP1_CCM_CORE_CONTROL, 0x281);
-
-	do {
-		usleep_range(10000, 10100);
-		wm_adsp_read_ctl(&cs35l43->dsp, "HALO_STATE",
-			WMFW_ADSP2_XM, cs35l43->dsp.cs_dsp.fw_id, &val, sizeof(u32));
-		val = be32_to_cpu(val);
-		dev_info(cs35l43->dev, "halo_state: %x\n", val);
-	} while (val != 2 && retry-- >= 0);
-
-	if (retry < 0)
-		dev_err(cs35l43->dev, "%s: Cold boot failed\n", __func__);
-
-	regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
-					CS35L43_MBOX_CMD_PREVENT_HIBERNATE);
-	regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
-					CS35L43_MBOX_CMD_AUDIO_PAUSE);
-	usleep_range(5000, 5100);
-
-	cs35l43_log_status(cs35l43);
-
-	/* Disable WDT */
-	regmap_write(cs35l43->regmap, CS35L43_DSP1_WDT_CONTROL, 0x111000);
-
-	/* Clear WDT status */
-	regmap_write(cs35l43->regmap, CS35L43_DSP1_WDT_STATUS, 0x03);
-
-	val = 0;
-	ret = wm_adsp_write_ctl(&cs35l43->dsp, "AUDIO_STATE", WMFW_ADSP2_XM, 0x5f212,
-				&val, sizeof(u32));
-	if (ret < 0)
-		dev_err(cs35l43->dev, "Failed to clear AUDIO_STATE\n");
-
-
-	regmap_write(cs35l43->regmap, CS35L43_DSP1_CCM_CORE_CONTROL, 0x80);
-
-	val = cpu_to_be32(1);
-	ret = wm_adsp_write_ctl(&cs35l43->dsp, "CALL_RAM_INIT", WMFW_ADSP2_XM,
-				cs35l43->dsp.cs_dsp.fw_id,
-				&val, sizeof(u32));
-	if (ret < 0)
-		dev_err(cs35l43->dev, "Failed to set CALL_RAM_INIT\n");
-
-	cs35l43->dsp.preloaded = 0;
-	cs35l43_dsp_audio_ev(&fake_dapm_widget, NULL, SND_SOC_DAPM_PRE_PMD);
-	cs35l43_main_amp_event(&fake_dapm_widget, NULL, SND_SOC_DAPM_POST_PMD);
-	cs35l43_dsp_preload_ev(&fake_dapm_widget, NULL, SND_SOC_DAPM_PRE_PMD);
-	regmap_write(cs35l43->regmap, CS35L43_GLOBAL_ENABLES, 0);
-	usleep_range(5000, 5100);
-	cs35l43_dsp_preload_ev(&fake_dapm_widget, NULL, SND_SOC_DAPM_PRE_PMU);
-	cs35l43_dsp_preload_ev(&fake_dapm_widget, NULL, SND_SOC_DAPM_POST_PMU);
-	cs35l43_dsp_audio_ev(&fake_dapm_widget, NULL, SND_SOC_DAPM_POST_PMU);
-	cs35l43_main_amp_event(&fake_dapm_widget, NULL, SND_SOC_DAPM_POST_PMU);
-	cs35l43->dsp.preloaded = 1;
-
-	if (cs35l43_check_dsp_regs(cs35l43) != 0)
-		dev_err(cs35l43->dev, "Failed to reset DSP\n");
-
-	if (pm_runtime_enabled(cs35l43->dev))
-		pm_runtime_put_autosuspend(cs35l43->dev);
-
-	return ret;
+	amp->calibrated = false;
+	amp->play_verified = false;
+	amp->delta_applied = 0;
+	if (amp->dsp.cs_dsp.running)
+		wm_adsp_stop(&amp->dsp);
+	if (amp->dsp.cs_dsp.booted)
+		wm_adsp_power_down(&amp->dsp);
+	amp->hibernate_state = CS35L43_HIBERNATE_NOT_LOADED;
 }
 
+/* A fault while preloading must never start an amplifier. */
 static void cs35l43_error_work(struct work_struct *wk)
 {
-	struct cs35l43_private *cs35l43;
+	struct cs35l43_private *amp = container_of(wk, struct cs35l43_private, err_work);
 
-	cs35l43 = container_of(wk, struct cs35l43_private, err_work);
+	mutex_lock(&amp->err_lock);
+	mutex_lock(&amp->hb_lock);
+	if (amp->dsp.cs_dsp.booted) {
+		regmap_update_bits(amp->regmap, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0);
+		regmap_write(amp->regmap, CS35L43_GLOBAL_ENABLES, 0);
+		cs35l43_stop_protection(amp);
+		dev_err(amp->dev, "DSP fault, amplifier disabled\n");
+	}
+	mutex_unlock(&amp->hb_lock);
+	mutex_unlock(&amp->err_lock);
+}
 
-	mutex_lock(&cs35l43->err_lock);
-	cs35l43_dsp_reset(cs35l43);
-	mutex_unlock(&cs35l43->err_lock);
+static int cs35l43_boot_protection(struct cs35l43_private *amp)
+{
+	struct cs_dsp *dsp = &amp->dsp.cs_dsp;
+	const struct firmware *program, *model;
+	unsigned int side = spi_get_chipselect(to_spi_device(amp->dev), 0);
+	int ret;
+
+	if (side > 1 || amp->dsp.fw != 9)
+		return -EINVAL;
+	ret = cs35l43_request_image(amp->dev, &cs35l43_program[side], &program);
+	if (ret)
+		return ret;
+	ret = cs35l43_request_image(amp->dev, &cs35l43_model[side], &model);
+	if (ret)
+		goto release_program;
+
+	ret = cs_dsp_power_up(dsp, program, cs35l43_program[side].name,
+			      model, cs35l43_model[side].name, "Protection");
+	release_firmware(model);
+release_program:
+	release_firmware(program);
+	if (ret)
+		return ret;
+	if (dsp->fw_id != 0x1820d6 || dsp->fw_id_version != 0x071d01)
+		return -EINVAL;
+
+	ret = regmap_write(amp->regmap, CS35L43_PWRMGT_CTL, CS35L43_MEM_RDY);
+	if (ret)
+		return ret;
+	ret = wm_adsp_run(&amp->dsp);
+	if (ret)
+		return ret;
+	if (amp->low_pwr_mode == CS35L43_LOW_PWR_MODE_STANDBY) {
+		ret = regmap_write(amp->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
+				   CS35L43_MBOX_CMD_PREVENT_HIBERNATE);
+		if (ret)
+			return ret;
+	}
+
+	amp->first_event = false;
+	/* Match the factory HAL settling interval before calibration. */
+	msleep(100);
+	ret = cs35l43_check_dsp_regs(amp);
+	if (ret)
+		return ret;
+	ret = cs35l43_calibrate(amp, side);
+	if (ret)
+		return ret;
+	amp->calibrated = true;
+	dev_info(amp->dev, "Protection side %u: HALO ready, CAL_R_SEL verified\n", side);
+	return cs35l43_apply_delta_tuning(amp);
 }
 
 static int cs35l43_dsp_preload_ev(struct snd_soc_dapm_widget *w,
-		       struct snd_kcontrol *kcontrol, int event)
+				   struct snd_kcontrol *kcontrol, int event)
 {
-	struct snd_soc_component *component =
-		snd_soc_dapm_to_component(w->dapm);
-	struct cs35l43_private *cs35l43 =
-		snd_soc_component_get_drvdata(component);
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct cs35l43_private *amp = snd_soc_component_get_drvdata(component);
+	int ret;
 
-	switch (event) {
-	case SND_SOC_DAPM_PRE_PMU:
-		if (cs35l43->dsp.cs_dsp.booted)
-			return 0;
-		if (cs35l43->limit_spi_clock) {
-			regmap_update_bits(cs35l43->regmap,
-					   CS35L43_REFCLK_INPUT,
-					   CS35L43_PLL_FORCE_EN_MASK,
-					   CS35L43_PLL_FORCE_EN_MASK);
-			cs35l43->limit_spi_clock(cs35l43, false);
-		}
-		wm_adsp_early_event(w, kcontrol, event);
-		break;
-	case SND_SOC_DAPM_POST_PMU:
-		if (cs35l43->dsp.cs_dsp.running)
-			return 0;
-		regmap_write(cs35l43->regmap, CS35L43_PWRMGT_CTL, CS35L43_MEM_RDY);
-		wm_adsp_event(w, kcontrol, event);
-
-		if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_STANDBY)
-			regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
-					CS35L43_MBOX_CMD_PREVENT_HIBERNATE);
-
-
-		cs35l43->first_event = 0;
-		cs35l43->delta_applied = 0;
-		if (cs35l43->limit_spi_clock) {
-			cs35l43->limit_spi_clock(cs35l43, true);
-			regmap_update_bits(cs35l43->regmap,
-					   CS35L43_REFCLK_INPUT,
-					   CS35L43_PLL_FORCE_EN_MASK,
-					   0);
-		}
-		break;
-	case SND_SOC_DAPM_PRE_PMD:
-		if (cs35l43->dsp.preloaded)
-			return 0;
-
-		wm_adsp_early_event(w, kcontrol, event);
-		wm_adsp_event(w, kcontrol, event);
-		cs35l43->hibernate_state = CS35L43_HIBERNATE_NOT_LOADED;
-		break;
-	default:
-		break;
+	guard(mutex)(&amp->hb_lock);
+	if (event == SND_SOC_DAPM_PRE_PMD) {
+		if (!amp->dsp.preloaded)
+			cs35l43_stop_protection(amp);
+		return 0;
 	}
+	if (event != SND_SOC_DAPM_POST_PMU || amp->dsp.cs_dsp.running)
+		return 0;
 
-	return 0;
+	if (amp->limit_spi_clock) {
+		ret = regmap_update_bits(amp->regmap, CS35L43_REFCLK_INPUT,
+					 CS35L43_PLL_FORCE_EN_MASK, CS35L43_PLL_FORCE_EN_MASK);
+		if (ret)
+			return ret;
+		amp->limit_spi_clock(amp, false);
+	}
+	ret = cs35l43_boot_protection(amp);
+	if (amp->limit_spi_clock) {
+		int err;
+
+		amp->limit_spi_clock(amp, true);
+		err = regmap_update_bits(amp->regmap, CS35L43_REFCLK_INPUT,
+					 CS35L43_PLL_FORCE_EN_MASK, 0);
+		if (!ret)
+			ret = err;
+	}
+	if (ret) {
+		cs35l43_stop_protection(amp);
+		dev_err(amp->dev, "Protection preload failed: %d\n", ret);
+	}
+	return ret;
 }
 
 static int cs35l43_dsp_audio_ev(struct snd_soc_dapm_widget *w,
@@ -996,6 +1139,10 @@ static int cs35l43_dsp_audio_ev(struct snd_soc_dapm_widget *w,
 	struct cs35l43_private *cs35l43 =
 		snd_soc_component_get_drvdata(component);
 	unsigned int audio_state;
+	int ret;
+
+	guard(mutex)(&cs35l43->hb_lock);
+	cs35l43->play_verified = false;
 
 	dev_dbg(cs35l43->dev, "%s\n", __func__);
 
@@ -1011,30 +1158,40 @@ static int cs35l43_dsp_audio_ev(struct snd_soc_dapm_widget *w,
 			cs35l43->first_event = true;
 		}
 
-		regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
+		ret = regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
 				CS35L43_MBOX_CMD_AUDIO_PLAY);
+		if (ret)
+			return ret;
 		usleep_range(2000, 2200);
-		wm_adsp_read_ctl(&cs35l43->dsp, "AUDIO_STATE",
+		ret = wm_adsp_read_ctl(&cs35l43->dsp, "AUDIO_STATE",
 			WMFW_ADSP2_XM, 0x5f212, &audio_state, sizeof(u32));
+		if (ret)
+			return ret;
 		audio_state = be32_to_cpu(audio_state);
 		dev_info(cs35l43->dev, "PMU audio state post: 0x%x\n", audio_state);
 		if (audio_state != CS35L43_AUDIO_STATE_WAITING &&
 			audio_state != CS35L43_AUDIO_STATE_RUNNING &&
 			audio_state != CS35L43_AUDIO_STATE_RAMPDOWN &&
 			audio_state != CS35L43_AUDIO_STATE_AUX_NG_MUTED)
-			dev_err(cs35l43->dev, "Failed to set MBOX cmd PLAY\n");
+			return -EIO;
 
 		if (cs35l43_check_dsp_regs(cs35l43) != 0) {
 			if (!mutex_is_locked(&cs35l43->err_lock))
 				queue_work(cs35l43->err_wq, &cs35l43->err_work);
+			return -EIO;
 		}
+		cs35l43->play_verified = true;
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
-		regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
+		ret = regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
 				CS35L43_MBOX_CMD_AUDIO_PAUSE);
+		if (ret)
+			return ret;
 		usleep_range(2000, 2200);
-		wm_adsp_read_ctl(&cs35l43->dsp, "AUDIO_STATE",
+		ret = wm_adsp_read_ctl(&cs35l43->dsp, "AUDIO_STATE",
 			WMFW_ADSP2_XM, 0x5f212, &audio_state, sizeof(u32));
+		if (ret)
+			return ret;
 		audio_state = be32_to_cpu(audio_state);
 		dev_info(cs35l43->dev, "PMD audio state post: 0x%x\n", audio_state);
 		if (audio_state != CS35L43_AUDIO_STATE_READY &&
@@ -1086,21 +1243,10 @@ static int cs35l43_check_dsp_regs(struct cs35l43_private *cs35l43)
 		return -EINVAL;
 	}
 
-	regmap_read(cs35l43->regmap, CS35L43_DSP1_SCRATCH1, &val);
-	if (val)
-		ret = -EINVAL;
-	regmap_read(cs35l43->regmap, CS35L43_DSP1_SCRATCH2, &val);
-	if (val)
-		ret = -EINVAL;
-	regmap_read(cs35l43->regmap, CS35L43_DSP1_SCRATCH3, &val);
-	if (val)
-		ret = -EINVAL;
-	regmap_read(cs35l43->regmap, CS35L43_DSP1_SCRATCH4, &val);
-	if (val)
-		ret = -EINVAL;
-	if (ret) {
-		dev_err(cs35l43->dev, "%s: Error DSP SCRATCH\n", __func__);
-		return ret;
+	for (unsigned int i = 0; i < 4; i++) {
+		ret = regmap_read(cs35l43->regmap, CS35L43_DSP1_SCRATCH1 + 8 * i, &val);
+		if (ret || val)
+			return ret ?: -EIO;
 	}
 
 	return 0;
@@ -1109,7 +1255,7 @@ static int cs35l43_check_dsp_regs(struct cs35l43_private *cs35l43)
 static int cs35l43_log_dsp_err(struct cs35l43_private *cs35l43)
 {
 	int i;
-	unsigned int reg;
+	unsigned int reg = 0;
 	struct cs35l43_dsp_reg regs[] = {
 		{ "PM_CUR_STATE",	CS35L43_ALG_ID_PM },
 		{ "AUDIO_STATE",	0x5f212 },
@@ -1164,15 +1310,16 @@ static void cs35l43_pll_config(struct cs35l43_private *cs35l43)
 
 static int cs35l43_check_mailbox(struct cs35l43_private *cs35l43)
 {
-	unsigned int *mbox;
+	unsigned int mbox[8];
 	unsigned int write_ptr, read_ptr, read_idx, write_idx, type, msg;
 	int i, ret;
 
-	mbox = kmalloc_array(8, sizeof(*mbox), GFP_KERNEL);
-	if (!mbox)
-		return -ENOMEM;
+	if (!cs35l43->dsp.cs_dsp.running)
+		return -ENODEV;
 
-	regmap_bulk_read(cs35l43->regmap, CS35L43_DSP_MBOX_1, mbox, 8);
+	ret = regmap_bulk_read(cs35l43->regmap, CS35L43_DSP_MBOX_1, mbox, ARRAY_SIZE(mbox));
+	if (ret)
+		return ret;
 	for (i = 0; i < 8; i++)
 		dev_dbg(cs35l43->dev, "mbox[%d]: 0x%x\n", i + 1, mbox[i]);
 
@@ -1241,7 +1388,6 @@ static int cs35l43_check_mailbox(struct cs35l43_private *cs35l43)
 		WMFW_ADSP2_XM, CS35L43_ALG_ID_MAILBOX, &write_ptr, sizeof(u32));
 
 exit:
-	kfree(mbox);
 	return 0;
 }
 
@@ -1272,7 +1418,7 @@ static const struct reg_sequence cs35l43_pdn_patch[] = {
 
 static void cs35l43_log_status(struct cs35l43_private *cs35l43)
 {
-	unsigned int pm_state, audio_state, reg;
+	unsigned int pm_state = 0, audio_state = 0, reg = 0;
 
 	dev_info(cs35l43->dev, "%s\n", __func__);
 
@@ -1517,15 +1663,26 @@ static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
 				snd_soc_dapm_to_component(w->dapm);
 	struct cs35l43_private *cs35l43 =
 				snd_soc_component_get_drvdata(component);
+	unsigned int source;
 	int ret = 0;
+
+	guard(mutex)(&cs35l43->hb_lock);
 
 	dev_dbg(cs35l43->dev, "%s\n", __func__);
 
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
 		dev_info(cs35l43->dev, "%s PMU\n", __func__);
-		if (cs35l43->dsp.cs_dsp.running)
-			cs35l43_apply_delta_tuning(cs35l43);
+		ret = regmap_read(cs35l43->regmap, CS35L43_DACPCM1_INPUT, &source);
+		if (ret)
+			return ret;
+		source &= CS35L43_INPUT_MASK;
+		if (source == CS35L43_INPUT_DSP_TX5 || source == CS35L43_INPUT_DSP_TX6) {
+			if (!cs35l43->dsp.cs_dsp.running || !cs35l43->calibrated ||
+			    !cs35l43->delta_applied || !cs35l43->play_verified ||
+			    cs35l43_check_dsp_regs(cs35l43))
+				return -EIO;
+		}
 		regmap_multi_reg_write_bypassed(cs35l43->regmap,
 					cs35l43_pup_patch,
 					ARRAY_SIZE(cs35l43_pup_patch));
@@ -2456,15 +2613,26 @@ static int cs35l43_component_probe(struct snd_soc_component *component)
 
 	cs35l43_set_pdata(cs35l43);
 	cs35l43->component = component;
-	wm_adsp2_component_probe(&cs35l43->dsp, component);
-
+	ret = wm_adsp2_component_probe(&cs35l43->dsp, component);
 
 	return ret;
 }
 
 static void cs35l43_component_remove(struct snd_soc_component *component)
 {
+	struct cs35l43_private *amp = snd_soc_component_get_drvdata(component);
 
+	guard(mutex)(&amp->hb_lock);
+	amp->dsp.preloaded = false;
+	cs35l43_stop_protection(amp);
+	wm_adsp2_component_remove(&amp->dsp, component);
+	amp->component = NULL;
+}
+
+/* Keep protection coefficients private and out of alsactl restore. */
+static int cs35l43_control_add(struct wm_adsp *dsp, struct cs_dsp_coeff_ctl *ctl)
+{
+	return 0;
 }
 
 static const struct cs_dsp_region cs35l43_dsp1_regions[] = {
@@ -2494,6 +2662,7 @@ static int cs35l43_dsp_init(struct cs35l43_private *cs35l43)
 	dsp->cs_dsp.num_mems = ARRAY_SIZE(cs35l43_dsp1_regions);
 	dsp->cs_dsp.lock_regions = 0xFFFFFFFF;
 	dsp->toggle_preload = true;
+	dsp->control_add = cs35l43_control_add;
 
 	ret = wm_halo_init(dsp);
 	if (ret != 0) {
@@ -2725,9 +2894,17 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 	mutex_init(&cs35l43->err_lock);
 
 	cs35l43->mbox_wq = create_singlethread_workqueue("cs35l43_mbox");
+	if (!cs35l43->mbox_wq) {
+		ret = -ENOMEM;
+		goto err_locks;
+	}
 	INIT_WORK(&cs35l43->mbox_work, cs35l43_mbox_work);
 
 	cs35l43->err_wq = create_singlethread_workqueue("cs35l43_err");
+	if (!cs35l43->err_wq) {
+		ret = -ENOMEM;
+		goto err_mbox;
+	}
 	INIT_WORK(&cs35l43->err_work, cs35l43_error_work);
 
 	irq_pol = cs35l43_irq_gpio_config(cs35l43);
@@ -2761,11 +2938,15 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 	regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
 					CS35L43_DSP_VIRTUAL2_MBOX_WR_EINT1_MASK);
 
+	ret = cs35l43_dsp_init(cs35l43);
+	if (ret)
+		goto err_work;
+
 	ret = devm_request_threaded_irq(cs35l43->dev, cs35l43->irq, NULL,
 				cs35l43_irq, IRQF_ONESHOT | IRQF_SHARED |
 				irq_pol, "cs35l43", cs35l43);
-
-	cs35l43_dsp_init(cs35l43);
+	if (ret)
+		goto err_dsp;
 
 	if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE)
 		cs35l43_pm_runtime_setup(cs35l43);
@@ -2787,9 +2968,21 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 	return 0;
 
 err_pm:
-	pm_runtime_disable(cs35l43->dev);
-	pm_runtime_put_noidle(cs35l43->dev);
+	if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE) {
+		pm_runtime_disable(cs35l43->dev);
+		pm_runtime_put_noidle(cs35l43->dev);
+	}
+	devm_free_irq(cs35l43->dev, cs35l43->irq, cs35l43);
+	cancel_work_sync(&cs35l43->mbox_work);
+	cancel_work_sync(&cs35l43->err_work);
+err_dsp:
 	wm_adsp2_remove(&cs35l43->dsp);
+err_work:
+	destroy_workqueue(cs35l43->err_wq);
+err_mbox:
+	destroy_workqueue(cs35l43->mbox_wq);
+err_locks:
+	mutex_destroy(&cs35l43->err_lock);
 	mutex_destroy(&cs35l43->hb_lock);
 err:
 	regulator_bulk_disable(cs35l43->num_supplies, cs35l43->supplies);
@@ -2800,8 +2993,14 @@ int cs35l43_remove(struct cs35l43_private *cs35l43)
 {
 	pm_runtime_get_sync(cs35l43->dev);
 	pm_runtime_disable(cs35l43->dev);
-	regulator_bulk_disable(cs35l43->num_supplies, cs35l43->supplies);
+	devm_free_irq(cs35l43->dev, cs35l43->irq, cs35l43);
+	cancel_work_sync(&cs35l43->mbox_work);
+	cancel_work_sync(&cs35l43->err_work);
 	snd_soc_unregister_component(cs35l43->dev);
+	destroy_workqueue(cs35l43->mbox_wq);
+	destroy_workqueue(cs35l43->err_wq);
+	mutex_destroy(&cs35l43->err_lock);
+	regulator_bulk_disable(cs35l43->num_supplies, cs35l43->supplies);
 	wm_adsp2_remove(&cs35l43->dsp);
 	pm_runtime_put_noidle(cs35l43->dev);
 	mutex_destroy(&cs35l43->hb_lock);
