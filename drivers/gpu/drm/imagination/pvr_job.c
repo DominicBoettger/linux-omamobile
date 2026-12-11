@@ -322,7 +322,16 @@ struct pvr_laguna_zls {
  * 24..28 and 29..33, word 2 (the linear pitch) zero, and the samples of a
  * pixel interleaved in its texel, so the layer stride covers the padded
  * plane times samples * bpp. Test build: that form is taken as well.
+ *
+ * The ZLS stores a linear plane with its row pitch rounded up to 8
+ * pixels, whatever word 2 says (r7diag-7: a 611-pixel plane programmed
+ * with a 612-pixel pitch was stored at 616, 0x30b0 bytes past its end
+ * into the next allocation). Stock aligns every depth/stencil pitch to 8
+ * pixels, for every format and sample count, so the programmed pitch is
+ * the stored one. Take only such a pitch; then the stride check below
+ * covers what the store writes.
  */
+#define PVR_LAGUNA_ZLS_PITCH_ALIGN	8
 #define PVR_LAGUNA_ZLS_WORD0_TWIDDLED	BIT_ULL(22)
 
 static int
@@ -413,7 +422,7 @@ pvr_laguna_validate_zls(struct pvr_device *pvr_dev, const struct rogue_fwif_cmd_
 	}
 
 	if ((words[0] & ~GENMASK_ULL(33, 24)) || (words[2] & ~GENMASK_ULL(47, 32)) ||
-	    width_log != ilog2(pixels) ||
+	    !IS_ALIGNED(pixels, PVR_LAGUNA_ZLS_PITCH_ALIGN) || width_log != ilog2(pixels) ||
 	    xmin > xmax || ymin > ymax || xmax > (screen_max & U16_MAX) ||
 	    ymax > (screen_max >> 16) || xmax >= pixels || ilog2(ymax + 1) > height_log ||
 	    ((u64)pixels * bytes_px * max_t(u64, 1ULL << height_log, ymax + 1) << aa_mode) > stride)
