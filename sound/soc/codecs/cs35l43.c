@@ -58,6 +58,36 @@ static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43);
 static void cs35l43_log_status(struct cs35l43_private *cs35l43);
 static int cs35l43_check_dsp_regs(struct cs35l43_private *cs35l43);
 
+/*
+ * The daily ceiling until the protection firmware runs (Dob, 2026-12-11):
+ * the amplifier stays in bypass (no DSP source, no DSP preload), Amp Gain
+ * is at most max_gain and Digital PCM Volume at most max_pcm (817 = 0 dB).
+ * The parameters can only lower the ceiling, never raise it. A write
+ * above it is refused, values above it from reset are lowered at bind,
+ * and the amplifier is not enabled while a register is above it.
+ */
+#define CS35L43_CAP_GAIN	6
+#define CS35L43_CAP_PCM		817
+#define CS35L43_PCM_VOL_0DB	817
+
+static unsigned int max_gain = CS35L43_CAP_GAIN;
+module_param(max_gain, uint, 0444);
+MODULE_PARM_DESC(max_gain, "Highest Amp Gain (0..6)");
+
+static unsigned int max_pcm = CS35L43_CAP_PCM;
+module_param(max_pcm, uint, 0444);
+MODULE_PARM_DESC(max_pcm, "Highest Digital PCM Volume (0..817, 817 = 0 dB)");
+
+static unsigned int cs35l43_cap_gain(void)
+{
+	return min(max_gain, CS35L43_CAP_GAIN);
+}
+
+static unsigned int cs35l43_cap_pcm(void)
+{
+	return min(max_pcm, CS35L43_CAP_PCM);
+}
+
 static const DECLARE_TLV_DB_RANGE(dig_vol_tlv,
 		0, 0, TLV_DB_SCALE_ITEM(TLV_DB_GAIN_MUTE, 0, 1),
 		1, 913, TLV_DB_SCALE_ITEM(-10200, 25, 0));
@@ -159,8 +189,31 @@ static SOC_VALUE_ENUM_SINGLE_DECL(cs35l43_dacpcm_enum,
 				cs35l43_tx_input_texts,
 				cs35l43_tx_input_values);
 
+static bool cs35l43_bypass_source(unsigned int src)
+{
+	return src == CS35L43_INPUT_SRC_ASPRX1 ||
+	       src == CS35L43_INPUT_SRC_ASPRX2 ||
+	       src == CS35L43_INPUT_SRC_ASPRX3;
+}
+
+/* Bypass only: the amplifier takes an ASP channel or nothing, never the DSP */
+static int cs35l43_pcm_source_put(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
+	unsigned int item = ucontrol->value.enumerated.item[0];
+
+	if (item >= e->items)
+		return -EINVAL;
+	if (e->values[item] && !cs35l43_bypass_source(e->values[item]))
+		return -EINVAL;
+
+	return snd_soc_dapm_put_enum_double(kcontrol, ucontrol);
+}
+
 static const struct snd_kcontrol_new dacpcm_mux =
-	SOC_DAPM_ENUM("PCM Source", cs35l43_dacpcm_enum);
+	SOC_DAPM_ENUM_EXT("PCM Source", cs35l43_dacpcm_enum,
+			  snd_soc_dapm_get_enum_double, cs35l43_pcm_source_put);
 
 static SOC_VALUE_ENUM_SINGLE_DECL(cs35l43_dacpcm2_enum,
 				CS35L43_DACPCM2_INPUT,
@@ -169,7 +222,8 @@ static SOC_VALUE_ENUM_SINGLE_DECL(cs35l43_dacpcm2_enum,
 				cs35l43_tx_input_values);
 
 static const struct snd_kcontrol_new dacpcm2_mux =
-	SOC_DAPM_ENUM("High Rate PCM Source", cs35l43_dacpcm2_enum);
+	SOC_DAPM_ENUM_EXT("High Rate PCM Source", cs35l43_dacpcm2_enum,
+			  snd_soc_dapm_get_enum_double, cs35l43_pcm_source_put);
 
 static const char * const cs35l43_ultrasonic_mode_texts[] = {
 	"Disabled", "In Band", "Out of Band"
@@ -391,6 +445,33 @@ static const struct snd_kcontrol_new ultra_mux =
 	SOC_DAPM_ENUM_EXT("Ultrasonic Mode", cs35l43_ultrasonic_mode_enum,
 			cs35l43_ultrasonic_mode_get, cs35l43_ultrasonic_mode_put);
 
+static int cs35l43_amp_gain_put(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	if (ucontrol->value.integer.value[0] > cs35l43_cap_gain())
+		return -EINVAL;
+
+	return snd_soc_put_volsw(kcontrol, ucontrol);
+}
+
+static int cs35l43_pcm_volume_put(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	if (ucontrol->value.integer.value[0] > cs35l43_cap_pcm())
+		return -EINVAL;
+
+	return snd_soc_put_volsw_sx(kcontrol, ucontrol);
+}
+
+static int cs35l43_preload_put(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	if (ucontrol->value.integer.value[0])
+		return -EINVAL;
+
+	return wm_adsp2_preloader_put(kcontrol, ucontrol);
+}
+
 static const struct snd_kcontrol_new cs35l43_aud_controls[] = {
 	SOC_SINGLE("DC Watchdog Enable", CS35L43_ALIVE_DCIN_WD,
 			CS35L43_DCIN_WD_EN_SHIFT, 1, 0),
@@ -399,12 +480,23 @@ static const struct snd_kcontrol_new cs35l43_aud_controls[] = {
 	SOC_SINGLE("DC Watchdog Duration", CS35L43_ALIVE_DCIN_WD,
 			CS35L43_DCIN_WD_DUR_SHIFT, 0x7, 0),
 	SOC_ENUM("DC Watchdog Mode", cs35l43_dc_wd_mode_enum),
-	SOC_SINGLE_SX_TLV("Digital PCM Volume", CS35L43_AMP_CTRL,
-				CS35L43_AMP_VOL_PCM_SHIFT,
-				0x4CF, 0x391, dig_vol_tlv),
-	SOC_SINGLE_TLV("Amp Gain", CS35L43_AMP_GAIN,
-			CS35L43_AMP_GAIN_PCM_SHIFT, 20, 0,
-			amp_gain_tlv),
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Digital PCM Volume",
+		.access = SNDRV_CTL_ELEM_ACCESS_TLV_READ |
+			  SNDRV_CTL_ELEM_ACCESS_READWRITE,
+		.tlv.p = dig_vol_tlv,
+		.info = snd_soc_info_volsw_sx,
+		.get = snd_soc_get_volsw_sx,
+		.put = cs35l43_pcm_volume_put,
+		.private_value = SOC_SINGLE_VALUE(CS35L43_AMP_CTRL,
+						  CS35L43_AMP_VOL_PCM_SHIFT,
+						  0x4CF, 0x391, 0, 0),
+	},
+	SOC_SINGLE_EXT_TLV("Amp Gain", CS35L43_AMP_GAIN,
+			   CS35L43_AMP_GAIN_PCM_SHIFT, 20, 0,
+			   snd_soc_get_volsw, cs35l43_amp_gain_put,
+			   amp_gain_tlv),
 	SOC_SINGLE_EXT("Reinit", SND_SOC_NOPM, 0, 1, 0,
 			cs35l43_reinit_get, cs35l43_reinit_put),
 	SOC_ENUM("PCM Soft Ramp", pcm_sft_ramp),
@@ -417,9 +509,89 @@ static const struct snd_kcontrol_new cs35l43_aud_controls[] = {
 	SOC_SINGLE_RANGE("ASPRX3 Slot Position", CS35L43_ASP_FRAME_CONTROL5, 16, 0, 7, 0),
 	SOC_SINGLE_EXT("Delta Select", SND_SOC_NOPM, 0, 10, 0,
 			cs35l43_delta_select_get, cs35l43_delta_select_put),
-	WM_ADSP2_PRELOAD_SWITCH("DSP1", 1),
+	SOC_SINGLE_EXT("DSP1 Preload Switch", SND_SOC_NOPM, 1, 1, 0,
+		       wm_adsp2_preloader_get, cs35l43_preload_put),
 	WM_ADSP_FW_CONTROL("DSP1", 0),
 };
+
+/* Amp Gain and Digital PCM Volume as control values, from the part */
+static int cs35l43_read_levels(struct cs35l43_private *cs35l43,
+			       unsigned int *gain, int *pcm)
+{
+	unsigned int v;
+	int ret;
+
+	ret = regmap_read(cs35l43->regmap, CS35L43_AMP_GAIN, &v);
+	if (ret)
+		return ret;
+	*gain = (v & CS35L43_AMP_GAIN_PCM_MASK) >> CS35L43_AMP_GAIN_PCM_SHIFT;
+
+	ret = regmap_read(cs35l43->regmap, CS35L43_AMP_CTRL, &v);
+	if (ret)
+		return ret;
+	/* 11-bit two's complement in 0.25 dB steps, 0 = 0 dB = control 817 */
+	*pcm = sign_extend32((v & CS35L43_AMP_VOL_PCM_MASK) >>
+			     CS35L43_AMP_VOL_PCM_SHIFT, 10) + CS35L43_PCM_VOL_0DB;
+
+	return 0;
+}
+
+/* Lower reset values above the ceiling before anything can power up */
+static int cs35l43_apply_cap(struct cs35l43_private *cs35l43)
+{
+	unsigned int gain;
+	int pcm, ret;
+
+	ret = cs35l43_read_levels(cs35l43, &gain, &pcm);
+	if (ret)
+		return ret;
+
+	if (gain > cs35l43_cap_gain()) {
+		ret = regmap_update_bits(cs35l43->regmap, CS35L43_AMP_GAIN,
+					 CS35L43_AMP_GAIN_PCM_MASK,
+					 cs35l43_cap_gain() <<
+					 CS35L43_AMP_GAIN_PCM_SHIFT);
+		if (ret)
+			return ret;
+	}
+	if (pcm > (int)cs35l43_cap_pcm()) {
+		ret = regmap_update_bits(cs35l43->regmap, CS35L43_AMP_CTRL,
+					 CS35L43_AMP_VOL_PCM_MASK,
+					 ((cs35l43_cap_pcm() - CS35L43_PCM_VOL_0DB) <<
+					  CS35L43_AMP_VOL_PCM_SHIFT) &
+					 CS35L43_AMP_VOL_PCM_MASK);
+		if (ret)
+			return ret;
+	}
+
+	dev_info(cs35l43->dev, "ceiling: Amp Gain %u (was %u), Digital PCM Volume %u (was %d), bypass only\n",
+		 min(gain, cs35l43_cap_gain()), gain,
+		 min_t(int, pcm, cs35l43_cap_pcm()), pcm);
+
+	return 0;
+}
+
+/* The amplifier may power up only in bypass and within the ceiling */
+static bool cs35l43_within_cap(struct cs35l43_private *cs35l43)
+{
+	unsigned int gain, src;
+	int pcm;
+
+	if (cs35l43_read_levels(cs35l43, &gain, &pcm) ||
+	    regmap_read(cs35l43->regmap, CS35L43_DACPCM1_INPUT, &src))
+		return false;
+
+	src &= CS35L43_INPUT_MASK;
+	if (gain > cs35l43_cap_gain() || pcm > (int)cs35l43_cap_pcm() ||
+	    !cs35l43_bypass_source(src)) {
+		dev_err(cs35l43->dev,
+			"amplifier not enabled: Amp Gain %u, Digital PCM Volume %d, PCM Source 0x%02x outside the ceiling\n",
+			gain, pcm, src);
+		return false;
+	}
+
+	return true;
+}
 
 static int cs35l43_dsp_preload_ev(struct snd_soc_dapm_widget *w,
 		struct snd_kcontrol *kcontrol, int event);
@@ -1524,6 +1696,8 @@ static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
 		dev_info(cs35l43->dev, "%s PMU\n", __func__);
+		if (!cs35l43_within_cap(cs35l43))
+			return -EPERM;
 		if (cs35l43->dsp.cs_dsp.running)
 			cs35l43_apply_delta_tuning(cs35l43);
 		regmap_multi_reg_write_bypassed(cs35l43->regmap,
@@ -2455,6 +2629,9 @@ static int cs35l43_component_probe(struct snd_soc_component *component)
 		snd_soc_component_get_drvdata(component);
 
 	cs35l43_set_pdata(cs35l43);
+	ret = cs35l43_apply_cap(cs35l43);
+	if (ret)
+		return ret;
 	cs35l43->component = component;
 	wm_adsp2_component_probe(&cs35l43->dsp, component);
 
