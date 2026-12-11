@@ -148,6 +148,8 @@
  * vendor driver: its device tree links audio_playback0 to fe_ep1_rx (the
  * MMAP front end, AOC_MMAP_PLAYBACK_SERVICE) and audio_playback1 to
  * fe_ep2_rx (a normal stream), and its media path is "TDM_0_RX Mixer EP2".
+ * The vendor counts its front ends from 1: EP1 is entry point 0, EP2 is
+ * entry point 1.
  * The AoC takes entry point 0's samples at the stream's rate but routes
  * nothing from it to TDM0; entry point 1 reaches the speaker amplifier.
  * The parameter stays for diagnosis only.
@@ -490,20 +492,24 @@ static u8 lga_aoc_cap_src_to_fw(u8 cap_src)
 	}
 }
 
-static u8 lga_aoc_parse_ep_index(const char *svc_name)
+/*
+ * The entry point is the service name's last digit (audio_playback1 -> 1).
+ * A name without one is refused rather than mapped to entry point 0.
+ */
+static int lga_aoc_parse_ep_index(const char *svc_name)
 {
 	size_t len;
 	char last;
 
 	if (!svc_name)
-		return 0;
+		return -EINVAL;
 	len = strlen(svc_name);
 	if (!len)
-		return 0;
+		return -EINVAL;
 	last = svc_name[len - 1];
 	if (last >= '0' && last <= '5')
 		return last - '0';
-	return 0;
+	return -EINVAL;
 }
 
 static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
@@ -1832,10 +1838,17 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 {
 	struct device *aoc_dev = pdev->dev.parent;
 	struct lga_aoc_audio *audio;
+	int pb_ep;
 	int ret;
 
 	if (!aoc_dev || !lga_aoc_is_online(aoc_dev))
 		return -ENODEV;
+
+	pb_ep = lga_aoc_parse_ep_index(playback_service);
+	if (pb_ep < 0)
+		return dev_err_probe(&pdev->dev, pb_ep,
+				     "playback_service \"%s\" does not end in an entry point 0..5\n",
+				     playback_service);
 
 	audio = devm_kzalloc(&pdev->dev, sizeof(*audio), GFP_KERNEL);
 	if (!audio)
@@ -1889,7 +1902,7 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 	    !lga_aoc_find_service(aoc_dev, playback_service, &audio->pb.svc) &&
 	    audio->pb.svc.type == LGA_AOC_SVC_RING &&
 	    audio->pb.svc.down_size > 0) {
-		audio->pb.ep_idx = lga_aoc_parse_ep_index(playback_service);
+		audio->pb.ep_idx = pb_ep;
 		audio->pb.available = true;
 	}
 
