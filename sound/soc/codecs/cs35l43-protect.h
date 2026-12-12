@@ -800,7 +800,10 @@ fail:
 
 static int prot_power(struct cs35l43_private *amp)
 {
-	return prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 1) ||
+	/* A latched fault must inhibit the pair even if the IRQ never ran. */
+	return prot_expect(amp->regmap, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ||
+	       prot_expect(amp->regmap, CS35L43_IRQ1_EINT_3, 0x400c1, 0) ||
+	       prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 1) ||
 	       prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x3721) ||
 	       prot_expect(amp->regmap, CS35L43_IRQ1_STS_2, 0x107, 7);
 }

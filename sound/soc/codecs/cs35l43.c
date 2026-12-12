@@ -1253,6 +1253,8 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 		if (!ret)
 			ret = regmap_write_bits(a->regmap, CS35L43_BLOCK_ENABLES,
 						CS35L43_AMP_EN_MASK, CS35L43_AMP_EN_MASK);
+		if (!ret && prot_power(a))
+			ret = -EIO;
 		if (!ret)
 			ret = a->limit_spi_clock(a, false);
 		if (ret || prot_power(a) || cs35l43_log_status(a) ||
