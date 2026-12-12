@@ -863,7 +863,7 @@ static void pvr_laguna_release_firmware(void *data)
  * pvr_laguna_request_signed_firmware() - Load and validate runtime rgx.fw.signed
  * @pvr_dev: Target PowerVR device.
  *
- * Firmware is supplied offline at runtime under /lib/firmware/google/rgx.fw.signed
+ * Firmware is supplied at runtime under the firmware search path as google/rgx.fw.signed
  * and is never embedded in kernel sources.
  *
  * Returns:
