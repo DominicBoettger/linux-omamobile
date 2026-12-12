@@ -69,23 +69,6 @@
 #define LGA_GPU_FABRIC_TRIG_OFF		0x40U
 #define LGA_GPU_FABRIC_ENABLE_BIT	BIT(15)
 #define LGA_GPU_FABRIC_MAX_STATES	32U
-#define LGA_GPU_FABRIC_MIN_UNSET	UINT_MAX
-
-static bool fabric_vote_enable = true;
-module_param(fabric_vote_enable, bool, 0644);
-MODULE_PARM_DESC(fabric_vote_enable,
-		 "Enable GPU-coupled 3-bus IRM fabric voting (FABHBW/MEMSS/GMC; default true)");
-
-static unsigned int fabric_vote_min_levels[3] = {
-	LGA_GPU_FABRIC_MIN_UNSET,
-	LGA_GPU_FABRIC_MIN_UNSET,
-	LGA_GPU_FABRIC_MIN_UNSET,
-};
-
-static unsigned int nr_fabric_vote_min_levels;
-module_param_array(fabric_vote_min_levels, uint, &nr_fabric_vote_min_levels, 0644);
-MODULE_PARM_DESC(fabric_vote_min_levels,
-		 "Override minimum PF-state levels (fabhbw,memss,gmc) where 0 is fastest");
 
 struct lga_gpu_opp {
 	unsigned long freq_hz;
@@ -253,17 +236,6 @@ static const struct lga_gpu_opp *lga_gpu_find_by_rate(const struct lga_gpu_pf_st
 	return NULL;
 }
 
-static u32 lga_gpu_fabric_min_level(const struct lga_gpu_pf_state *pf,
-				    unsigned int idx)
-{
-	u32 override = READ_ONCE(fabric_vote_min_levels[idx]);
-
-	if (override != LGA_GPU_FABRIC_MIN_UNSET)
-		return override;
-
-	return pf->dt_fabric_min_levels[idx];
-}
-
 static void lga_gpu_write_fabric_vote(struct lga_gpu_pf_state *pf, u8 level)
 {
 	const struct lga_gpu_fabric_vote *v, *idle;
@@ -282,19 +254,10 @@ static void lga_gpu_write_fabric_vote(struct lga_gpu_pf_state *pf, u8 level)
 	}
 
 	idle = &pf->fabric_votes[pf->nr_fabric_states - 1];
-	if (!READ_ONCE(fabric_vote_enable)) {
-		v0 = idle->v0;
-		v1 = idle->v1;
-		v2 = idle->v2;
-	} else {
-		v = &pf->fabric_votes[level];
-		v0 = clamp_t(u32, max(v->v0, lga_gpu_fabric_min_level(pf, 0)),
-			     0U, idle->v0);
-		v1 = clamp_t(u32, max(v->v1, lga_gpu_fabric_min_level(pf, 1)),
-			     0U, idle->v1);
-		v2 = clamp_t(u32, max(v->v2, lga_gpu_fabric_min_level(pf, 2)),
-			     0U, idle->v2);
-	}
+	v = &pf->fabric_votes[level];
+	v0 = clamp_t(u32, max(v->v0, pf->dt_fabric_min_levels[0]), 0U, idle->v0);
+	v1 = clamp_t(u32, max(v->v1, pf->dt_fabric_min_levels[1]), 0U, idle->v1);
+	v2 = clamp_t(u32, max(v->v2, pf->dt_fabric_min_levels[2]), 0U, idle->v2);
 
 	val = LGA_GPU_FABRIC_ENABLE_BIT |
 	      ((v0 & 0xfU) << 8) |
