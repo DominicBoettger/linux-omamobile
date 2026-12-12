@@ -1563,19 +1563,20 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 }
 
 /* A DOWN ring write publishes the entire span or fails. */
-static int lga_aoc_publish(struct lga_aoc_stream *st, size_t pos, size_t bytes)
+static int lga_aoc_publish(struct lga_aoc_stream *st, size_t bytes)
 {
 	struct lga_aoc_audio *audio = st->audio;
-	void *frames = st->substream->runtime->dma_area + pos;
+	static const u8 silence[3840 * 4];
 	ssize_t written;
 
 	if (!bytes)
 		return 0;
 
 	/* Ignore every caller byte, including the PREPARED prefix. */
-	memset(frames, 0, bytes);
+	if (bytes > sizeof(silence))
+		return -EINVAL;
 
-	written = lga_aoc_ipc_write(audio->aoc_dev, st->svc.index, frames, bytes);
+	written = lga_aoc_ipc_write(audio->aoc_dev, st->svc.index, silence, bytes);
 	if (written == bytes)
 		return 0;
 
@@ -1633,7 +1634,7 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 			 * after the source has acknowledged START.
 			 */
 			st->prefill_sent = true;
-			ret = lga_aoc_publish(st, 0, frames_to_bytes(runtime, queued));
+			ret = lga_aoc_publish(st, frames_to_bytes(runtime, queued));
 			if (!ret)
 				ret = lga_aoc_amp_clock(st, true);
 			if (ret) {
@@ -1780,7 +1781,7 @@ static int lga_aoc_pcm_ack(struct snd_soc_component *component,
 	if (runtime->state == SNDRV_PCM_STATE_PREPARED)
 		return st->prefill_sent ? -EPIPE : 0;
 
-	return lga_aoc_publish(st, st->write_pos, st->write_bytes);
+	return lga_aoc_publish(st, st->write_bytes);
 }
 
 /* Mixer kcontrols */

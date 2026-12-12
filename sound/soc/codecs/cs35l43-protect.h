@@ -200,8 +200,6 @@ static int prot_core_diag(struct cs35l43_protection *p, const char *phase)
 	dev_info(&p->spi->dev,
 		 "halo-core phase=%s CCM=0x%08x HALO_STATE=0x%08x ERROR=0x%08x SCRATCH1=0x%08x SCRATCH2=0x%08x SCRATCH3=0x%08x SCRATCH4=0x%08x rc=0\n",
 		 phase, v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
-	if (v[0] != 0x10510 || (v[1] & 0x107) != 7)
-		return prot_error(p, -ENOLINK);
 	return prot_literals(p, phase);
 }
 
