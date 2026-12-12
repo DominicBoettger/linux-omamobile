@@ -41,6 +41,9 @@ struct cs35l43_protection {
 	struct spi_device *spi;
 	struct delayed_work monitor;
 	const struct firmware *delta;
+	const struct firmware *loading_model;
+	size_t model_pos;
+	unsigned int model_writes;
 	bool applied;
 	int error;
 	bool mpu_locked;
@@ -92,26 +95,32 @@ static int prot_sample(struct cs35l43_protection *p, const char *phase)
 }
 
 /*
- * Only outside prot_write(). Read the same six words as the HALO error
- * handler on the private uncached map, without its status clear writes.
+ * Use the private wire format directly. At rom there is no DSP regmap
+ * yet, and locked runs inside its write callback. Do not recurse into
+ * that map or invoke the HALO error handler, which clears the status.
  */
 static int prot_vio(struct cs35l43_protection *p, const char *phase)
 {
 	struct device *dev = &p->spi->dev;
-	u32 pair[6];
+	u8 request[6] = {};
+	__be32 pair[6];
 	int ret;
 
-	ret = regmap_bulk_read(p->dsp.regmap, CS35L43_DSP1_MPU_XM_VIO_STATUS - 4,
-			       pair, ARRAY_SIZE(pair));
+	put_unaligned_be32(BIT(31) | (CS35L43_DSP1_MPU_XM_VIO_STATUS - 4), request);
+	ret = spi_write_then_read(p->spi, request, sizeof(request), pair, sizeof(pair));
 	if (ret) {
 		dev_err(dev, "mpu-vio phase=%s rc=%d\n", phase, ret);
 		return prot_error(p, ret);
 	}
 	dev_info(dev,
 		 "mpu-vio phase=%s XM_ADDR=0x%08x XM=0x%08x YM_ADDR=0x%08x YM=0x%08x PM_ADDR=0x%08x PM=0x%08x rc=0\n",
-		 phase, pair[0], pair[1], pair[2], pair[3], pair[4], pair[5]);
+		 phase, be32_to_cpu(pair[0]), be32_to_cpu(pair[1]), be32_to_cpu(pair[2]),
+		 be32_to_cpu(pair[3]), be32_to_cpu(pair[4]), be32_to_cpu(pair[5]));
 	return 0;
 }
+
+static int prot_model_write(struct cs35l43_protection *p, u32 reg,
+			    const void *payload, size_t bytes);
 
 static int prot_write(void *ctx, const void *buf, size_t len)
 {
@@ -130,6 +139,14 @@ static int prot_write(void *ctx, const void *buf, size_t len)
 	     v != CS35L43_MBOX_CMD_AUDIO_PLAY && v != CS35L43_MBOX_CMD_AUDIO_PAUSE &&
 	     v != CS35L43_MBOX_CMD_PREVENT_HIBERNATE))
 		return prot_error(a, -EPERM);
+	/* setup_algs populates the list after WMFW, before the first BIN write. */
+	if (a->loading_model && !list_empty(&a->dsp.alg_regions)) {
+		if (a->error)
+			return a->error;
+		ret = prot_model_write(a, reg, buf + 6, len - 6);
+		if (ret)
+			return prot_error(a, ret);
+	}
 	ret = spi_write(a->spi, buf, len);
 	if (ret)
 		return prot_error(a, ret);
@@ -138,7 +155,7 @@ static int prot_write(void *ctx, const void *buf, size_t len)
 		if (a->mpu_locked)
 			return prot_error(a, -EIO);
 		a->mpu_locked = true;
-		return prot_sample(a, "locked");
+		return prot_sample(a, "locked") ?: prot_vio(a, "locked");
 	}
 	return 0;
 }
@@ -289,6 +306,45 @@ static bool prot_region(const struct cs_dsp_alg_region *region, u32 end)
 }
 
 /* Validate all destinations before writing. Packed offsets are byte offsets. */
+/*
+ * The generic loader can skip a block or swallow a transport error.
+ * While it holds pwr_lock, check each transfer against the pinned BIN
+ * and the loaded regions without performing recursive regmap I/O.
+ */
+static int prot_model_write(struct cs35l43_protection *p, u32 reg,
+			    const void *payload, size_t bytes)
+{
+	const struct firmware *fw = p->loading_model;
+	const struct wmfw_coeff_item *item;
+	struct cs_dsp_alg_region *region;
+	unsigned int type, off, addr;
+
+	lockdep_assert_held(&p->dsp.pwr_lock);
+	if (p->dsp.fw_id != 0x1820d6 || p->dsp.fw_id_version != 0x071d01 ||
+	    p->model_pos > fw->size || fw->size - p->model_pos < sizeof(*item))
+		return -EBADMSG;
+	item = (const void *)(fw->data + p->model_pos);
+	off = le16_to_cpu(item->offset);
+	type = le16_to_cpu(item->type);
+	if (bytes != le32_to_cpu(item->len) || bytes > 552 || (bytes | off) & 3 ||
+	    bytes > fw->size - p->model_pos - sizeof(*item) || item->offset32 ||
+	    (type != WMFW_ADSP2_XM && type != WMFW_HALO_XM_PACKED))
+		return -EBADMSG;
+	region = cs_dsp_find_alg_region(&p->dsp, type, le32_to_cpu(item->id));
+	if (!region || !prot_region(region, off + bytes) ||
+	    region->ver != le32_to_cpu(item->ver) >> 8)
+		return -EBADMSG;
+	if (type == WMFW_ADSP2_XM)
+		addr = CS35L43_DSP1_XMEM_UNPACKED24_0 + region->base * 4;
+	else
+		addr = CS35L43_DSP1_XMEM_PACKED_0 + (region->base * 3 & ~3U);
+	if (reg != addr + off || memcmp(payload, item->data, bytes))
+		return -EBADMSG;
+	p->model_pos += sizeof(*item) + bytes;
+	p->model_writes++;
+	return 0;
+}
+
 enum prot_op { PROT_VALIDATE, PROT_WRITE, PROT_VERIFY };
 
 static int prot_coeff(struct cs_dsp *dsp, const struct firmware *fw,
@@ -422,11 +478,19 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
 	struct cs35l43_protection *p = container_of(dsp, struct cs35l43_protection, dsp);
 	int ret;
 
-	/* The generic coefficient loader can log and swallow write failures. */
+	/* CP4A loads coefficients before initializing the control caches. */
+	if (!list_empty(&dsp->alg_regions))
+		return -EINVAL;
+	p->model_pos = sizeof(struct wmfw_coeff_hdr);
+	p->model_writes = 0;
+	p->loading_model = in->model;
 	ret = cs_dsp_power_up(dsp, in->program, cs35l43_program[side].name,
-			      NULL, NULL, "Protection");
-	if (ret)
-		return ret;
+			      in->model, cs35l43_model[side].name, "Protection");
+	p->loading_model = NULL;
+	if (ret || p->error)
+		return ret ?: p->error;
+	if (p->model_pos != in->model->size || p->model_writes != 323)
+		return -EBADMSG;
 	if (dsp->fw_id != 0x1820d6 || dsp->fw_id_version != 0x071d01)
 		return -EINVAL;
 	*phase = "model";
@@ -434,13 +498,13 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
 	if (!ret)
 		ret = prot_coeff(dsp, in->delta, true, PROT_VALIDATE);
 	if (!ret)
-		ret = prot_coeff(dsp, in->model, false, PROT_WRITE);
-	if (!ret)
 		ret = prot_coeff(dsp, in->model, false, PROT_VERIFY);
 	if (ret)
 		return ret;
 
 	ret = prot_sample(p, "tuned");
+	if (!ret)
+		ret = prot_vio(p, "tuned");
 	if (ret)
 		return ret;
 	*phase = "MEM_RDY";
@@ -705,6 +769,8 @@ static int prot_init(struct cs35l43_private *amp)
 	    (ref & CS35L43_PLL_FORCE_EN_MASK))
 		return -EIO;
 	ret = prot_sample(p, "rom");
+	if (!ret)
+		ret = prot_vio(p, "rom");
 	if (ret)
 		return ret;
 	dsp = &p->dsp;
