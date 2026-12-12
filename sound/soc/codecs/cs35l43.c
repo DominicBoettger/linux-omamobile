@@ -2722,8 +2722,13 @@ static int cs35l43_component_probe(struct snd_soc_component *component)
 		return ret;
 
 	guard(mutex)(&cs35l43->err_lock);
+	ret = wm_adsp2_component_probe(&cs35l43->dsp, component);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&cs35l43->amp_lock);
 	cs35l43->component = component;
-	return wm_adsp2_component_probe(&cs35l43->dsp, component);
+	return 0;
 }
 
 static void cs35l43_component_remove(struct snd_soc_component *component)
@@ -2937,6 +2942,8 @@ static void cs35l43_release_dsp(struct cs35l43_private *cs35l43)
 		pm_runtime_put_noidle(cs35l43->dev);
 	}
 
+	/* A recovery already running at IRQ teardown can unmask the mailbox. */
+	cs35l43_mask_irqs(cs35l43);
 	cancel_work_sync(&cs35l43->dsp.boot_work);
 	wm_adsp2_remove(&cs35l43->dsp);
 }
@@ -3084,10 +3091,8 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 	ret = devm_request_threaded_irq(cs35l43->dev, cs35l43->irq, NULL,
 					cs35l43_irq, IRQF_ONESHOT | IRQF_SHARED |
 					irq_pol, "cs35l43", cs35l43);
-	if (ret) {
-		cs35l43_mask_irqs(cs35l43);
+	if (ret)
 		goto err_dsp;
-	}
 
 	ret = snd_soc_register_component(cs35l43->dev,
 					&soc_component_dev_cs35l43,
