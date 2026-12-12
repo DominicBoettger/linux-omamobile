@@ -101,7 +101,9 @@ MODULE_PARM_DESC(cdm_tasks_stride,
 #define PVR_LAGUNA_TZ_BUF_TIMEOUT_MS		30000U
 #define PVR_LAGUNA_TZ_MSG_TIMEOUT_MS		30000U
 
-/* Firmware trailer constants (DDK 25.x layout table at body_end - 4 KiB). */
+/* Firmware trailer constants: with both ABIs the trailer starts at
+ * body_end - 4 KiB, and its layout table follows its header.
+ */
 #define PVR_LAGUNA_FW_BLOCK_SIZE		SZ_4K
 #define PVR_LAGUNA_FW_LAYOUT_MAX_ENTRIES	16U
 #define PVR_LAGUNA_FW_BUILD_ID_LEN		24U
@@ -2155,7 +2157,7 @@ static void pvr_laguna_irq_clear(struct pvr_device *pvr_dev)
 
 	pvr_cr_write32(pvr_dev, VOLCANIC_CR_IRQ_OS0_EVENT_CLEAR,
 		       status ? status : VOLCANIC_CR_IRQ_OS0_EVENT_CLEAR_MASK);
-	/* Read-back fence matching RGXAckIrqDedicated. */
+	/* Read back to post the clear before the IRQ thread continues. */
 	(void)pvr_cr_read32(pvr_dev, VOLCANIC_CR_IRQ_OS0_EVENT_CLEAR);
 }
 
