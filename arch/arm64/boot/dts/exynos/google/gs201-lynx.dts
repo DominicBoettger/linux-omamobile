@@ -11,6 +11,7 @@
 /dts-v1/;
 
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
 #include "gs201.dtsi"
 
 / {
@@ -455,6 +456,35 @@
 			#gpio-cells = <2>;
 			interrupt-controller;
 			#interrupt-cells = <2>;
+		};
+	};
+};
+
+/*
+ * Rear flash LED: TI LM3644 at 0x63 on PERIC1 USI15 (Google's I2C bus 15,
+ * shared with the camera EEPROM at 0x50 and the P9222 wireless charger at
+ * 0x61), HWEN on gpp8-2, as on the Pixel 7 and 7 Pro: stock lynx's live
+ * tree has hsi2c_15 at 400 kHz, the flash-en pin state on gpp8-2 and the
+ * LWIS flash-lm3644 node at 0x63. Torch only, with cheetah's bring-up cap.
+ * Disabled until the torch overlay.
+ */
+&usi15 {
+	samsung,mode = <USI_MODE_I2C>;
+};
+
+&hsi2c_15 {
+	clock-frequency = <400000>;
+
+	led-controller@63 {
+		compatible = "ti,lm3644";
+		reg = <0x63>;
+		enable-gpios = <&gpp8 2 GPIO_ACTIVE_HIGH>;
+
+		led {
+			function = LED_FUNCTION_TORCH;
+			color = <LED_COLOR_ID_WHITE>;
+			led-sources = <1 2>;
+			led-max-microamp = <50000>;
 		};
 	};
 };
