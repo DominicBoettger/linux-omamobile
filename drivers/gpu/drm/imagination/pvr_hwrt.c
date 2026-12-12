@@ -75,7 +75,7 @@ err_put_free_lists:
 	return err;
 }
 
-/* RGXCalcMListSize for 71.2.2448.1212: three PM address spaces, two pipes. */
+/* MList size for 71.2.2448.1212: three PM address spaces, two pipes. */
 static u32 laguna_mlist_size(u64 pages)
 {
 	u32 pte, pde, pce;
@@ -300,7 +300,7 @@ static int laguna_hwrt_init_registers(struct pvr_hwrt_dataset *hwrt,
 	tiles_y = ALIGN(DIV_ROUND_UP(args->height, 32), 4) * samples_y;
 	region_bytes = tiles_x * tiles_y * sizeof(u32);
 	/* Mesa's GEOM stream carries the layer size rounded down to whole pages for
-	 * a single layer. Stock TA+0x88 instead has zero strides in that case.
+	 * a single layer. The TA command takes zero strides then (TA+0x88).
 	 */
 	hwrt->laguna_te_psg = BIT(17) | (args->layers > 1 ?
 		DIV_ROUND_UP_ULL(region_bytes, SZ_4K) : region_bytes / SZ_4K);

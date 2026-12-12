@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
- * Laguna DDK 25.3 and 26.1 Volcanic FWIF ABI definitions for Tensor G5 (Laguna).
+ * Laguna Volcanic FWIF ABI 33 and 41 definitions for Tensor G5 (Laguna).
  *
  * All structure sizes and field offsets are verified against the GPL-2.0
  * Tensor G5 (lga/production, BVNC 71.2.2448.1212) kernel interface and locked
@@ -17,8 +17,8 @@
 
 #include "pvr_rogue_fwif_shared.h"
 
-/* CP4A production FW and libsrv_um agree on the 176-byte TA payload.
- * Unnamed words are kept at their stock offsets pending producer evidence.
+/* The CP4A production FW takes a 176-byte TA payload. Unnamed words keep
+ * their offsets until their meaning is measured.
  */
 struct pvr_laguna_cmd_ta {
 	struct rogue_fwif_cmd_geom_frag_shared shared;
@@ -54,7 +54,7 @@ static_assert(offsetof(struct pvr_laguna_cmd_ta, word_78) == 0x78);
 static_assert(offsetof(struct pvr_laguna_cmd_ta, flags) == 0x90);
 static_assert(offsetof(struct pvr_laguna_cmd_ta, pr_fence) == 0xa0);
 
-/* CP4A production CMD3D and CMD3DPR use the same layout. Both contain
+/* The production CMD3D and CMD3DPR use the same layout. Both contain
  * the complete PBE bank and separate load and SPM background triples.
  */
 struct pvr_laguna_cmd_3d {
@@ -82,8 +82,8 @@ struct pvr_laguna_cmd_3d {
 	u64 scissor;
 	u64 depth_bias[2];
 	u64 word_b0;
-	/* CP4A SetupZLSState seeds the load bases. Setup3DCommand copies
-	 * them to the store bases for both the full and PR commands.
+	/* The store bases repeat the load bases, in both the full and the
+	 * PR command.
 	 */
 	u64 depth_load_base;
 	u64 depth_store_base;
@@ -136,7 +136,7 @@ static_assert(offsetof(struct pvr_laguna_cmd_3d, stencil_layer_stride) == 0x228)
 #define PVR_LAGUNA_FW_OSINIT_OFF		(PVR_LAGUNA_FW_CONFIG_HEAP_OFFSET + 0x10000U)
 #define PVR_LAGUNA_FW_SYSINIT_OFF		(PVR_LAGUNA_FW_CONFIG_HEAP_OFFSET + 0x20000U)
 
-/* DDK 25.3 KCCB / FWCCB geometry and command encoding. */
+/* KCCB / FWCCB geometry and command encoding. */
 #define PVR_LAGUNA_KCCB_NUMCMDS_LOG2		7U
 #define PVR_LAGUNA_KCCB_NUMCMDS			((u32)BIT(PVR_LAGUNA_KCCB_NUMCMDS_LOG2))
 #define PVR_LAGUNA_FWCCB_NUMCMDS_LOG2		5U
@@ -156,7 +156,7 @@ static_assert(offsetof(struct pvr_laguna_cmd_3d, stencil_layer_stride) == 0x228)
 #define PVR_LAGUNA_KCCB_RTN_CMD_EXECUTED	BIT(0)
 #define PVR_LAGUNA_KCCB_RTN_CLEANUP_BUSY	BIT(1)
 
-/* DDK 25.3 FWCCB command types (RGXCheckFirmwareCCB jump table). */
+/* FWCCB command types. */
 #define PVR_LAGUNA_FWCCB_CMD_ZSBUFFER_BACKING		(101U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_FWCCB_CMD_ZSBUFFER_UNBACKING		(102U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_FWCCB_CMD_FREELIST_GROW		(103U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
@@ -168,7 +168,7 @@ static_assert(offsetof(struct pvr_laguna_cmd_3d, stencil_layer_stride) == 0x228)
 #define PVR_LAGUNA_FWCCB_CMD_REQUEST_GPU_RESTART	(109U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_FWCCB_CMD_FW_PAGEFAULT		(112U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 
-/* DDK 25.3 Client CCB (cCCB) command types (DumpCCB / RGXCmdHelperAcquireCmdCCB). */
+/* Client CCB (cCCB) command types. */
 #define PVR_LAGUNA_CCB_CMD_DM_BIT		BIT(15)
 #define PVR_LAGUNA_CCB_CMD_TYPE_TA		(201U | PVR_LAGUNA_CMD_MAGIC_SHIFTED | \
 						 PVR_LAGUNA_CCB_CMD_DM_BIT)
@@ -190,7 +190,7 @@ static_assert(offsetof(struct pvr_laguna_cmd_3d, stencil_layer_stride) == 0x228)
 #define PVR_LAGUNA_CCB_CMD_TYPE_FENCE_PR	(215U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 #define PVR_LAGUNA_CCB_CMD_TYPE_PADDING		(221U | PVR_LAGUNA_CMD_MAGIC_SHIFTED)
 
-/* DDK 25.3 Client CCB command header (16 bytes; no Rogue workest trailer). */
+/* Client CCB command header (16 bytes; no Rogue workest trailer). */
 struct pvr_laguna_fwif_ccb_cmd_header {
 	u32 cmd_type;
 	u32 cmd_size;
@@ -200,7 +200,7 @@ struct pvr_laguna_fwif_ccb_cmd_header {
 
 static_assert(sizeof(struct pvr_laguna_fwif_ccb_cmd_header) == 16);
 
-/* DDK 25.3 Volcanic RGXFWIF_CMDCDM flags (at cmd_cdm + 0x40). */
+/* Volcanic CDM command flags (at cmd_cdm + 0x40). */
 #define PVR_LAGUNA_CDM_FLAG_WGP_CHECKSUM	BIT(0)
 #define PVR_LAGUNA_CDM_FLAG_PREVENT_ALL_OVERLAP	BIT(1)
 #define PVR_LAGUNA_CDM_FLAG_USRM_RECONFIG	BIT(3)
@@ -218,7 +218,7 @@ static_assert(sizeof(struct pvr_laguna_fwif_ccb_cmd_header) == 16);
 #define PVR_LAGUNA_TPU_TAG_CDM_CTRL_DEFAULT	0x2000000020ULL
 
 /*
- * DDK 25.3 Volcanic RGXFWIF_CDM_REGISTERS (56 bytes, loaded at CMDCDM + 0x08).
+ * Volcanic CDM registers (56 bytes, loaded at CMDCDM + 0x08).
  * Matches the live Volcanic firmware register-load order:
  *   +0x00: CR 0x17a8 (TPU_BORDER_COLOUR_TABLE_CDM)
  *   +0x08: CR 0x1878 (TPU_TAG_CDM_CTRL)
@@ -249,7 +249,7 @@ static_assert(offsetof(struct pvr_laguna_fwif_cdm_regs, cdm_context_state_base_a
 static_assert(offsetof(struct pvr_laguna_fwif_cdm_regs, cdm_item) == 0x30);
 
 /*
- * DDK 25.3 Volcanic RGXFWIF_CMDCDM (120 bytes; 136 bytes / 0x88 with 16-byte
+ * Volcanic CDM command (120 bytes; 136 bytes / 0x88 with 16-byte
  * cCCB command header as DMA-loaded by the Volcanic firmware CDM kick path).
  */
 struct pvr_laguna_fwif_cmd_cdm {
@@ -273,15 +273,14 @@ static_assert(offsetof(struct pvr_laguna_fwif_cmd_cdm, usc_tasks_stride) == 0x4c
 static_assert(offsetof(struct pvr_laguna_fwif_cmd_cdm, wgp_checksum) == 0x58);
 
 /*
- * RGXFWIF_CMDTDM, the TQ_TDM command of DDK 26.1 lga/production (0x38
- * bytes), as libsrv_um RGXTQSubmitTDM and TDMQueueTransfer build it.
+ * The TQ_TDM command of the ABI 41 production firmware (0x38 bytes).
  */
 struct pvr_laguna_fwif_cmd_tdm {
 	u32 frame_num;
 	u32 pad_04;
 	/* Context store buffer, 0x180 bytes per core. */
 	u64 ctx_store_base;
-	/* Stock writes 0x20 to both words. */
+	/* 0x20 in both words. */
 	u32 word_10[2];
 	u64 ctrl_stream_base;
 	u32 eot_pds_info;
@@ -303,11 +302,11 @@ static_assert(offsetof(struct pvr_laguna_fwif_cmd_tdm, flags) == 0x30);
 #define PVR_LAGUNA_TDM_CTX_STORE_PER_CORE	0x180U
 #define PVR_LAGUNA_TDM_FLAG_SINGLE_CORE		BIT(7)
 
-/* DDK 25.3 Client CCB control structure size (32 bytes, RGXCreateCCB). */
+/* Client CCB control structure size (32 bytes). */
 #define PVR_LAGUNA_FWIF_CCCB_CTL_SIZE		32U
 
 /*
- * DDK 25.3 Volcanic init config flags for Laguna (BVNC 71.2.2448.1212):
+ * Volcanic init config flags for Laguna (BVNC 71.2.2448.1212):
  *  - BIT(4):  POW_RASCALDUST (enable-firmware-managed-spu-power = 1)
  *  - BIT(6):  FBCDC_V3_1_EN (system FBCDC v3.1+ enabled)
  *  - BIT(10): pipelined datamasters init flag
@@ -325,19 +324,19 @@ static_assert(offsetof(struct pvr_laguna_fwif_cmd_tdm, flags) == 0x30);
 #define PVR_LAGUNA_ACTIVE_PM_LATENCY_MS		1U
 #define PVR_LAGUNA_HWPERF_BVNC_FEATURE_FLAGS	0x0003c701U
 
-/* DDK 25.3 OS-FW connection states in RGXFWIF_CONNECTION_CTL. */
+/* OS-FW connection states in the connection control structure. */
 #define PVR_LAGUNA_FW_CONN_OS_OFFLINE		0U
 #define PVR_LAGUNA_FW_CONN_OS_READY		1U
 #define PVR_LAGUNA_FW_CONN_OS_ACTIVE		2U
 
-/* DDK 25.3 Volcanic MMU cache invalidation flags (_PrepareAndSubmitCacheCommand). */
+/* Volcanic MMU cache invalidation flags. */
 #define PVR_LAGUNA_MMUCACHE_FLAGS_PT		0x1U
 #define PVR_LAGUNA_MMUCACHE_FLAGS_PD		0x2U
 #define PVR_LAGUNA_MMUCACHE_FLAGS_PC		0x4U
 #define PVR_LAGUNA_MMUCACHE_FLAGS_CTX_ALL	0x800U
 #define PVR_LAGUNA_MMUCACHE_FLAGS_INTERRUPT	0x4000000U
 
-/* DDK 25.3 Volcanic Data Master IDs (matches RGXFWIF_DM). */
+/* Volcanic Data Master IDs. */
 #define PVR_LAGUNA_DM_GP			0U
 #define PVR_LAGUNA_DM_TDM			1U
 #define PVR_LAGUNA_DM_GEOM			2U
@@ -346,10 +345,10 @@ static_assert(offsetof(struct pvr_laguna_fwif_cmd_tdm, flags) == 0x30);
 #define PVR_LAGUNA_DM_RAY			5U
 #define PVR_LAGUNA_DM_MAX			9U
 
-/* DDK 25.3 context compatibility flags. */
+/* Context compatibility flags. */
 #define PVR_LAGUNA_CTX_COMPAT_HAS_DEFER_COUNT	BIT(1)
 
-/* DDK 25.3 RGXFWIF_CLEANUP_TYPE (verified against RGXFWRequest*CleanUp). */
+/* Firmware cleanup request types. */
 #define PVR_LAGUNA_CLEANUP_FWCOMMONCONTEXT	0U
 #define PVR_LAGUNA_CLEANUP_HWRTDATA		1U
 #ifdef CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41
@@ -362,7 +361,7 @@ static_assert(offsetof(struct pvr_laguna_fwif_cmd_tdm, flags) == 0x30);
 #define PVR_LAGUNA_CLEANUP_HWRTDATA_AND_FL	4U
 #endif
 
-/* DDK 25.3 Volcanic 40-bit GPU execution heap bases passed in SYSINIT. */
+/* Volcanic 40-bit GPU execution heap bases passed in SYSINIT. */
 #define PVR_LAGUNA_PDS_EXEC_BASE		0xDA00000000ULL
 #define PVR_LAGUNA_USC_EXEC_BASE		0xE000000000ULL
 #define PVR_LAGUNA_FBCDC_STATE_BASE		0xEC00000000ULL
@@ -377,10 +376,10 @@ static_assert(offsetof(struct pvr_laguna_fwif_cmd_tdm, flags) == 0x30);
 #define PVR_LAGUNA_POW_UNITS_MASK		0x3U
 #define PVR_LAGUNA_RAC_UNITS_MASK		0x3U
 
-/* DDK 25.3 FW boot stage written to RGX_CR_SCRATCH14 (0x0870). */
+/* FW boot stage written to CR SCRATCH14 (0x0870). */
 #define PVR_LAGUNA_FW_BOOT_INIT_DONE		13U
 
-/* Auxiliary FW structure sizes verified on ARM64 DDK 25.3 lga/production. */
+/* Auxiliary FW structure sizes of the production firmware. */
 #define PVR_LAGUNA_FWIF_HWRINFOBUF_SIZE		2464U
 #define PVR_LAGUNA_FWIF_GPU_UTIL_FW_SIZE	10256U
 #define PVR_LAGUNA_FWIF_HWPERFDATA_SIZE		40U
@@ -388,7 +387,7 @@ static_assert(offsetof(struct pvr_laguna_fwif_cmd_tdm, flags) == 0x30);
 #define PVR_LAGUNA_FWIF_HWPERF_CTL_SIZE		4096U
 #define PVR_LAGUNA_FWIF_TRACE_BUF_DWORDS	4096U
 
-/* DDK 25.3 HWRINFOBUF layout (2464 bytes total: 16x144 B records + 9 DMs). */
+/* HWRINFOBUF layout (2464 bytes total: 16x144 B records + 9 DMs). */
 #define PVR_LAGUNA_HWRINFOBUF_MAX_ENTRIES	16U
 #define PVR_LAGUNA_HWRINFOBUF_COUNTER_OFF	0x900U
 #define PVR_LAGUNA_HWRINFOBUF_WRITE_IDX_OFF	0x904U
@@ -452,7 +451,7 @@ static_assert(sizeof(struct pvr_laguna_fwif_dma_addr) == 16);
 static_assert(offsetof(struct pvr_laguna_fwif_dma_addr, fw_addr) == 8);
 #endif
 
-/* DDK 25.3 FW HWPerf data header (40 bytes, RGXSetupFirmware). */
+/* FW HWPerf data header (40 bytes). */
 struct pvr_laguna_fwif_hwperf_data {
 	u32 ridx;
 	u32 widx;
@@ -466,7 +465,7 @@ static_assert(sizeof(struct pvr_laguna_fwif_hwperf_data) == PVR_LAGUNA_FWIF_HWPE
 static_assert(offsetof(struct pvr_laguna_fwif_hwperf_data, buf_size) == 0x0c);
 static_assert(offsetof(struct pvr_laguna_fwif_hwperf_data, filter) == 0x20);
 
-/* DDK 25.3 FW HWPerf runtime config (40 bytes, META DMA addr at +0x18). */
+/* FW HWPerf runtime config (40 bytes, META DMA addr at +0x18). */
 struct pvr_laguna_fwif_hwperf_rtcfg {
 	u64 reserved_00;
 	struct pvr_laguna_fwif_dma_addr l1_buf_dma_addr;
@@ -701,7 +700,7 @@ static_assert(offsetof(struct pvr_laguna_fwif_hwrinfobuf, dm_overrun_cnt) ==
 static_assert(offsetof(struct pvr_laguna_fwif_hwrinfobuf, dm_rejected_cnt) ==
 	      PVR_LAGUNA_HWRINFOBUF_REJECTED_OFF);
 
-/* RGXFWIF_HWRTDATA, lga/production in DDK 25.3 and 26.1. */
+/* HWRT data of the production firmware, ABI 33 and 41. */
 struct pvr_laguna_fwif_hwrtdata {
 	u64 catalogues[10];
 	u64 pm_render_state;
@@ -739,7 +738,7 @@ static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, rta) == 0x78);
 static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, tail_ptrs) == 0x98);
 static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, cleanup_state) == 0xc0);
 
-/* RGXFWIF_FREELIST in the non-interactive Laguna production firmware. */
+/* Freelist of the non-interactive Laguna production firmware. */
 struct pvr_laguna_fwif_freelist {
 	u64 freelist_dev_addr;
 	u64 state_dev_addr;
@@ -808,7 +807,7 @@ struct pvr_laguna_kccb_cmd_kick {
 
 static_assert(sizeof(struct pvr_laguna_kccb_cmd_kick) == 28);
 
-/* Production DDK 26.1 has no per-kick workload-estimation word. */
+/* The ABI 41 production firmware has no per-kick workload-estimation word. */
 struct pvr_laguna_kccb_cmd_combined_kick {
 	struct pvr_laguna_kccb_cmd_kick ta;
 	struct pvr_laguna_kccb_cmd_kick frag;
@@ -936,7 +935,7 @@ struct pvr_laguna_fwif_fwccb_cmd {
 static_assert(sizeof(struct pvr_laguna_fwif_fwccb_cmd) == 112);
 static_assert(offsetof(struct pvr_laguna_fwif_fwccb_cmd, data) == 8);
 
-/* DDK 25.3 Volcanic RGXFWIF_FWMEMCONTEXT (DUAL_MEMCTX enabled on 71.2.2448.1212). */
+/* Volcanic FW memory context (dual memory contexts on 71.2.2448.1212). */
 struct pvr_laguna_fwif_fwmemcontext {
 	u64 pc_dev_paddr;
 	u32 page_cat_base_reg_set;
@@ -956,7 +955,7 @@ static_assert(offsetof(struct pvr_laguna_fwif_fwmemcontext, fbc_state_id_mask) =
 static_assert(offsetof(struct pvr_laguna_fwif_fwmemcontext, fw_mem_ctx_flags) == 0x28);
 static_assert(offsetof(struct pvr_laguna_fwif_fwmemcontext, pc_pm_dev_paddr) == 0x38);
 
-/* DDK 25.3/26.1 suspend state for the single geometry core on Laguna. */
+/* Suspend state for the single geometry core on Laguna. */
 struct pvr_laguna_fwif_geomctx_state {
 	u64 dce_cmd0;
 	u32 dce_cmd1;
@@ -977,7 +976,7 @@ struct pvr_laguna_fwif_fragctx_state {
 static_assert(offsetof(struct pvr_laguna_fwif_fragctx_state, isp_store) == 8);
 static_assert(sizeof(struct pvr_laguna_fwif_fragctx_state) == 112);
 
-/* DDK 25.3 Volcanic RGXFWIF_COMPUTECTX_STATE. */
+/* Volcanic compute context state. */
 struct pvr_laguna_fwif_computectx_state {
 	u32 ctx_state_flags;
 	u32 pad_04;
@@ -986,7 +985,7 @@ struct pvr_laguna_fwif_computectx_state {
 static_assert(sizeof(struct pvr_laguna_fwif_computectx_state) == 16);
 static_assert(offsetof(struct pvr_laguna_fwif_computectx_state, enabled_units_mask) == 0x08);
 
-/* DDK 25.3 Volcanic RGXFWIF_CDM_REGISTERS_CSWITCH (SUPPORT_TRUSTED_DEVICE). */
+/* Volcanic CDM context-switch registers (trusted device layout). */
 struct pvr_laguna_fwif_cdm_regs_cswitch {
 	u64 cdm_context_pds0;
 	u64 cdm_context_pds1;
@@ -1003,7 +1002,7 @@ struct pvr_laguna_fwif_cdm_regs_cswitch {
 } __aligned(8);
 static_assert(sizeof(struct pvr_laguna_fwif_cdm_regs_cswitch) == 96);
 
-/* DDK 25.3 Volcanic RGXFWIF_FWCOMMONCONTEXT (488 bytes on lga/production). */
+/* Volcanic FW common context (488 bytes in the production firmware). */
 struct pvr_laguna_fwif_fwcommoncontext {
 	u32 cccb_ctl_fw_addr;
 	u32 cccb_fw_addr;
@@ -1117,7 +1116,7 @@ struct pvr_laguna_fwif_fwtransfercontext {
 } __aligned(8);
 static_assert(sizeof(struct pvr_laguna_fwif_fwtransfercontext) == PVR_LAGUNA_FWCOMMONCONTEXT_SIZE);
 
-/* DDK 25.3 KM alignment check table (28 KM values + UM placeholder). */
+/* Alignment check table (28 kernel values + user placeholder). */
 #define PVR_LAGUNA_ALIGN_CHECKS_KM_COUNT	28U
 #define PVR_LAGUNA_ALIGN_CHECKS_UM_MAX		128U
 #define PVR_LAGUNA_ALIGN_CHECKS_TOTAL_SIZE \

@@ -103,7 +103,7 @@
 #define PVR_LAGUNA_TZ_BUF_TIMEOUT_MS		30000U
 #define PVR_LAGUNA_TZ_MSG_TIMEOUT_MS		30000U
 
-/* Firmware trailer constants (DDK 25.x layout table at body_end - 4 KiB). */
+/* Firmware trailer constants (25.x layout table at body_end - 4 KiB). */
 #define PVR_LAGUNA_FW_BLOCK_SIZE		SZ_4K
 #define PVR_LAGUNA_FW_LAYOUT_MAX_ENTRIES	16U
 #define PVR_LAGUNA_FW_BUILD_ID_LEN		24U
@@ -668,7 +668,7 @@ static int pvr_laguna_parse_fw_layout(const u8 *body, u32 body_size,
 	    (u64)hdr_len + (u64)entry_num * entry_size > PVR_LAGUNA_FW_BLOCK_SIZE)
 		return -EINVAL;
 
-	/* The Pixel footer and the DDK header describe separate interfaces. */
+	/* The Pixel footer and the firmware header describe separate interfaces. */
 	if (le32_to_cpu(info.info_version) < 2)
 		return -EPROTONOSUPPORT;
 	if (hdr_len < sizeof(info) + sizeof(version))
@@ -2511,7 +2511,7 @@ static void pvr_laguna_irq_clear(struct pvr_device *pvr_dev)
 
 	pvr_cr_write32(pvr_dev, VOLCANIC_CR_IRQ_OS0_EVENT_CLEAR,
 		       status ? status : VOLCANIC_CR_IRQ_OS0_EVENT_CLEAR_MASK);
-	/* Read-back fence matching RGXAckIrqDedicated. */
+	/* Read back to post the clear before the IRQ thread continues. */
 	(void)pvr_cr_read32(pvr_dev, VOLCANIC_CR_IRQ_OS0_EVENT_CLEAR);
 }
 
@@ -3143,9 +3143,9 @@ void pvr_laguna_note_fw_irq(struct pvr_device *pvr_dev)
 }
 
 /*
- * DDK 26.1 rgxfwutils.c, RGXMMUCacheInvalidateKickAndWait: the FW writes
- * the supplied update value after invalidation. The KCCB return slot can
- * already belong to another command by the time the waiter runs.
+ * The FW writes the supplied update value after the invalidation. The
+ * KCCB return slot can already belong to another command by the time the
+ * waiter runs, so the waiter watches the update value.
  */
 static int pvr_laguna_mmucache_wait(struct pvr_device *dev, u32 flags, bool prove_irq)
 {
@@ -3410,7 +3410,7 @@ int pvr_laguna_fw_stop(struct pvr_device *pvr_dev)
 }
 
 /*
- * The DDK exposes enabled OPPs in ascending frequency order. Fabric vote
+ * The firmware takes enabled OPPs in ascending frequency order. Fabric vote
  * triplets in the PF-state clock node are in descending frequency order.
  */
 static int pvr_laguna_read_opp_info(struct pvr_device *pvr_dev)

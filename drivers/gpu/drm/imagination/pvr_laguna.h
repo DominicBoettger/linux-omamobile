@@ -41,8 +41,8 @@
  * with stencil. Each format is one linear plane of 1 (S8), 2 (D16), 4
  * (X8D24, D24S8, D32F) or 8 (D32S8) bytes per pixel; a base that is used
  * is the image address, 16-byte aligned; an unused base is 0. Both layer
- * strides are the image's layer stride, as stock writes them for every
- * format, and cover the plane. ISP_BGOBJDEPTH: <= 0xffff for U16, <=
+ * strides are the image's layer stride, for every format, and cover the
+ * plane. ISP_BGOBJDEPTH: <= 0xffff for U16, <=
  * 0xffffff for D24S8, any 32 bits for F32Z and EXT. Without LGA3 the ICD
  * sends only the LGA2 shape (zformat 1, both bases equal). Not covered
  * yet: multisampling (step D), compression, twiddled layout.
@@ -55,7 +55,7 @@
  * including none (a depth/stencil-only pass) and several (MRT). The ICD
  * owns what its partial-render background reloads for them. A pass
  * with no colour attachment may set ISP_ZLSCTL bit 0 (depth-only
- * render), as CP4A SetupTAKick does for it. Without LGA4 a fragment job
+ * render). Without LGA4 a fragment job
  * has PBE state for colour attachment zero only and ISP_ZLSCTL bit 0
  * clear.
  */
@@ -66,8 +66,7 @@
  * dataset may have 2, 4 or 8 samples (still one layer), and a fragment
  * job on it carries ISP_AA = log2(samples) in the fragment stream's
  * isp_aa; the kernel checks it against the dataset and writes it to
- * both words at command +0x3c and +0x40, as libsrv_um Setup3DCommand
- * does from the 3D kick's +0x10 (SetupTAKick). A depth/stencil
+ * both words at command +0x3c and +0x40. A depth/stencil
  * attachment keeps its 1x ZLS_WORD0/WORD2; both layer strides are the
  * layer stride, which holds the samples, and cover
  * pitch * rows * samples. Without LGA5 an HWRT dataset has one sample
@@ -82,8 +81,8 @@
  * context) is a TDM job: its main stream holds ctx_store_base (u64),
  * ctrl_stream_base (u64), eot_pds_info, eot_pds_code, eot_pds_data and a
  * reserved word of 0 (u32 each), and no extension header. The kernel
- * packs it into the firmware's TQ_TDM command as libsrv_um RGXTQSubmitTDM
- * does, with the frame number, 0x20 in the two words at +0x10, and flags
+ * packs it into the firmware's TQ_TDM command, with the frame number,
+ * 0x20 in the two words at +0x10, and flags
  * bit 7 for DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_SINGLE_CORE. It checks:
  * the context store buffer is 128-byte aligned and lies with 0x180 bytes
  * per core (one core with SINGLE_CORE) inside one GPU mapping of the
@@ -298,7 +297,7 @@ struct pvr_laguna_data {
 	void *fw_shared_cpu;
 	struct drm_mm_node fw_secure_rsvd;
 
-	/* DDK 25.3 FWIF objects allocated in the Trusty pre-mapped FW heap. */
+	/* FWIF objects allocated in the Trusty pre-mapped FW heap. */
 	struct pvr_fw_object *fwif_connection_ctl_obj;
 	struct pvr_fw_object *fwif_osinit_obj;
 	struct pvr_fw_object *fwif_sysinit_obj;

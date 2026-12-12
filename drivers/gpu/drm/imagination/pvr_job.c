@@ -243,8 +243,8 @@ static int pvr_laguna_pack_geom(struct pvr_job *job, void *stream, u32 len,
 	if (err)
 		return err;
 
-	/* CP4A sets bits 1 and 9 at 0xa1dd8/0xa1de8. ValidateDrawState
-	 * (0x7dd54..0x7dd6c) sets bit 0 for negative-one-to-one depth clip.
+	/* Bits 1 and 9 are always set; bit 0 selects the negative-one-to-one
+	 * depth clip.
 	 */
 	if (decoded.regs.te_psg != set->laguna_te_psg)
 		return -EINVAL;
@@ -299,8 +299,8 @@ struct pvr_laguna_zls {
 };
 
 /* One linear depth/stencil plane, its view shared by both aspects.
- * CP4A SetupZLSState (vulkan.powervr.so 0xa37b0) takes ZFORMAT from the
- * format, writes the image address as the depth base and the stencil
+ * The ZLS state takes ZFORMAT from the format, the image address as the
+ * depth base and the stencil
  * base for each aspect the format has (0 otherwise), and the view's
  * layer stride as both layer strides. Word 1 has inclusive limits. The
  * row pitch, layer stride and allocation dimensions belong to the image;
@@ -313,17 +313,16 @@ struct pvr_laguna_zls {
  * stencil), U16 (D16) and EXT (D32S8). Without it only the shared D24S8
  * of PVR_LAGUNA_QUIRK_D24S8.
  *
- * Stock has no sample factor in these words: a multisampled image keeps
- * its 1x size and pitch, and ImageGetSubresourceInfo reserves
- * samples * bpp * width * height per layer, so the samples are part of
- * the layer stride only.
+ * These words have no sample factor: a multisampled image keeps its 1x
+ * size and pitch, and a layer holds samples * bpp * width * height
+ * bytes, so the samples are part of the layer stride only.
  *
  * The ZLS stores a linear plane with its row pitch rounded up to 8
  * pixels, whatever word 2 says (r7diag-7: a 611-pixel plane programmed
  * with a 612-pixel pitch was stored at 616, 0x30b0 bytes past its end
- * into the next allocation). Stock aligns every depth/stencil pitch to 8
- * pixels, for every format and sample count, so the programmed pitch is
- * the stored one. Take only such a pitch; then the stride check below
+ * into the next allocation). With every depth/stencil pitch aligned to 8
+ * pixels, for every format and sample count, the programmed pitch is the
+ * stored one. Take only such a pitch; then the stride check below
  * covers what the store writes. A refusal is logged (rate limited), as
  * the client would otherwise only see -EINVAL from the submit.
  */
@@ -348,8 +347,8 @@ pvr_laguna_validate_zls(struct pvr_device *pvr_dev, const struct rogue_fwif_cmd_
 				      PVR_LAGUNA_ZLSCTL_SSTORE | PVR_LAGUNA_ZLSCTL_ZLOAD |
 				      PVR_LAGUNA_ZLSCTL_SLOAD | PVR_LAGUNA_ZLSCTL_ZONLY))
 		return -EINVAL;
-	/* CP4A SetupTAKick sets the depth-only render bit when the pass has
-	 * no colour attachment; that pass needs the colour attachments quirk.
+	/* The depth-only render bit belongs to a pass with no colour
+	 * attachment; that pass needs the colour attachments quirk.
 	 */
 	if ((regs->isp_zlsctl & PVR_LAGUNA_ZLSCTL_ZONLY) &&
 	    (!pvr_device_has_uapi_quirk(pvr_dev, PVR_LAGUNA_QUIRK_COLOR_ATTACHMENTS) ||
@@ -418,12 +417,11 @@ pvr_laguna_validate_zls(struct pvr_device *pvr_dev, const struct rogue_fwif_cmd_
 	return 0;
 }
 
-/* CP4A libsrv_um Setup3DCommand (0x62e00), ordinary single-view color
- * pass. Width and tile count are packed by Mesa. Stock allows a lower
- * tile count via the kick override, bounded by the HWRT's sample mode.
- * PVRSRVSetupTilesInFlight (0x53500) returns 0/1/2 for 2/4/8 dwords.
- * Mesa derives both USC width and pipe_width from that output-register
- * width; the stock command stores the helper result at +0x10.
+/* Ordinary single-view color pass. Width and tile count are packed by
+ * Mesa. A lower tile count is allowed through the kick override, bounded
+ * by the HWRT's sample mode. The tiles-in-flight code is 0/1/2 for 2/4/8
+ * output-register dwords; Mesa derives both USC width and pipe_width from
+ * that width, and the command holds the code at +0x10.
  */
 static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 				struct pvr_laguna_cmd_3d *out)
@@ -457,8 +455,8 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 		return err;
 
 	/* The command carries a PBE state for each of eight colour
-	 * attachments; CP4A QueueSubmit writes both background triples
-	 * whether or not a pass has colour. Without the colour attachments
+	 * attachments and both background triples whether or not a pass has
+	 * colour. Without the colour attachments
 	 * quirk the ICD's partial-render reload covers colour attachment zero
 	 * only, so exactly that one is taken.
 	 */
@@ -482,9 +480,9 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 
 	/* The initial background and the SPM reload share the tag enable.
 	 * A clear-only duplicate has no texture PDS code, data or shared
-	 * registers. PDS heap offset zero is reserved for VDM sync. CP4A
-	 * QueueSubmit (0x6fb70..0x6fb90) writes both triples to each
-	 * command, with the SPM background starting at +0x1e0.
+	 * registers. PDS heap offset zero is reserved for VDM sync. Each
+	 * command carries both triples, with the SPM background starting at
+	 * +0x1e0.
 	 */
 	if (!lower_32_bits(regs->pds_bgnd[0]) ||
 	    !lower_32_bits(regs->pds_pr_bgnd[0]) || !upper_32_bits(regs->pds_pr_bgnd[0]) ||
@@ -514,11 +512,10 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	out->pipe_width = width;
 	out->isp_aa[0] = set->laguna_aa_mode;
 	out->isp_aa[1] = set->laguna_aa_mode;
-	/* SetupTAKick 0xa2340..0xa2350 ORs the background state into
-	 * +0x38, and SetupZLSState ORs the stencil clear byte into it. The
-	 * depth clear at +0x34 is a field of every command; without ZLS
-	 * state ZFORMAT is F32Z, so it holds the binary32 clear depth that
-	 * the attachment keeps in tile memory.
+	/* +0x38 holds the background state ORed with the stencil clear
+	 * byte. The depth clear at +0x34 is a field of every command;
+	 * without ZLS state ZFORMAT is F32Z, so it holds the binary32 clear
+	 * depth that the attachment keeps in tile memory.
 	 */
 	out->background_control = regs->isp_bgobjvals;
 	out->depth_clear = regs->isp_bgobjdepth;
@@ -549,13 +546,12 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	static_assert(sizeof(out->spm_background) == sizeof(regs->pds_pr_bgnd));
 	memcpy(out->spm_background, regs->pds_pr_bgnd, sizeof(out->spm_background));
 	out->sample_positions = common->multi_sample_ctl;
-	out->flags = BIT(21); /* !kick.bit8 in Setup3DCommand, ordinary pass */
+	out->flags = BIT(21); /* ordinary pass */
 	if (zls_ext) {
-		/* CP4A SetupZLSState sets kick bits 9 and 10 when the format
-		 * has depth and stencil, even for a read-only aspect, and
-		 * Setup3DCommand turns them into K9/K10. DBIAS_IS_INT follows
-		 * an integer ZFORMAT; neither depends on ZSTORE. Setup3DCommand
-		 * mirrors both load bases for stores.
+		/* K9/K10 are set when the format has depth and stencil, even
+		 * for a read-only aspect. DBIAS_IS_INT follows an integer
+		 * ZFORMAT; neither depends on ZSTORE. The store bases mirror
+		 * both load bases.
 		 */
 		if (zls.depth)
 			out->flags |= BIT(7);
@@ -585,7 +581,7 @@ static int pvr_laguna_render_job_init(struct pvr_job *job, struct drm_pvr_job *a
 	void *stream, *cmd;
 	int err;
 
-	/* CP4A attachment reload is implemented for a single layer, and for
+	/* Attachment reload is implemented for a single layer, and for
 	 * more than one sample only with the multisample quirk.
 	 */
 	if (job->hwrt->hwrt_dataset->max_rts != 1 ||
@@ -1277,7 +1273,7 @@ static bool can_combine_jobs(struct pvr_job *a, struct pvr_job *b)
 					    &geom_job->base.s_fence->scheduled);
 }
 
-/* CP4A writes the same unshifted table addresses to TA and 3D. A
+/* TA and 3D take the same unshifted table addresses. A
  * final batch has a PR companion and a full fragment for the same slice.
  * PR can have different PBE and event state; its tables must agree.
  */
@@ -1292,7 +1288,7 @@ static int pvr_laguna_finish_ta(struct pvr_job *geom, struct pvr_job *partial,
 	    full->ctx != geom->ctx || full->hwrt != geom->hwrt ||
 	    !can_combine_jobs(geom, partial))
 		return -EINVAL;
-	/* PBE/EOT may differ. The Z/S aspect state is cloned by Stock. */
+	/* PBE/EOT may differ. The Z/S aspect state is the same in both. */
 	if (pr->zls_control != frag->zls_control || pr->depth_clear != frag->depth_clear ||
 	    pr->background_control != frag->background_control ||
 	    pr->depth_load_base != frag->depth_load_base ||
@@ -1306,8 +1302,8 @@ static int pvr_laguna_finish_ta(struct pvr_job *geom, struct pvr_job *partial,
 	if (pr->scissor != frag->scissor || pr->depth_bias[0] != frag->depth_bias[0])
 		return -EINVAL;
 
-	/* CP4A RGXKickTA: +0x78 = (K & 3) == 3, +0x90 bits 0/1
-	 * mark the first and final TA (0x60e9c, 0x60f14..24, 0x60fb8).
+	/* TA command: +0x78 = (K & 3) == 3, +0x90 bits 0/1 mark the first
+	 * and final TA of a slice.
 	 * Every supported group starts and finishes the slice in one kick.
 	 */
 	ta->word_78 = 1;

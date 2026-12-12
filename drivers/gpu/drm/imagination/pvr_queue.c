@@ -97,10 +97,8 @@ static int get_ctx_state_size(struct pvr_device *pvr_dev, enum drm_pvr_job_type 
 			return sizeof(struct pvr_laguna_fwif_computectx_state);
 		return sizeof(struct rogue_fwif_compute_ctx_state);
 	case DRM_PVR_JOB_TYPE_TRANSFER_FRAG:
-		/* A Laguna TDM context has no context state: stock DDK 26.1
-		 * (rgxtdmtransfer.c) passes no context state memdesc to
-		 * FWCommonContextAllocate(), and RGXFWIF_FWTDMCONTEXT is the
-		 * common context alone.
+		/* A Laguna TDM context has no context state: the firmware's
+		 * TDM context is the common context alone.
 		 */
 		if (pvr_dev->laguna)
 			return 0;

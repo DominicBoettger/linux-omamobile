@@ -96,7 +96,7 @@ free_list_create_kernel_structure(struct pvr_file *pvr_file,
 					args->grow_threshold, args->grow_num_pages, alignment))
 			return -EINVAL;
 
-		/* Stock reserves two lines before the PFNs. The exact table
+		/* Two lines are reserved before the PFNs. The exact table
 		 * offset aligns the first backed entry to a cache line.
 		 */
 		required_size += 2 * LAGUNA_SLC_LINE_SIZE;
@@ -254,7 +254,7 @@ laguna_free_list_set_state(struct pvr_free_list *fl, struct pvr_laguna_fwif_free
 	fw->update_new_ready_pages = 0;
 
 	/* The low five bits and the final three words belong to hardware.
-	 * Stock preserves them during reconstruction.
+	 * Reconstruction preserves them.
 	 */
 	state->base_and_flags = base | (state->base_and_flags & (LAGUNA_FL_BASE_ALIGNMENT - 1));
 	state->stack_top = fl->current_pages - 1;
@@ -457,7 +457,7 @@ static int pvr_free_list_reserve_id(struct pvr_free_list *fl)
 
 	if (dev->laguna) {
 		/* A delayed firmware request must never match a recycled ID.
-		 * Stock reserves bit 63 to mark failed reconstruction replies.
+		 * Bit 63 is reserved to mark failed reconstruction replies.
 		 */
 		long last = atomic_long_fetch_add_unless(&dev->laguna->last_freelist_id,
 							 1, LONG_MAX);

@@ -21,11 +21,11 @@ config DRM_POWERVR
 	  If "M" is selected, the module will be called powervr.
 
 config DRM_POWERVR_LAGUNA_FW_ABI_41
-	bool "Laguna firmware ABI 41 (DDK 26.1)"
+	bool "Laguna firmware ABI 41 (firmware release 26.1)"
 	depends on DRM_POWERVR
 	help
 	  Select the firmware interface shipped with the CP4A Rango image.
-	  Leave disabled for the CP3A firmware (ABI 33, DDK 25.3).
+	  Leave disabled for the CP3A firmware (ABI 33, release 25.3).
 	  The driver checks the catalogue entry against the selected firmware
 	  interface before staging the image. This affects the Laguna backend only.
 
