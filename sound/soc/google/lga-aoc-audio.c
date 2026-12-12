@@ -332,6 +332,12 @@ struct lga_aoc_stream {
 	atomic_t in_pump;
 	atomic_t xfer_pos;
 	size_t period_accum;
+	/* One interleaved playback transfer, from copy through ack. */
+	struct task_struct *writer;
+	snd_pcm_uframes_t write_end;
+	size_t write_pos;
+	size_t write_bytes;
+	bool prefill_sent;
 	/* Playback: what the AoC has consumed from the EP ring since prepare */
 	u64 consumed;
 	u32 rd_last;		/* the ring's DOWN read counter, last seen */
@@ -404,8 +410,8 @@ static struct work_struct lga_aoc_audio_detach_work;
  * further by the EP ring, so that every committed frame fits into it. The
  * card keeps its two playback channels. The vendor driver also offers
  * mmap, through its own mmap op that maps the EP ring; frames reach the
- * ring here only through the copy op, so playback offers no mmap. Frames
- * the copy op has written are in the ring and cannot be taken back, so
+ * ring here only through committed writes, so playback offers no mmap.
+ * Frames published to the ring cannot be taken back, so
  * playback refuses rewinds (PipeWire rewinds on a follower resync). It
  * also requires appl_ptr updates through the kernel, so that no mapped
  * control page moves appl_ptr past that check, as q6asm-dai does.
@@ -1165,13 +1171,62 @@ err_mics:
 }
 
 /*
+ * The pointer can represent less than one turn. A full buffer between
+ * observations would alias to no progress at all. Do not invent period
+ * interrupts to reconstruct the missing positions.
+ */
+static int lga_aoc_update_playback(struct lga_aoc_stream *st, u32 rd)
+{
+	struct snd_pcm_substream *sub = st->substream;
+	struct snd_pcm_runtime *runtime = sub->runtime;
+	size_t buffer = snd_pcm_lib_buffer_bytes(sub);
+	snd_pcm_uframes_t hw, frame;
+	u32 delta = rd - st->rd_last;
+	size_t unseen;
+	u64 periods;
+	u32 pos;
+
+	guard(pcm_stream_lock)(sub);
+	if (!atomic_read(&st->running))
+		return 0;
+
+	/*
+	 * A previous partial period may still be invisible to ALSA,
+	 * or a status query may already have picked it up. Count from
+	 * the last position ALSA actually saw, not the last mailbox.
+	 */
+	hw = runtime->status->hw_ptr % runtime->buffer_size;
+	unseen = atomic_read(&st->xfer_pos) + buffer - frames_to_bytes(runtime, hw);
+	if (unseen >= buffer)
+		unseen -= buffer;
+	if (delta >= buffer - unseen)
+		return -EPIPE;
+
+	st->consumed += delta;
+	st->rd_last = rd;
+	div_u64_rem(st->consumed, buffer, &pos);
+	atomic_set(&st->xfer_pos, pos);
+	periods = div_u64(st->consumed, snd_pcm_lib_period_bytes(sub));
+
+	/* The final fragment of a drain may not cross a period boundary. */
+	frame = bytes_to_frames(runtime, pos);
+	if (periods != st->period_seen ||
+	    (runtime->state == SNDRV_PCM_STATE_DRAINING &&
+	     runtime->control->appl_ptr % runtime->buffer_size == frame &&
+	     hw != frame)) {
+		st->period_seen = periods;
+		snd_pcm_period_elapsed_under_stream_lock(sub);
+	}
+
+	return 0;
+}
+
+/*
  * The playback position, as the vendor driver's EP interrupt keeps it: wait
  * for the ring's mailbox (or 10 ms, the vendor timer), read how many bytes
  * the AoC has consumed from the EP ring since prepare, and report each
  * completed period. The position is consumption by the AoC, not the
- * transfer into the ring: the application writes straight into the ring
- * (lga_aoc_pcm_copy()), so the AoC can never consume more than was
- * committed.
+ * transfer into the ring. Only committed frames reach the ring.
  */
 static int lga_aoc_playback_pos(void *data)
 {
@@ -1186,16 +1241,17 @@ static int lga_aoc_playback_pos(void *data)
 
 		while (!kthread_should_stop() && atomic_read(&st->running)) {
 			struct snd_pcm_substream *sub = st->substream;
-			size_t buf_bytes, period_bytes;
-			u64 periods;
-			u32 rd, rem;
+			u32 rd;
 			int ret;
 
 			ret = lga_aoc_mbox_wait(audio->aoc_dev,
 						st->svc.mbox_index,
 						&st->mbox_seen, poll);
-			if (ret == -EINVAL)	/* no mailbox: the timer alone */
+			if (ret == -EINVAL) {
+				/* No mailbox: the timer alone. */
 				schedule_timeout_interruptible(poll);
+				ret = 0;
+			}
 
 			atomic_set(&st->in_pump, 1);
 			/* Pairs with smp_mb() in hw_free/prepare */
@@ -1206,28 +1262,17 @@ static int lga_aoc_playback_pos(void *data)
 				break;
 			}
 
-			buf_bytes = snd_pcm_lib_buffer_bytes(sub);
-			period_bytes = snd_pcm_lib_period_bytes(sub);
-			/* Only the mailbox's -EINVAL falls back to the timer */
-			if (ret != -ENODEV)
+			if (ret >= 0)
 				ret = lga_aoc_ipc_ring_read_count(audio->aoc_dev,
 								  st->svc.index,
 								  LGA_AOC_DIR_DOWN,
 								  &rd);
-			if (ret < 0) {
-				atomic_set(&st->running, 0);
-			} else if (buf_bytes && period_bytes) {
-				/* The counter is free running: add the 32-bit delta */
-				st->consumed += (u32)(rd - st->rd_last);
-				st->rd_last = rd;
-				div_u64_rem(st->consumed, buf_bytes, &rem);
-				atomic_set(&st->xfer_pos, rem);
-				periods = div_u64(st->consumed, period_bytes);
-				if (periods != st->period_seen) {
-					st->period_seen = periods;
-					if (atomic_read(&st->running))
-						snd_pcm_period_elapsed(sub);
-				}
+			if (!ret)
+				ret = lga_aoc_update_playback(st, rd);
+			if (ret < 0 && atomic_read(&st->running)) {
+				dev_err_ratelimited(audio->dev,
+						    "lost playback position: %d\n", ret);
+				snd_pcm_stop_xrun(sub);
 			}
 
 			atomic_set_release(&st->in_pump, 0);
@@ -1464,12 +1509,16 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 			dev_err(audio->dev, "EP ring not empty after setup\n");
 			return -EIO;
 		}
+		ret = lga_aoc_ipc_ring_read_count(audio->aoc_dev, st->svc.index,
+						  LGA_AOC_DIR_DOWN, &st->rd_last);
+		if (ret)
+			return ret;
+
+		st->writer = NULL;
+		st->prefill_sent = false;
 		st->consumed = 0;
 		st->period_seen = 0;
-		return lga_aoc_ipc_ring_read_count(audio->aoc_dev,
-						   st->svc.index,
-						   LGA_AOC_DIR_DOWN,
-						   &st->rd_last);
+		return 0;
 	}
 
 	/*
@@ -1490,6 +1539,28 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 	return lga_aoc_capture_setup(st, substream->runtime);
 }
 
+/* A DOWN ring write publishes the entire span or fails. */
+static int lga_aoc_publish(struct lga_aoc_stream *st, size_t pos, size_t bytes)
+{
+	struct lga_aoc_audio *audio = st->audio;
+	void *frames = st->substream->runtime->dma_area + pos;
+	ssize_t written;
+
+	if (!bytes)
+		return 0;
+
+	if (!READ_ONCE(audio->pb_unmuted))
+		memset(frames, 0, bytes);
+
+	written = lga_aoc_ipc_write(audio->aoc_dev, st->svc.index, frames, bytes);
+	if (written == bytes)
+		return 0;
+
+	dev_err_ratelimited(audio->dev, "EP ring write of %zu bytes failed: %zd\n",
+			    bytes, written);
+	return -EPIPE;
+}
+
 static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 			       struct snd_pcm_substream *substream, int cmd)
 {
@@ -1502,10 +1573,23 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+			struct snd_pcm_runtime *runtime = substream->runtime;
 			struct lga_aoc_cmd_out_source src_cmd = {
 				.source = st->ep_idx,
 				.on = 1,
 			};
+			snd_pcm_uframes_t queued = runtime->control->appl_ptr;
+
+			/*
+			 * Prepare and RESET start at offset zero. Under the
+			 * stream lock appl_ptr includes only completed acks,
+			 * even if another writer is between copy and ack.
+			 * A linked START may roll back to PREPARED after
+			 * publication. Never send that prefix twice.
+			 */
+			if (st->prefill_sent || runtime->status->hw_ptr ||
+			    queued > runtime->buffer_size)
+				return -EPIPE;
 
 			ret = lga_aoc_audio_cmd(audio, false,
 						LGA_AOC_CMD_OUT_SOURCE,
@@ -1514,11 +1598,23 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 			if (ret < 0)
 				return ret;
 			st->active_in_aoc = true;
-			ret = lga_aoc_amp_clock(st, true);
+			/*
+			 * Do not assume EP1 preserves data present at
+			 * source activation. Publish the prefill only
+			 * after the source has acknowledged START.
+			 */
+			st->prefill_sent = true;
+			ret = lga_aoc_publish(st, 0, frames_to_bytes(runtime, queued));
+			if (!ret)
+				ret = lga_aoc_amp_clock(st, true);
 			if (ret) {
 				int err = lga_aoc_playback_stop(st);
 
-				return err ?: ret;
+				if (err)
+					dev_err_ratelimited(audio->dev, "source stop failed: %d\n",
+							    err);
+				/* Never replay a possibly published prefix. */
+				return -EPIPE;
 			}
 		} else {
 			struct lga_aoc_audio_hdr data_cmd = { };
@@ -1585,14 +1681,10 @@ static snd_pcm_uframes_t lga_aoc_pcm_pointer(struct snd_soc_component *component
 }
 
 /*
- * Playback writes the application's frames straight into the EP ring, as
- * the vendor driver (aoc_audio_write(): free space check, copy from the
- * iterator, aoc_service_write() without blocking). The buffer is no larger
- * than the ring and the position counts what the AoC consumed, so the
- * ring always has room for what ALSA lets the application write; a full
- * ring is an error, as in the vendor driver. dma_area only stages the
- * frames. Capture keeps the default copy from dma_area, which the uplink
- * pump fills.
+ * PCM drops the stream lock around copy_from_iter(). Reserve the span
+ * before touching DMA memory and keep it through ack. A concurrent START
+ * can then publish the previously committed prefix without waiting for a
+ * user fault or including any of this transfer.
  */
 static int lga_aoc_pcm_copy(struct snd_soc_component *component,
 			    struct snd_pcm_substream *substream, int channel,
@@ -1600,28 +1692,66 @@ static int lga_aoc_pcm_copy(struct snd_soc_component *component,
 			    unsigned long bytes)
 {
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(component);
-	struct lga_aoc_stream *st = lga_aoc_substream_to_stream(audio, substream);
-	void *frames = substream->runtime->dma_area + pos;
-	ssize_t written;
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	struct lga_aoc_stream *st = &audio->pb;
+	void *frames = runtime->dma_area + pos;
+	snd_pcm_uframes_t appl;
 
 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
 		return copy_to_iter(frames, bytes, iter) == bytes ? 0 : -EFAULT;
 
-	if (copy_from_iter(frames, bytes, iter) != bytes)
+	scoped_guard(pcm_stream_lock, substream) {
+		if (st->writer)
+			return -EBUSY;
+
+		appl = runtime->control->appl_ptr;
+		if (pos != frames_to_bytes(runtime, appl % runtime->buffer_size) ||
+		    bytes > frames_to_bytes(runtime, snd_pcm_playback_avail(runtime)))
+			return -EINVAL;
+
+		st->writer = current;
+		st->write_pos = pos;
+		st->write_bytes = bytes;
+		st->write_end = appl + bytes_to_frames(runtime, bytes);
+		if (st->write_end >= runtime->boundary)
+			st->write_end -= runtime->boundary;
+	}
+
+	if (copy_from_iter(frames, bytes, iter) != bytes) {
+		guard(pcm_stream_lock)(substream);
+
+		st->writer = NULL;
 		return -EFAULT;
+	}
+
+	/* Keep muted prefill silent even if unmuted before START. */
 	if (!READ_ONCE(audio->pb_unmuted))
 		memset(frames, 0, bytes);
+	return 0;
+}
 
-	written = lga_aoc_ipc_write(audio->aoc_dev, st->svc.index, frames,
-				    bytes);
-	if (written == bytes)
+/* The non-atomic front end serializes ack and trigger with a mutex. */
+static int lga_aoc_pcm_ack(struct snd_soc_component *component,
+			   struct snd_pcm_substream *substream)
+{
+	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(component);
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	struct lga_aoc_stream *st = &audio->pb;
+
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
 		return 0;
 
-	dev_err_ratelimited(audio->dev, "EP ring write of %lu bytes failed: %zd\n",
-			    bytes, written);
-	if (written == -ENOSPC)
-		return -EFAULT;
-	return written < 0 ? written : -EIO;
+	/* FORWARD and SYNC_PTR can advance appl_ptr without a copy. */
+	if (st->writer != current)
+		return -EINVAL;
+	st->writer = NULL;
+	if (runtime->control->appl_ptr != st->write_end)
+		return -EINVAL;
+
+	if (runtime->state == SNDRV_PCM_STATE_PREPARED)
+		return st->prefill_sent ? -EPIPE : 0;
+
+	return lga_aoc_publish(st, st->write_pos, st->write_bytes);
 }
 
 /* Mixer kcontrols */
@@ -1887,6 +2017,7 @@ static const struct snd_soc_component_driver lga_aoc_component_drv = {
 	.trigger = lga_aoc_pcm_trigger,
 	.pointer = lga_aoc_pcm_pointer,
 	.copy = lga_aoc_pcm_copy,
+	.ack = lga_aoc_pcm_ack,
 	.module_get_upon_open = 1,
 };
 
