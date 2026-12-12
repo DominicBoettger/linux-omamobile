@@ -782,13 +782,21 @@ static const struct cs_dsp_region cs35l43_dsp1_regions[] = {
 	{. type = WMFW_ADSP2_YM,	.base = CS35L43_DSP1_YMEM_UNPACKED24_0},
 };
 
+/*
+ * prot_init admits only the Rango stereo pair. Serialize both sides,
+ * including DAPM, workers, faults and teardown. Never acquire the PCM
+ * stream lock, DAPM locks or synchronously drain work under this mutex.
+ */
+static DEFINE_MUTEX(rango_lock);
+static struct cs35l43_private *rango_amps[2];
+static int cs35l43_pair_off(struct cs35l43_private *amp, int fault);
+
 #include "cs35l43-protect.h"
 
 static void cs35l43_inhibit(struct cs35l43_private *amp)
 {
-	guard(mutex)(&amp->amp_lock);
-	prot_error(amp->protection, -EIO);
-	cs35l43_amp_off(amp);
+	guard(mutex)(&rango_lock);
+	cs35l43_pair_off(amp, -EIO);
 }
 
 static void cs35l43_error_work(struct work_struct *wk)
@@ -1100,9 +1108,20 @@ static int cs35l43_amp_off(struct cs35l43_private *cs35l43)
 	unsigned int global, blocks;
 	int ret, err;
 
-	lockdep_assert_held(&cs35l43->amp_lock);
-	if (!cs35l43->amp_powered)
-		return 0;
+	lockdep_assert_held(&rango_lock);
+	if (!cs35l43->amp_powered) {
+		/* PLAY may have arrived even when no power write was attempted. */
+		if (!cs35l43->protection->playing)
+			return 0;
+		ret = prot_command(cs35l43, false);
+		if (prot_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ||
+		    prot_expect(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0)) {
+			/* Retain the full off obligation until readback succeeds. */
+			cs35l43->amp_powered = true;
+			return prot_error(cs35l43->protection, ret ?: -EIO);
+		}
+		return ret;
+	}
 
 	dev_info(cs35l43->dev, "cs35l43_main_amp_event PMD\n");
 	ret = cs35l43->limit_spi_clock(cs35l43, true);
@@ -1136,45 +1155,118 @@ static int cs35l43_amp_off(struct cs35l43_private *cs35l43)
 	return ret;
 }
 
-static int cs35l43_amp_sync(struct cs35l43_private *cs35l43)
+/* Keep the original error and try both sides even after a bus error. */
+static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 {
-	struct regmap *map = cs35l43->regmap;
-	int ret;
+	struct cs35l43_private *peer = NULL;
+	int ret, err;
 
-	lockdep_assert_held(&cs35l43->amp_lock);
-	if (!cs35l43->amp_requested || !cs35l43->clock_ready)
-		return cs35l43_amp_off(cs35l43);
-	if (cs35l43->amp_powered)
-		return 0;
-	ret = prot_command(cs35l43, true);
-	if (ret) {
-		prot_command(cs35l43, false);
-		return ret;
+	lockdep_assert_held(&rango_lock);
+	if (amp == rango_amps[0])
+		peer = rango_amps[1];
+	else if (amp == rango_amps[1])
+		peer = rango_amps[0];
+
+	if (fault) {
+		prot_error(amp->protection, fault);
+		if (peer)
+			prot_error(peer->protection, fault);
 	}
-
-	dev_info(cs35l43->dev, "cs35l43_main_amp_event PMU\n");
-	/* Even a failed transfer may have reached the part. */
-	cs35l43->amp_powered = true;
-	ret = regmap_multi_reg_write_bypassed(map, cs35l43_pup_patch,
-					      ARRAY_SIZE(cs35l43_pup_patch));
-	if (!ret)
-		ret = regmap_write(map, CS35L43_GLOBAL_ENABLES, 1);
-	if (!ret)
-		ret = regmap_update_bits(map, CS35L43_BLOCK_ENABLES,
-					 CS35L43_AMP_EN_MASK, CS35L43_AMP_EN_MASK);
-	if (ret) {
-		prot_error(cs35l43->protection, ret);
-		cs35l43_amp_off(cs35l43);
-		return ret;
+	ret = cs35l43_amp_off(amp);
+	if (peer) {
+		err = cs35l43_amp_off(peer);
+		ret = ret ?: err;
 	}
+	if (ret) {
+		prot_error(amp->protection, ret);
+		if (peer)
+			prot_error(peer->protection, ret);
+		dev_err(amp->dev, "stereo shutdown unverified: %d\n", ret);
+	}
+	return fault ?: ret;
+}
 
-	ret = cs35l43->limit_spi_clock(cs35l43, false);
-	if (ret || cs35l43_log_status(cs35l43)) {
-		prot_error(cs35l43->protection, ret ?: -EIO);
-		cs35l43_amp_off(cs35l43);
+static int cs35l43_output_check(struct cs35l43_private *amp, bool global)
+{
+	struct regmap *map = amp->regmap;
+	unsigned int fault;
+
+	if (prot_route(amp) || prot_active(amp->protection) ||
+	    regmap_read_bypassed(map, CS35L43_IRQ1_EINT_1, &fault) ||
+	    (fault & GENMASK(29, 18)) ||
+	    prot_expect(map, CS35L43_IRQ1_EINT_3, 0x400c1, 0) ||
+	    prot_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, global) ||
+	    prot_expect(map, CS35L43_BLOCK_ENABLES, U32_MAX, 0x3720))
 		return -EIO;
+	/* Normal playback has no PLL_FORCE. Only test lock with GLOBAL on. */
+	return global ? prot_expect(map, CS35L43_IRQ1_STS_2, 0x107, 7) : 0;
+}
+
+static int cs35l43_amp_sync(struct cs35l43_private *amp)
+{
+	struct cs35l43_private *a;
+	int i, ret;
+
+	lockdep_assert_held(&rango_lock);
+	if (!amp->amp_requested || !amp->clock_ready)
+		return cs35l43_pair_off(amp, 0);
+
+	/* Both delayed clock workers and both DAPM requests must agree. */
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		a = rango_amps[i];
+		if (!a || !a->component || prot_preloaded(a->protection))
+			return cs35l43_pair_off(amp, -ENODEV);
+		if (!a->amp_requested || !a->clock_ready)
+			return 0;
+	}
+	if (rango_amps[0]->amp_powered != rango_amps[1]->amp_powered)
+		return cs35l43_pair_off(amp, -EIO);
+	if (amp->amp_powered)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		ret = prot_command(rango_amps[i], true);
+		if (ret)
+			goto fail;
+	}
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		a = rango_amps[i];
+		/* Even a failed power transaction may have reached the part. */
+		a->amp_powered = true;
+		ret = regmap_multi_reg_write_bypassed(a->regmap, cs35l43_pup_patch,
+						      ARRAY_SIZE(cs35l43_pup_patch));
+		if (!ret)
+			ret = cs35l43_output_check(a, false);
+		if (!ret)
+			ret = regmap_write(a->regmap, CS35L43_GLOBAL_ENABLES, 1);
+		if (ret)
+			goto fail;
+	}
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		ret = cs35l43_output_check(rango_amps[i], true);
+		if (ret)
+			goto fail;
+	}
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		a = rango_amps[i];
+		ret = cs35l43_output_check(a, true);
+		if (!ret)
+			ret = regmap_write_bits(a->regmap, CS35L43_BLOCK_ENABLES,
+						CS35L43_AMP_EN_MASK, CS35L43_AMP_EN_MASK);
+		if (!ret)
+			ret = a->limit_spi_clock(a, false);
+		if (ret || prot_power(a) || cs35l43_log_status(a) ||
+		    prot_active(a->protection)) {
+			ret = ret ?: -EIO;
+			goto fail;
+		}
+		dev_info(a->dev, "cs35l43_main_amp_event PMU\n");
+		mod_delayed_work(system_wq, &a->protection->monitor, msecs_to_jiffies(200));
 	}
 	return 0;
+fail:
+	dev_err(amp->dev, "stereo enable failed: %d\n", ret);
+	return cs35l43_pair_off(amp, ret);
 }
 
 static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
@@ -1183,7 +1275,7 @@ static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
 
-	guard(mutex)(&cs35l43->amp_lock);
+	guard(mutex)(&rango_lock);
 	cs35l43->amp_requested = event == SND_SOC_DAPM_POST_PMU;
 	return cs35l43_amp_sync(cs35l43);
 }
@@ -1194,14 +1286,14 @@ static void cs35l43_clock_work(struct work_struct *work)
 						      struct cs35l43_private, clock_work);
 	int ret;
 
-	guard(mutex)(&cs35l43->amp_lock);
+	guard(mutex)(&rango_lock);
 	cs35l43->clock_ready = true;
 	ret = cs35l43_amp_sync(cs35l43);
 	if (ret)
 		dev_err(cs35l43->dev, "delayed amplifier enable failed: %d\n", ret);
 }
 
-/* The FE serializes clock edges. Never wait for work holding amp_lock. */
+/* The FE serializes clock edges. Never wait for work holding rango_lock. */
 int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running)
 {
 	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
@@ -1209,21 +1301,21 @@ int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running)
 	if (!running)
 		cancel_delayed_work_sync(&cs35l43->clock_work);
 
-	guard(mutex)(&cs35l43->amp_lock);
+	guard(mutex)(&rango_lock);
 	if (!running) {
 		cs35l43->clock_ready = false;
-		return cs35l43_amp_off(cs35l43);
+		return cs35l43_pair_off(cs35l43, 0);
 	}
 	if (!cs35l43->protection->initialized || cs35l43->protection->error ||
 	    !cs35l43->component || cs35l43->amp_powered || cs35l43->clock_ready)
-		return -EBUSY;
+		return cs35l43_pair_off(cs35l43, -EBUSY);
 
 	/*
-	 * Match the measured Rango sequence. PLL lock requires GLOBAL_EN,
-	 * so the lock bit cannot establish BCLK presence before power-up.
+	 * This delay is not a clock measurement. With no forced reference,
+	 * verify PLL lock after GLOBAL and before enabling either amplifier.
 	 */
 	if (!schedule_delayed_work(&cs35l43->clock_work, msecs_to_jiffies(3000)))
-		return -EBUSY;
+		return cs35l43_pair_off(cs35l43, -EBUSY);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(cs35l43_set_tdm_clock);
@@ -1465,6 +1557,11 @@ static irqreturn_t cs35l43_irq(int irq, void *data)
 	}
 
 	if (status[1] & CS35L43_PLL_UNLOCK_FLAG_RISE_EINT1_MASK) {
+		/* Normal unlock after both PMDs needs no recovery. */
+		scoped_guard(mutex, &rango_lock) {
+			if (cs35l43->amp_powered)
+				cs35l43_pair_off(cs35l43, -ENOLINK);
+		}
 		dev_info(cs35l43->dev, "PLL Unlock INT\n");
 		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_2,
 				CS35L43_PLL_UNLOCK_FLAG_RISE_EINT1_MASK);
@@ -2055,7 +2152,7 @@ static int cs35l43_component_probe(struct snd_soc_component *component)
 	if (ret)
 		return ret;
 
-	guard(mutex)(&cs35l43->amp_lock);
+	guard(mutex)(&rango_lock);
 	cs35l43->component = component;
 	return 0;
 }
@@ -2066,7 +2163,7 @@ static void cs35l43_component_remove(struct snd_soc_component *component)
 
 	/* Fault recovery uses the component to dispatch DAPM events. */
 	guard(mutex)(&cs35l43->err_lock);
-	scoped_guard(mutex, &cs35l43->amp_lock) {
+	scoped_guard(mutex, &rango_lock) {
 		cs35l43->component = NULL;
 		cs35l43->amp_requested = false;
 	}
@@ -2260,8 +2357,37 @@ static void cs35l43_mask_irqs(struct cs35l43_private *cs35l43)
 			dev_warn(cs35l43->dev, "Failed to mask IRQ bank %u\n", i + 1);
 }
 
+static int cs35l43_pair_join(struct cs35l43_private *amp)
+{
+	struct spi_device *spi = amp->protection->spi;
+	unsigned int side = spi_get_chipselect(spi, 0);
+	struct cs35l43_private *peer;
+
+	guard(mutex)(&rango_lock);
+	if (side >= ARRAY_SIZE(rango_amps) || rango_amps[side])
+		return -EBUSY;
+	peer = rango_amps[side ^ 1];
+	if (peer && peer->protection->spi->controller != spi->controller)
+		return -ENODEV;
+	rango_amps[side] = amp;
+	return 0;
+}
+
+static void cs35l43_pair_leave(struct cs35l43_private *amp)
+{
+	unsigned int side = spi_get_chipselect(amp->protection->spi, 0);
+
+	guard(mutex)(&rango_lock);
+	if (rango_amps[side] == amp) {
+		amp->clock_ready = false;
+		cs35l43_pair_off(amp, 0);
+		rango_amps[side] = NULL;
+	}
+}
+
 static void cs35l43_quiesce(struct cs35l43_private *cs35l43)
 {
+	cs35l43_pair_leave(cs35l43);
 	/* The IRQ is shared. Only detach this device's handler. */
 	cs35l43_mask_irqs(cs35l43);
 	devm_free_irq(cs35l43->dev, cs35l43->irq, cs35l43);
@@ -2411,7 +2537,6 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 	}
 
 	cs35l43->hibernate_state = CS35L43_HIBERNATE_NOT_LOADED;
-	mutex_init(&cs35l43->amp_lock);
 	INIT_DELAYED_WORK(&cs35l43->clock_work, cs35l43_clock_work);
 	mutex_init(&cs35l43->hb_lock);
 	mutex_init(&cs35l43->err_lock);
@@ -2456,11 +2581,17 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 	if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE)
 		cs35l43_pm_runtime_setup(cs35l43);
 
+	ret = cs35l43_pair_join(cs35l43);
+	if (ret)
+		goto err_dsp;
+
 	ret = devm_request_threaded_irq(cs35l43->dev, cs35l43->irq, NULL,
 					cs35l43_irq, IRQF_ONESHOT | IRQF_SHARED |
 					irq_pol, "cs35l43", cs35l43);
-	if (ret)
+	if (ret) {
+		cs35l43_pair_leave(cs35l43);
 		goto err_dsp;
+	}
 
 	/* Keep the shared line masked until our handler can inhibit the amp. */
 	ret = cs35l43_protect_irqs(cs35l43->regmap);

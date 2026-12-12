@@ -480,7 +480,11 @@ static int prot_set_mask(struct regmap *map, u32 reg, u32 value)
 	return ret;
 }
 
-/* CP4A DSP_AUDIO event checks, also used to qualify the silent handoff. */
+/*
+ * Report these reads independently of any older latched error. In
+ * particular a verified PAUSE can complete teardown after failed PLAY.
+ * prot_preloaded() still rejects any further start on the same boot.
+ */
 static int prot_live(struct cs35l43_protection *p)
 {
 	static const u32 regs[] = {
@@ -502,7 +506,7 @@ static int prot_live(struct cs35l43_protection *p)
 			return prot_error(p, -EIO);
 		}
 	}
-	return p->error;
+	return 0;
 }
 
 /* Select by chip select at input validation. Keep the two checks under
@@ -722,7 +726,7 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 	u32 state, allowed = play ? 0xc6 : 0x45;
 	int ret;
 
-	lockdep_assert_held(&amp->amp_lock);
+	lockdep_assert_held(&rango_lock);
 	if (play) {
 		ret = prot_preloaded(p);
 		if (!ret)
@@ -761,6 +765,11 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 	if (ret)
 		goto fail;
 	if (!play) {
+		/* A transition is not evidence that the FE can drop BCLK. */
+		if (state) {
+			ret = -EAGAIN;
+			goto fail;
+		}
 		p->playing = false;
 		return 0;
 	}
@@ -776,12 +785,11 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		p->applied = true;
 	}
 	phase = "pre-enable";
-	ret = prot_preloaded(p);
+	ret = prot_active(p);
 	if (!ret)
 		ret = prot_route(amp);
 	if (ret)
 		goto fail;
-	mod_delayed_work(system_wq, &p->monitor, msecs_to_jiffies(200));
 	return 0;
 
 fail:
@@ -803,13 +811,12 @@ static void prot_monitor(struct work_struct *work)
 						   struct cs35l43_protection, monitor);
 	struct cs35l43_private *amp = spi_get_drvdata(p->spi);
 
-	guard(mutex)(&amp->amp_lock);
+	guard(mutex)(&rango_lock);
 	if (!p->playing)
 		return;
 	if (prot_power(amp) || prot_route(amp) || prot_active(p)) {
-		prot_error(p, -EIO);
 		dev_err(amp->dev, "protection lost\n");
-		cs35l43_amp_off(amp);
+		cs35l43_pair_off(amp, -EIO);
 		return;
 	}
 	schedule_delayed_work(&p->monitor, msecs_to_jiffies(200));
@@ -821,11 +828,10 @@ static ssize_t protection_show(struct device *dev, struct device_attribute *attr
 	struct cs35l43_protection *p = amp->protection;
 	int len;
 
-	guard(mutex)(&amp->amp_lock);
+	guard(mutex)(&rango_lock);
 	if (prot_preloaded(p) || p->playing != amp->amp_powered ||
 	    (p->playing && (prot_active(p) || prot_power(amp) || prot_route(amp)))) {
-		prot_error(p, -EIO);
-		cs35l43_amp_off(amp);
+		cs35l43_pair_off(amp, -EIO);
 		return -EIO;
 	}
 
@@ -850,7 +856,7 @@ static void prot_exit(struct cs35l43_private *amp)
 	if (!p || !p->initialized)
 		return;
 	disable_delayed_work_sync(&p->monitor);
-	guard(mutex)(&amp->amp_lock);
+	guard(mutex)(&rango_lock);
 	amp->clock_ready = false;
 	cs35l43_amp_off(amp);
 	p->playing = false;
