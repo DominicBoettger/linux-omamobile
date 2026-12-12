@@ -1193,6 +1193,7 @@ static int lga_aoc_playback_pos(void *data)
 			size_t buf_bytes, period_bytes;
 			u64 periods;
 			u32 rd, rem, delta;
+			unsigned long dt;
 			int ret, mret;
 
 			ret = lga_aoc_mbox_wait(audio->aoc_dev,
@@ -1221,8 +1222,10 @@ static int lga_aoc_playback_pos(void *data)
 								  &rd);
 			if (ret < 0) {
 				dev_warn(audio->dev,
-					 "ep1pos: dt=%lu read_count %d, position stops\n",
-					 jiffies - st->start_jiffies, ret);
+					 "ep1pos: dt=%lu %s %d, position stops\n",
+					 jiffies - st->start_jiffies,
+					 mret == -ENODEV ? "mbox_wait" : "read_count",
+					 ret);
 				atomic_set(&st->running, 0);
 			} else if (buf_bytes && period_bytes) {
 				/* The counter is free running: add the 32-bit delta */
@@ -1232,24 +1235,25 @@ static int lga_aoc_playback_pos(void *data)
 				div_u64_rem(st->consumed, buf_bytes, &rem);
 				atomic_set(&st->xfer_pos, rem);
 				periods = div_u64(st->consumed, period_bytes);
-				if (delta && st->pos_logged < LGA_AOC_PB_POSDIAG_MAX) {
-					st->pos_logged++;
-					dev_info(audio->dev,
-						 "ep1pos: dt=%lu rd=%u delta=%u consumed=%llu pos=%u periods=%llu mbox=%d\n",
-						 jiffies - st->start_jiffies, rd,
-						 delta, st->consumed, rem, periods,
-						 mret);
-				}
-				if (delta >= buf_bytes)
-					dev_warn_ratelimited(audio->dev,
-							     "ep1pos: dt=%lu whole-buffer step delta=%u buffer=%zu\n",
-							     jiffies - st->start_jiffies,
-							     delta, buf_bytes);
+				/* Log after period_elapsed, so as not to delay it */
+				dt = jiffies - st->start_jiffies;
 				if (periods != st->period_seen) {
 					st->period_seen = periods;
 					if (atomic_read(&st->running))
 						snd_pcm_period_elapsed(sub);
 				}
+				if (delta && st->pos_logged < LGA_AOC_PB_POSDIAG_MAX) {
+					st->pos_logged++;
+					dev_info(audio->dev,
+						 "ep1pos: dt=%lu rd=%u delta=%u consumed=%llu pos=%u periods=%llu mbox=%d hw_ptr=%lu\n",
+						 dt, rd, delta, st->consumed, rem,
+						 periods, mret,
+						 READ_ONCE(sub->runtime->status->hw_ptr));
+				}
+				if (delta >= buf_bytes)
+					dev_warn_ratelimited(audio->dev,
+							     "ep1pos: dt=%lu whole-buffer step delta=%u buffer=%zu\n",
+							     dt, delta, buf_bytes);
 			}
 
 			atomic_set_release(&st->in_pump, 0);
