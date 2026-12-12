@@ -541,7 +541,8 @@ enum pvr_gpu_support_level {
 };
 
 static enum pvr_gpu_support_level
-pvr_gpu_support_level(const struct pvr_gpu_id *gpu_id)
+pvr_gpu_support_level(const struct pvr_device *pvr_dev,
+		      const struct pvr_gpu_id *gpu_id)
 {
 	switch (pvr_gpu_id_to_packed_bvnc(gpu_id)) {
 	case PVR_PACKED_BVNC(33, 15, 11, 3):
@@ -550,7 +551,9 @@ pvr_gpu_support_level(const struct pvr_gpu_id *gpu_id)
 		return PVR_GPU_SUPPORTED;
 
 	case PVR_VOLCANIC_DXT_48_1536_BVNC:
-		return PVR_GPU_EXPERIMENTAL;
+		/* Supported through the Laguna backend with the ABI 41 firmware. */
+		return IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) &&
+		       pvr_dev->laguna ? PVR_GPU_SUPPORTED : PVR_GPU_EXPERIMENTAL;
 
 	default:
 		return PVR_GPU_UNKNOWN;
@@ -563,7 +566,7 @@ pvr_check_gpu_supported(struct pvr_device *pvr_dev,
 {
 	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
 
-	switch (pvr_gpu_support_level(gpu_id)) {
+	switch (pvr_gpu_support_level(pvr_dev, gpu_id)) {
 	case PVR_GPU_SUPPORTED:
 		if (pvr_exp_hw_support)
 			drm_info(drm_dev, "Module parameter 'exp_hw_support' was set, but this hardware is fully supported by the current driver.");
