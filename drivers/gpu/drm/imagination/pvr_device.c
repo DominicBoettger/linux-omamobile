@@ -522,16 +522,6 @@ pvr_gpuid_decode_string(const struct pvr_device *pvr_dev,
 }
 EXPORT_SYMBOL_IF_KUNIT(pvr_gpuid_decode_string);
 
-static bool laguna_color_render;
-module_param(laguna_color_render, bool, 0444);
-MODULE_PARM_DESC(laguna_color_render,
-		 "Enable experimental single-kick color rendering on Rango FW ABI 41");
-
-static bool laguna_test_d24s8;
-module_param(laguna_test_d24s8, bool, 0444);
-MODULE_PARM_DESC(laguna_test_d24s8,
-		 "Allow the linear D24S8 fragment extension during Rango stencil diagnostics");
-
 static bool pvr_exp_hw_support;
 module_param_named(exp_hw_support, pvr_exp_hw_support, bool, 0600);
 MODULE_PARM_DESC(exp_hw_support, "Bypass runtime checks for fully supported GPU cores. WARNING: enabling this option may result in a buggy, insecure, or otherwise unusable driver.");
@@ -560,7 +550,9 @@ pvr_gpu_support_level(const struct pvr_gpu_id *gpu_id)
 		return PVR_GPU_SUPPORTED;
 
 	case PVR_VOLCANIC_DXT_48_1536_BVNC:
-		return PVR_GPU_EXPERIMENTAL;
+		/* Supported through the Laguna backend with the ABI 41 firmware. */
+		return IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) ?
+		       PVR_GPU_SUPPORTED : PVR_GPU_EXPERIMENTAL;
 
 	default:
 		return PVR_GPU_UNKNOWN;
@@ -922,15 +914,12 @@ pvr_device_has_uapi_quirk(struct pvr_device *pvr_dev, u32 quirk)
 	switch (quirk) {
 	case PVR_LAGUNA_QUIRK_ZLS_FORMATS:
 	case PVR_LAGUNA_QUIRK_D24S8:
-		if (!laguna_test_d24s8)
-			return false;
-		fallthrough;
 	case PVR_LAGUNA_QUIRK_TDM:
 	case PVR_LAGUNA_QUIRK_MULTISAMPLE:
 	case PVR_LAGUNA_QUIRK_COLOR_ATTACHMENTS:
 	case PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS:
 		return IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) &&
-		       laguna_color_render && pvr_dev->laguna &&
+		       pvr_dev->laguna &&
 		       pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id) == PVR_VOLCANIC_DXT_48_1536_BVNC;
 	case 47217:
 		return PVR_HAS_QUIRK(pvr_dev, 47217);

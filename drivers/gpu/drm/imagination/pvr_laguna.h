@@ -29,7 +29,7 @@
 
 /* Private kernel/Mesa stream contracts for Laguna ABI 41. */
 #define PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS 0x4c474131U
-/* Optional linear D24S8 stream for testing stencil preservation across PR. */
+/* Linear D24S8 depth/stencil stream ("LGA2"), reported with LGA1. */
 #define PVR_LAGUNA_QUIRK_D24S8 0x4c474132U
 /*
  * "LGA3", Laguna ZLS formats, 0x4c474133: optional, reported only together
