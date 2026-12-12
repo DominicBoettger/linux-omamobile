@@ -1391,8 +1391,17 @@ static int lga_aoc_pcm_open(struct snd_soc_component *component,
 		return -ENODEV;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		int ret;
+
 		if (!st->svc.down_size)
 			return -ENODEV;
+
+		/* Keep the negotiated buffer equal to period size times count. */
+		ret = snd_pcm_hw_constraint_integer(substream->runtime,
+						    SNDRV_PCM_HW_PARAM_PERIODS);
+		if (ret < 0)
+			return ret;
+
 		hw = lga_aoc_pb_hw;
 		hw.buffer_bytes_max = min_t(size_t, hw.buffer_bytes_max,
 					    st->svc.down_size);
