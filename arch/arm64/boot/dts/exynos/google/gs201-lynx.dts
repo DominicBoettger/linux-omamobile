@@ -57,6 +57,16 @@
 		};
 	};
 
+	battery: battery {
+		compatible = "simple-battery";
+		/* google,chg-battery-capacity in the live tree */
+		charge-full-design-microamp-hours = <4300000>;
+		/* the top of google,chg-cv-limits (4.2/4.3/4.45 V) */
+		voltage-max-design-microvolt = <4450000>;
+		/* VEmpty of the live tree's gauge models */
+		voltage-min-design-microvolt = <3300000>;
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 		pinctrl-0 = <&key_voldown>, <&key_volup>, <&key_power>;
@@ -337,4 +347,91 @@
 
 &usi_apm1 {
 	status = "okay";
+};
+
+/*
+ * MAX77759 (charger, Type-C port controller, fuel gauge) on USI13, as on
+ * the Pixel 7 and 7 Pro: TCPC 0x25, PMIC 0x66, fuel gauge 0x36, charger
+ * 0x69, bus pins gpp25-0/1, at 400 kHz in the live tree. Only the fuel
+ * gauge is described here. The Type-C port controller stays out for the
+ * reason panther gives (it would take over VBUS and the data role from the
+ * forced-VBUS setup the USB PHY uses), and the PMIC with its charger cell
+ * comes separately, with the charger's input limit.
+ */
+&usi13 {
+	samsung,mode = <USI_MODE_I2C>;
+	status = "okay";
+};
+
+&hsi2c_13 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	fuel-gauge@36 {
+		compatible = "maxim,max77759-fg";
+		reg = <0x36>;
+		interrupts-extended = <&gpa9 3 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-0 = <&if_pmic_fg_int>;
+		pinctrl-names = "default";
+		/* maxim,rsense-default = <500> (10 uOhm units) in the live tree */
+		shunt-resistor-micro-ohms = <5000>;
+		monitored-battery = <&battery>;
+
+		/*
+		 * Battery model for the pack with a 3 kOhm ID resistor, the one
+		 * this phone has (stock's gauge driver logged "battery RID: 3 kohm"
+		 * and "FG Model OK, ver=8"). From the live tree's lsn-pack-b-3k
+		 * (model version 8). Stock switches TempCo between rc1-tempco
+		 * 0x173a and rc2-tempco 0x1602 by charge and temperature; the
+		 * model's own 0x1602 is used here. TaskPeriod 0x2d00 makes one
+		 * capacity LSB 2 mAh with 5 mOhm: DesignCap 0x08a9 = 4434 mAh.
+		 */
+		maxim,fg-model = /bits/ 16 <
+			0xa3f0 0xb730 0xb820 0xb940 0xbaf0 0xbc50 0xbda0 0xbe90
+			0xbff0 0xc270 0xc5d0 0xc930 0xcfd0 0xd350 0xd700 0xdd00
+			0x0140 0x0c20 0x0e10 0x0f10 0x1210 0x1310 0x1d10 0x1200
+			0x0e10 0x07d0 0x07f0 0x06d0 0x0760 0x06f0 0x05f0 0x05f0
+			0x0200 0x0200 0x0200 0x0200 0x0200 0x0200 0x0200 0x0200
+			0x0200 0x0200 0x0200 0x0200 0x0200 0x0200 0x0200 0x0200
+		>;
+		maxim,fg-params = /bits/ 16 <
+			0xf060	/* IAvgEmpty */
+			0x1439	/* RelaxCfg */
+			0x260e	/* LearnCfg */
+			0x4217	/* Config: external thermistor, TEx clear */
+			0x0090	/* Config2 */
+			0x5f00	/* FullSOCThr */
+			0x08a9	/* FullCapRep */
+			0x08a9	/* DesignCap */
+			0x3200	/* dPAcc */
+			0x022a	/* dQAcc */
+			0x08a9	/* FullCapNom */
+			0xa561	/* VEmpty */
+			0x2200	/* QRTable00 */
+			0x1000	/* QRTable10 */
+			0x0780	/* QRTable20 */
+			0x0580	/* QRTable30 */
+			0x0760	/* RComp0 */
+			0x1602	/* TempCo */
+			0x0560	/* IChgTerm */
+			0xed51	/* TGain */
+			0x1eba	/* TOff */
+			0x0014	/* Curve */
+			0x6070	/* MiscCfg */
+			0x1900	/* AtRate */
+			0x2241	/* ConvgCfg */
+			0xc613	/* FilterCfg */
+			0x2d00	/* TaskPeriod */
+			0x0400	/* CGain */
+		>;
+	};
+};
+
+&pinctrl_gpio_alive {
+	if_pmic_fg_int: if-pmic-fg-int-pins {
+		samsung,pins = "gpa9-3";
+		samsung,pin-function = <GS101_PIN_FUNC_EINT>;
+		samsung,pin-pud = <GS101_PIN_PULL_UP>;
+		samsung,pin-drv = <GS101_PIN_DRV_2_5_MA>;
+	};
 };
