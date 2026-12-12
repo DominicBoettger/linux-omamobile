@@ -990,4 +990,5 @@
 
 struct spi_device;
 int cs35l43_standby_probe(struct spi_device *spi);
+void cs35l43_standby_shutdown(void);
 void cs35l43_standby_remove(struct spi_device *spi);

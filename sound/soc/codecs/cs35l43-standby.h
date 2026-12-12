@@ -49,6 +49,8 @@ struct test_inputs {
 static DEFINE_MUTEX(pair_lock);
 static struct test_amp *pair[2];
 static bool attempted;
+static unsigned long deadline;
+static bool timed;
 
 /*
  * Synchronous, uncached SPI only. Catch errors even in void HALO helpers.
@@ -76,6 +78,8 @@ static int test_write(void *ctx, const void *buf, size_t len)
 	    (reg == CS35L43_DSP_VIRTUAL1_MBOX_1 &&
 	     v != CS35L43_MBOX_CMD_PREVENT_HIBERNATE))
 		return test_error(a, -EPERM);
+	if (timed && time_after(jiffies, deadline))
+		return test_error(a, -ETIMEDOUT);
 	return test_error(a, spi_write(a->spi, buf, len));
 }
 
@@ -83,6 +87,8 @@ static int test_read(void *ctx, const void *reg, size_t n, void *val, size_t len
 {
 	struct test_amp *a = ctx;
 
+	if (timed && time_after(jiffies, deadline))
+		return test_error(a, -ETIMEDOUT);
 	return test_error(a, spi_write_then_read(a->spi, reg, n, val, len));
 }
 
@@ -159,6 +165,52 @@ out:
 	return ret;
 }
 
+/* XM algorithm header from the pinned CP4A program, in 24-bit words. */
+static const struct {
+	u32 id, ver, base, words;
+} test_xm[] = {
+	{ 0x500a2, 0xd0001, 0x1b38, 0x34 },
+	{ 0x5200f, 0x30001, 0x1a66, 0xa1 },
+	{ 0x5f203, 0x10002, 0x1cff, 0x5 },
+	{ 0x5f206, 0x10101, 0xd4, 0xd2 },
+	{ 0x5f20e, 0x20103, 0x167f, 0x2f },
+	{ 0x5f20f, 0x10101, 0x308, 0xc },
+	{ 0x5f210, 0x60603, 0xb6a, 0x582 },
+	{ 0x5f211, 0x10102, 0xa06, 0xfa },
+	{ 0x5f212, 0x40300, 0x40c, 0x1e },
+	{ 0x5f213, 0x10200, 0x14cf, 0x35 },
+	{ 0x5f214, 0x10100, 0x15da, 0xa4 },
+	{ 0x5f215, 0x10300, 0x16ae, 0x94 },
+	{ 0x5f216, 0x20102, 0x1791, 0x2b },
+	{ 0x5f217, 0x10004, 0x17f5, 0x2e },
+	{ 0x5f218, 0x10005, 0x1870, 0x29 },
+	{ 0x5f219, 0x10400, 0x880, 0x80 },
+	{ 0x5f21a, 0x20001, 0x192a, 0x100 },
+	{ 0x5f21c, 0x10101, 0x1b07, 0x31 },
+	{ 0x5f21d, 0x10100, 0x1ba5, 0x16 },
+	{ 0x5f21f, 0x10300, 0x1bbb, 0x11 },
+	{ 0x5f220, 0x20200, 0x1a38, 0x1e },
+	{ 0x5f223, 0x30100, 0x700, 0x76 },
+	{ 0x5f224, 0x60501, 0x479, 0x3b },
+	{ 0x5f225, 0x10502, 0x776, 0x26 },
+	{ 0x5f227, 0x20003, 0x7de, 0xa2 },
+	{ 0x5f230, 0x10000, 0x189e, 0x40 },
+	{ 0x5f231, 0x20203, 0x18de, 0x34 },
+	{ 0x5f232, 0x10100, 0x1748, 0x12 },
+};
+
+static bool test_region(const struct cs_dsp_alg_region *region, u32 end)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(test_xm); i++)
+		if (test_xm[i].id == region->alg)
+			return region->base == test_xm[i].base &&
+			       region->ver == test_xm[i].ver &&
+			       end <= test_xm[i].words * (region->type == WMFW_ADSP2_XM ? 4 : 3);
+	return false;
+}
+
 /* Validate all destinations before writing. Packed offsets are byte offsets. */
 enum test_op { TEST_VALIDATE, TEST_WRITE, TEST_VERIFY };
 
@@ -193,7 +245,7 @@ static int test_coeff(struct cs_dsp *dsp, const struct firmware *fw,
 				      (delta || type != WMFW_HALO_XM_PACKED)))
 			return -EINVAL;
 		region = cs_dsp_find_alg_region(dsp, type, le32_to_cpu(item->id));
-		if (!region || region->base >= 8192 ||
+		if (!region || !test_region(region, off + len) ||
 		    region->ver != le32_to_cpu(item->ver) >> 8)
 			return -EINVAL;
 		if (type == WMFW_ADSP2_XM) {
@@ -236,6 +288,25 @@ static int test_expect(struct regmap *map, u32 reg, u32 mask, u32 expected)
 	return ret ?: ((v & mask) == expected ? 0 : -EIO);
 }
 
+static int test_masks(struct regmap *map, bool set)
+{
+	int i, ret;
+
+	for (i = 0; i < 3; i++) {
+		u32 reg = CS35L43_IRQ1_MASK_1 + 4 * i;
+
+		if (set) {
+			ret = regmap_write(map, reg, U32_MAX);
+			if (ret)
+				return ret;
+		}
+		ret = test_expect(map, reg, U32_MAX, U32_MAX);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static int test_off(int active)
 {
 	int i, ret;
@@ -251,7 +322,8 @@ static int test_off(int active)
 		ret = cs35l43_read_levels(&a->amp, &gain, &pcm);
 		if (ret || gain > 6 || pcm > 817)
 			return ret ?: -ERANGE;
-		if (test_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ||
+		if (test_masks(map, false) ||
+		    test_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ||
 		    test_expect(map, CS35L43_BLOCK_ENABLES, U32_MAX, 0x20) ||
 		    test_expect(map, CS35L43_IRQ1_STS_1, U32_MAX, 0x10000) ||
 		    test_expect(map, CS35L43_IRQ1_EINT_1, GENMASK(29, 18) | BIT(15), 0) ||
@@ -323,6 +395,9 @@ static int test_run(struct cs_dsp *dsp, struct test_inputs *in, int side, u32 *a
 	if (!ret)
 		ret = regmap_write(dsp->regmap, CS35L43_PWRMGT_CTL, CS35L43_MEM_RDY);
 	if (!ret)
+		ret = test_expect(dsp->regmap, CS35L43_PWRMGT_CTL,
+				  CS35L43_MEM_RDY, CS35L43_MEM_RDY);
+	if (!ret)
 		ret = cs_dsp_run(dsp);
 	if (!ret)
 		ret = regmap_write(dsp->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
@@ -388,8 +463,12 @@ static int test_side(int side, struct test_inputs *in)
 
 	/* Keep the SPI clock at the conservative no-PLL rate throughout. */
 	ret = regmap_write(map, CS35L43_REFCLK_INPUT, ref | CS35L43_PLL_FORCE_EN_MASK);
-	if (!ret)
+	if (!ret) {
+		deadline = jiffies + 10 * HZ;
+		timed = true;
 		ret = test_run(dsp, in, side, &audio);
+		timed = false;
+	}
 
 	if (dsp->running)
 		cs_dsp_stop(dsp);
@@ -452,6 +531,9 @@ static int test_prepare(struct test_amp *a)
 	    test_expect(map, CS35L43_REVID, U32_MAX, 0xb1) ||
 	    test_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0))
 		return -ENODEV;
+	ret = test_masks(map, true);
+	if (ret)
+		return ret;
 	ret = regmap_read(map, CS35L43_BLOCK_ENABLES, &blocks);
 	/* A bare codec still has the four monitor bits normally cleared by DAPM. */
 	if (ret || (blocks != 0x3321 && blocks != 0x21 && blocks != 0x20))
@@ -465,7 +547,20 @@ static int test_prepare(struct test_amp *a)
 	if (!ret)
 		ret = regmap_write(map, CS35L43_IRQ1_EINT_1,
 				   CS35L43_DSP_VIRTUAL2_MBOX_WR_EINT1_MASK);
-	return ret;
+	/* The ROM is already running at reset release. Mirror HALO stop,
+	 * checking each operation before either side can load firmware.
+	 */
+	if (!ret)
+		ret = regmap_update_bits(map, CS35L43_DSP1_WDT_CONTROL, BIT(0), 0);
+	if (!ret)
+		ret = regmap_update_bits(map, CS35L43_DSP1_CCM_CORE_CONTROL, BIT(0), 0);
+	if (!ret)
+		ret = regmap_write_bits(map, CS35L43_DSP1_CORE_SOFT_RESET, BIT(0), BIT(0));
+	if (!ret)
+		ret = test_expect(map, CS35L43_DSP1_WDT_CONTROL, BIT(0), 0);
+	if (!ret)
+		ret = test_expect(map, CS35L43_DSP1_CCM_CORE_CONTROL, BIT(0), 0);
+	return ret ?: a->error;
 }
 
 static int test_reset(void)
@@ -555,8 +650,10 @@ int cs35l43_standby_probe(struct spi_device *spi)
 	if (!ret)
 		ret = test_pair();
 reset:
-	if (test_reset())
+	if (test_reset()) {
+		dev_err(dev, "standby reset failed, first error=%d\n", ret);
 		ret = ret ?: -EIO;
+	}
 	for (i = 0; i < 2; i++) {
 		pair[i]->spi->max_speed_hz = pair[i]->amp.max_spi_freq;
 		if (spi_setup(pair[i]->spi))
@@ -570,6 +667,14 @@ reset:
 fail:
 	regulator_bulk_disable(amp->num_supplies, amp->supplies);
 	return ret;
+}
+
+void cs35l43_standby_shutdown(void)
+{
+	guard(mutex)(&pair_lock);
+	attempted = true;
+	if (test_reset())
+		pr_err("cs35l43 standby shutdown reset failed\n");
 }
 
 void cs35l43_standby_remove(struct spi_device *spi)

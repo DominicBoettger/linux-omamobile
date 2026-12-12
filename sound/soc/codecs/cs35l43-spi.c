@@ -112,6 +112,12 @@ static int cs35l43_spi_probe(struct spi_device *spi)
 	return cs35l43_probe(cs35l43, pdata);
 }
 
+static void cs35l43_spi_shutdown(struct spi_device *spi)
+{
+	if (standby_test)
+		cs35l43_standby_shutdown();
+}
+
 static void cs35l43_spi_remove(struct spi_device *spi)
 {
 	struct cs35l43_private *cs35l43 = spi_get_drvdata(spi);
@@ -137,6 +143,7 @@ static struct spi_driver cs35l43_spi_driver = {
 	.id_table	= cs35l43_id_spi,
 	.probe		= cs35l43_spi_probe,
 	.remove		= cs35l43_spi_remove,
+	.shutdown	= cs35l43_spi_shutdown,
 };
 
 module_spi_driver(cs35l43_spi_driver);
