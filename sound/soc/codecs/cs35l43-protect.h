@@ -43,6 +43,7 @@ struct cs35l43_protection {
 	const struct firmware *delta;
 	bool applied;
 	int error;
+	bool mpu_locked;
 	bool initialized;
 	bool playing;
 };
@@ -60,10 +61,41 @@ static int prot_error(struct cs35l43_protection *a, int ret)
 	return ret;
 }
 
+/*
+ * Silent diagnostic only. The lock callback runs with the DSP regmap
+ * locked. Read through the separate codec map, bypassing its cache.
+ * Never clear a latch or interpret a sample as a playback permission.
+ */
+static int prot_sample(struct cs35l43_protection *p, const char *phase)
+{
+	static const u32 regs[] = {
+		CS35L43_IRQ1_EINT_3, CS35L43_DSP1_MPU_XM_VIO_STATUS,
+		CS35L43_DSP1_MPU_YM_VIO_STATUS, CS35L43_DSP1_MPU_PM_VIO_STATUS,
+		CS35L43_DSP1_MPU_LOCK_STATE,
+	};
+	struct cs35l43_private *amp = spi_get_drvdata(p->spi);
+	u32 v[ARRAY_SIZE(regs)];
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = regmap_read_bypassed(amp->regmap, regs[i], &v[i]);
+		if (ret) {
+			dev_err(amp->dev, "mpu phase=%s reg=%#x rc=%d\n",
+				phase, regs[i], ret);
+			return prot_error(p, ret);
+		}
+	}
+	dev_info(amp->dev,
+		 "mpu phase=%s EINT3=0x%08x XM=0x%08x YM=0x%08x PM=0x%08x LOCK=0x%08x rc=0\n",
+		 phase, v[0], v[1], v[2], v[3], v[4]);
+	return 0;
+}
+
 static int prot_write(void *ctx, const void *buf, size_t len)
 {
 	struct cs35l43_protection *a = ctx;
 	u32 reg, v;
+	int ret;
 
 	if (len < 10 || (len - 6) % 4)
 		return prot_error(a, -EINVAL);
@@ -76,7 +108,17 @@ static int prot_write(void *ctx, const void *buf, size_t len)
 	     v != CS35L43_MBOX_CMD_AUDIO_PLAY && v != CS35L43_MBOX_CMD_AUDIO_PAUSE &&
 	     v != CS35L43_MBOX_CMD_PREVENT_HIBERNATE))
 		return prot_error(a, -EPERM);
-	return prot_error(a, spi_write(a->spi, buf, len));
+	ret = spi_write(a->spi, buf, len);
+	if (ret)
+		return prot_error(a, ret);
+	/* Final write of cs_dsp_halo_configure_mpu(), before start_core. */
+	if (reg == CS35L43_DSP1_MPU_LOCK_STATE && len == 10 && !v) {
+		if (a->mpu_locked)
+			return prot_error(a, -EIO);
+		a->mpu_locked = true;
+		return prot_sample(a, "locked");
+	}
+	return 0;
 }
 
 static int prot_read(void *ctx, const void *reg, size_t n, void *val, size_t len)
@@ -334,6 +376,7 @@ static int prot_cal_word(struct cs_dsp *dsp, u32 value)
 static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
 		    const char **phase)
 {
+	struct cs35l43_protection *p = container_of(dsp, struct cs35l43_protection, dsp);
 	int ret;
 
 	/* The generic coefficient loader can log and swallow write failures. */
@@ -354,12 +397,20 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
 	if (ret)
 		return ret;
 
+	ret = prot_sample(p, "tuned");
+	if (ret)
+		return ret;
 	*phase = "MEM_RDY";
 	ret = regmap_write(dsp->regmap, CS35L43_PWRMGT_CTL, CS35L43_MEM_RDY);
 	if (ret)
 		return ret;
 	*phase = "run";
 	ret = cs_dsp_run(dsp);
+	if (ret)
+		return ret;
+	if (!p->mpu_locked)
+		return -EIO;
+	ret = prot_sample(p, "started");
 	if (ret)
 		return ret;
 	*phase = "prevent hibernate";
@@ -370,7 +421,8 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
 
 	*phase = "calibration";
 	msleep(100);
-	return prot_cal_word(dsp, in->resistance);
+	ret = prot_cal_word(dsp, in->resistance);
+	return ret ?: prot_sample(p, "cal");
 }
 
 static int prot_preloaded(struct cs35l43_protection *p)
@@ -565,25 +617,6 @@ static void prot_exit(struct cs35l43_private *amp)
 	release_firmware(p->delta);
 }
 
-/* Observe the latch after restoring the reference. Never acknowledge it here. */
-static int prot_report_eint3(struct cs35l43_private *amp)
-{
-	u32 v;
-	int ret;
-
-	ret = regmap_read_bypassed(amp->regmap, CS35L43_IRQ1_EINT_3, &v);
-	if (ret) {
-		dev_err(amp->dev, "postload EINT3 read failed: rc=%d\n", ret);
-		return ret;
-	}
-	dev_info(amp->dev, "postload EINT3=0x%08x NMI=%u MPU=%u STRM=%u OTP=%u rc=0\n",
-		 v, !!(v & CS35L43_DSP1_NMI_ERR_EINT1_MASK),
-		 !!(v & CS35L43_DSP1_MPU_ERR_EINT1_MASK),
-		 !!(v & CS35L43_DSP1_STRM_ARB_ERR_EINT1_MASK),
-		 !!(v & CS35L43_OTP_BOOT_ERR_EINT1_MASK));
-	return 0;
-}
-
 static int prot_init(struct cs35l43_private *amp)
 {
 	struct device *dev = amp->dev;
@@ -626,6 +659,9 @@ static int prot_init(struct cs35l43_private *amp)
 	    regmap_read_bypassed(amp->regmap, CS35L43_REFCLK_INPUT, &ref) ||
 	    (ref & CS35L43_PLL_FORCE_EN_MASK))
 		return -EIO;
+	ret = prot_sample(p, "rom");
+	if (ret)
+		return ret;
 	dsp = &p->dsp;
 	dsp->num = 1;
 	dsp->type = WMFW_HALO;
@@ -669,7 +705,7 @@ static int prot_init(struct cs35l43_private *amp)
 	}
 	if (!ret) {
 		phase = "preload";
-		ret = prot_report_eint3(amp);
+		ret = prot_sample(p, "ref");
 		if (!ret)
 			ret = prot_preloaded(p);
 	}

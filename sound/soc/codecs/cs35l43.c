@@ -55,7 +55,6 @@ static const char * const cs35l43_supplies[] = {
 };
 
 static int cs35l43_exit_hibernate(struct cs35l43_private *cs35l43);
-static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43);
 static int cs35l43_log_status(struct cs35l43_private *cs35l43);
 static int cs35l43_amp_off(struct cs35l43_private *amp);
 
@@ -1411,101 +1410,6 @@ static const struct snd_soc_dapm_route cs35l43_audio_map[] = {
 };
 
 
-static irqreturn_t cs35l43_irq(int irq, void *data)
-{
-	struct cs35l43_private *cs35l43 = data;
-	unsigned int status[3], masks[3];
-	int ret = IRQ_NONE, i;
-
-	pm_runtime_get_sync(cs35l43->dev);
-
-	for (i = 0; i < ARRAY_SIZE(status); i++) {
-		if (regmap_read(cs35l43->regmap, CS35L43_IRQ1_EINT_1 + 4 * i, &status[i]) ||
-		    regmap_read(cs35l43->regmap, CS35L43_IRQ1_MASK_1 + 4 * i, &masks[i])) {
-			cs35l43_inhibit(cs35l43);
-			goto done;
-		}
-	}
-	if (status[2] & 0x400c1)
-		dev_err_ratelimited(cs35l43->dev, "protection fault EINT3=%#x\n",
-				    status[2] & 0x400c1);
-	if ((status[0] & GENMASK(29, 18)) || (status[2] & 0x400c1))
-		cs35l43_inhibit(cs35l43);
-
-	/* Check to see if unmasked bits are active */
-	if (!(status[0] & ~masks[0]) &&
-		!(status[1] & ~masks[1]) &&
-		!(status[2] & ~masks[2])) {
-		ret = IRQ_NONE;
-		goto done;
-	}
-
-	/* Keep Safe-Mode latched until the next hardware reset. */
-	if (status[0] & GENMASK(29, 18)) {
-		dev_err(cs35l43->dev, "amplifier protection fault\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
-			     status[0] & GENMASK(29, 18));
-	}
-
-	if (status[0] & CS35L43_WKSRC_STATUS_ANY_EINT1_MASK ||
-		status[0] & CS35L43_WKSRC_STATUS6_EINT1_MASK) {
-		dev_info(cs35l43->dev, "Wakeup INT\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
-				CS35L43_WKSRC_STATUS_ANY_EINT1_MASK);
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
-				CS35L43_WKSRC_STATUS6_EINT1_MASK);
-	}
-
-
-	if (status[0] & ~masks[0] & CS35L43_DSP_VIRTUAL2_MBOX_WR_EINT1_MASK) {
-		dev_info(cs35l43->dev, "Received Mailbox INT\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
-				CS35L43_DSP_VIRTUAL2_MBOX_WR_EINT1_MASK);
-		queue_work(cs35l43->mbox_wq, &cs35l43->mbox_work);
-	}
-
-	if (status[1] & CS35L43_PLL_UNLOCK_FLAG_RISE_EINT1_MASK) {
-		dev_info(cs35l43->dev, "PLL Unlock INT\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_2,
-				CS35L43_PLL_UNLOCK_FLAG_RISE_EINT1_MASK);
-	}
-
-	if (status[1] & CS35L43_PLL_LOCK_EINT1_MASK) {
-		dev_info(cs35l43->dev, "PLL Lock INT\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_2,
-				CS35L43_PLL_LOCK_EINT1_MASK);
-	}
-
-	if (status[2] & CS35L43_DSP1_NMI_ERR_EINT1_MASK) {
-		dev_err(cs35l43->dev, "NMI Error INT\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_3,
-				CS35L43_DSP1_NMI_ERR_EINT1_MASK);
-		queue_work(cs35l43->err_wq, &cs35l43->err_work);
-	}
-
-	if (status[2] & CS35L43_DSP1_MPU_ERR_EINT1_MASK) {
-		dev_err(cs35l43->dev, "MPU Error INT\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_3,
-				CS35L43_DSP1_MPU_ERR_EINT1_MASK);
-		queue_work(cs35l43->err_wq, &cs35l43->err_work);
-	}
-
-	if (status[2] & CS35L43_DSP1_STRM_ARB_ERR_EINT1_MASK) {
-		dev_err(cs35l43->dev, "Stream Arb Error INT\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_3,
-				CS35L43_DSP1_STRM_ARB_ERR_EINT1_MASK);
-		queue_work(cs35l43->err_wq, &cs35l43->err_work);
-	}
-
-	ret = IRQ_HANDLED;
-
-done:
-	pm_runtime_mark_last_busy(cs35l43->dev);
-	pm_runtime_put_autosuspend(cs35l43->dev);
-
-	return ret;
-}
-
 static int cs35l43_set_dai_fmt(struct snd_soc_dai *codec_dai, unsigned int fmt)
 {
 	struct cs35l43_private *cs35l43 =
@@ -1783,46 +1687,6 @@ static unsigned int cs35l43_component_read(struct snd_soc_component *component,
 	regmap_read(cs35l43->regmap, reg, &val);
 
 	return val;
-}
-
-static int cs35l43_irq_gpio_config(struct cs35l43_private *cs35l43)
-{
-	int irq_pol = IRQF_TRIGGER_NONE;
-
-	if (cs35l43->pdata.gpio1_out_enable)
-		regmap_update_bits(cs35l43->regmap,
-					CS35L43_GPIO1_CTRL1,
-					CS35L43_GP1_DIR_MASK,
-					0);
-	if (cs35l43->pdata.gpio1_src_sel)
-		regmap_update_bits(cs35l43->regmap,
-					CS35L43_GPIO_PAD_CONTROL,
-					CS35L43_GP1_CTRL_MASK,
-					cs35l43->pdata.gpio1_src_sel <<
-					CS35L43_GP1_CTRL_SHIFT);
-
-	if (cs35l43->pdata.gpio2_out_enable)
-			regmap_update_bits(cs35l43->regmap,
-						CS35L43_GPIO2_CTRL1,
-						CS35L43_GP2_DIR_MASK,
-						0);
-	if (cs35l43->pdata.gpio2_src_sel)
-		regmap_update_bits(cs35l43->regmap,
-					CS35L43_GPIO_PAD_CONTROL,
-					CS35L43_GP2_CTRL_MASK,
-					cs35l43->pdata.gpio2_src_sel <<
-					CS35L43_GP2_CTRL_SHIFT);
-
-	if (cs35l43->pdata.gpio2_src_sel ==
-		  (CS35L43_GP2_CTRL_OPEN_DRAIN_ACTV_LO | CS35L43_VALID_PDATA) ||
-		  cs35l43->pdata.gpio2_src_sel ==
-		  (CS35L43_GP2_CTRL_PUSH_PULL_ACTV_LO | CS35L43_VALID_PDATA))
-		irq_pol = IRQF_TRIGGER_LOW;
-	else if (cs35l43->pdata.gpio2_src_sel ==
-		     (CS35L43_GP2_CTRL_PUSH_PULL_ACTV_HI | CS35L43_VALID_PDATA))
-		irq_pol = IRQF_TRIGGER_HIGH;
-
-	return irq_pol;
 }
 
 static int cs35l43_set_pdata(struct cs35l43_private *cs35l43)
@@ -2160,7 +2024,7 @@ static const struct snd_soc_dai_ops cs35l43_compress_ops = {
 	.compress_new = &snd_soc_new_compress,
 };
 
-static struct snd_soc_dai_driver cs35l43_dai[] = {
+static struct snd_soc_dai_driver cs35l43_dai[] __maybe_unused = {
 	{
 		.name = "cs35l43-pcm",
 		.id = 0,
@@ -2214,7 +2078,7 @@ static const struct snd_compress_ops cs35l43_compr_ops = {
 	.copy = &wm_adsp_compr_copy,
 };
 
-static const struct snd_soc_component_driver soc_component_dev_cs35l43 = {
+static const struct snd_soc_component_driver soc_component_dev_cs35l43 __maybe_unused = {
 	.name = DRV_NAME,
 	.probe = cs35l43_component_probe,
 	.remove = cs35l43_component_remove,
@@ -2251,53 +2115,18 @@ static void cs35l43_mask_irqs(struct cs35l43_private *cs35l43)
 
 static void cs35l43_quiesce(struct cs35l43_private *cs35l43)
 {
-	/* The IRQ is shared. Only detach this device's handler. */
 	cs35l43_mask_irqs(cs35l43);
-	devm_free_irq(cs35l43->dev, cs35l43->irq, cs35l43);
 	disable_work_sync(&cs35l43->mbox_work);
-	/* DAPM can also queue recovery while unregistering the component. */
 	disable_work_sync(&cs35l43->err_work);
 	disable_delayed_work_sync(&cs35l43->clock_work);
 }
 
 static void cs35l43_release_dsp(struct cs35l43_private *cs35l43)
 {
-	if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE) {
-		pm_runtime_disable(cs35l43->dev);
-		pm_runtime_put_noidle(cs35l43->dev);
-	}
-
-	/* A recovery already running at IRQ teardown can unmask the mailbox. */
 	cs35l43_mask_irqs(cs35l43);
 	prot_exit(cs35l43);
 	cancel_work_sync(&cs35l43->dsp.boot_work);
 	wm_adsp2_remove(&cs35l43->dsp);
-}
-
-static int cs35l43_protect_irqs(struct regmap *map)
-{
-	const u32 enabled[] = {
-		CS35L43_AMP_ERR_EINT1_MASK | CS35L43_BST_SHORT_ERR_EINT1_MASK |
-		CS35L43_BST_DCM_UVP_ERR_EINT1_MASK | CS35L43_BST_OVP_ERR_EINT1_MASK |
-		CS35L43_DC_WATCHDOG_IRQ_RISE_EINT1_MASK | CS35L43_WKSRC_STATUS6_EINT1_MASK |
-		CS35L43_WKSRC_STATUS_ANY_EINT1_MASK,
-		CS35L43_PLL_UNLOCK_FLAG_RISE_EINT1_MASK | CS35L43_PLL_LOCK_EINT1_MASK,
-		CS35L43_DSP1_NMI_ERR_EINT1_MASK | CS35L43_DSP1_MPU_ERR_EINT1_MASK |
-		CS35L43_DSP1_STRM_ARB_ERR_EINT1_MASK,
-	};
-	u32 mask = CS35L43_DCIN_WD_EN_MASK | CS35L43_DCIN_WD_THLD_MASK;
-	u32 value = CS35L43_DCIN_WD_EN_MASK | BIT(CS35L43_DCIN_WD_THLD_SHIFT);
-	int i, ret;
-
-	for (i = 0; i < ARRAY_SIZE(enabled); i++) {
-		u32 reg = CS35L43_IRQ1_MASK_1 + i * 4;
-
-		ret = prot_set_mask(map, reg, ~enabled[i]);
-		if (ret)
-			return ret;
-	}
-	ret = regmap_write_bits(map, CS35L43_ALIVE_DCIN_WD, mask, value);
-	return ret ?: prot_expect(map, CS35L43_ALIVE_DCIN_WD, mask, value);
 }
 
 int cs35l43_probe(struct cs35l43_private *cs35l43,
@@ -2305,7 +2134,6 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 {
 	int ret, i;
 	unsigned int regid, revid;
-	int irq_pol = IRQF_TRIGGER_HIGH;
 
 	for (i = 0; i < ARRAY_SIZE(cs35l43_supplies); i++)
 		cs35l43->supplies[i].supply = cs35l43_supplies[i];
@@ -2402,11 +2230,12 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 	}
 	INIT_WORK(&cs35l43->err_work, cs35l43_error_work);
 
-	/* ACK core wakeup message before core disabled in dsp_init */
-	ret = regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
-			   CS35L43_DSP_VIRTUAL2_MBOX_WR_EINT1_MASK);
-	if (ret)
-		goto err_queue;
+	/* Silent MPU diagnosis. Mask all interrupts, leave latches intact. */
+	for (i = 0; i < 3; i++) {
+		ret = prot_set_mask(cs35l43->regmap, CS35L43_IRQ1_MASK_1 + 4 * i, U32_MAX);
+		if (ret)
+			goto err_queue;
+	}
 
 	ret = cs35l43_dsp_init(cs35l43);
 	if (ret)
@@ -2418,38 +2247,12 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 		goto err_dsp;
 	}
 
-	irq_pol = cs35l43_irq_gpio_config(cs35l43);
-	ret = cs35l43_protect_irqs(cs35l43->regmap);
-	if (ret)
-		goto err_dsp;
-
-	if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE)
-		cs35l43_pm_runtime_setup(cs35l43);
-
-	ret = devm_request_threaded_irq(cs35l43->dev, cs35l43->irq, NULL,
-					cs35l43_irq, IRQF_ONESHOT | IRQF_SHARED |
-					irq_pol, "cs35l43", cs35l43);
-	if (ret)
-		goto err_dsp;
-
-	ret = snd_soc_register_component(cs35l43->dev,
-					&soc_component_dev_cs35l43,
-					cs35l43_dai, ARRAY_SIZE(cs35l43_dai));
-	if (ret < 0) {
-		dev_err(cs35l43->dev, "%s: Register codec failed\n", __func__);
-		goto err_irq;
-	}
-
-	if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE)
-		pm_runtime_put_autosuspend(cs35l43->dev);
-
+	/* No IRQ action, component or DAI on this diagnostic boot. */
 	dev_info(cs35l43->dev, "Cirrus Logic cs35l43 (%x), Revision: %02X\n",
 			regid, revid);
 
 	return 0;
 
-err_irq:
-	cs35l43_quiesce(cs35l43);
 err_dsp:
 	cs35l43_release_dsp(cs35l43);
 err_queue:
@@ -2469,29 +2272,13 @@ void cs35l43_shutdown(struct cs35l43_private *amp)
 
 int cs35l43_remove(struct cs35l43_private *cs35l43)
 {
-	if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE)
-		pm_runtime_get_sync(cs35l43->dev);
-
 	cs35l43_quiesce(cs35l43);
-	snd_soc_unregister_component(cs35l43->dev);
 	cs35l43_release_dsp(cs35l43);
 	destroy_workqueue(cs35l43->err_wq);
 	destroy_workqueue(cs35l43->mbox_wq);
 	regulator_bulk_disable(cs35l43->num_supplies, cs35l43->supplies);
 
 	return 0;
-}
-
-static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43)
-{
-	struct device *dev = cs35l43->dev;
-
-	pm_runtime_set_autosuspend_delay(dev, 3000);
-	pm_runtime_use_autosuspend(dev);
-	pm_runtime_mark_last_busy(dev);
-	pm_runtime_set_active(dev);
-	pm_runtime_get_noresume(dev);
-	pm_runtime_enable(dev);
 }
 
 MODULE_DESCRIPTION("ASoC CS35L43 driver");
