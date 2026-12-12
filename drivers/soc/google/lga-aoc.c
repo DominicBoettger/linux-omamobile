@@ -1498,6 +1498,142 @@ bool lga_aoc_ipc_tx_pending(struct device *dev, u32 service_idx)
 }
 EXPORT_SYMBOL_GPL(lga_aoc_ipc_tx_pending);
 
+/**
+ * lga_aoc_ipc_ring_read_count() - bytes the reader has taken from a ring
+ * @dev: AoC device
+ * @service_idx: ring service
+ * @dir: LGA_AOC_DIR_DOWN for what the AoC has read, LGA_AOC_DIR_UP for
+ *	 what the AP has read
+ * @count: the free-running read counter (rx) of that region
+ *
+ * The vendor PCM driver derives its playback position from this counter
+ * (aoc_ring_bytes_read()): it moves as the AoC consumes the samples.
+ *
+ * Return: 0, or -ENODEV when the AoC is offline, -EOPNOTSUPP when the
+ * service is not a ring, -EINVAL on bad arguments.
+ */
+int lga_aoc_ipc_ring_read_count(struct device *dev, u32 service_idx,
+				enum lga_aoc_direction dir, u32 *count)
+{
+	struct lga_aoc *aoc = dev_get_drvdata(dev);
+	struct lga_aoc_ipc_service_hdr *hdr;
+	int ret = 0;
+
+	if (!aoc || !count ||
+	    (dir != LGA_AOC_DIR_UP && dir != LGA_AOC_DIR_DOWN))
+		return -EINVAL;
+
+	mutex_lock(&aoc->lock);
+	hdr = lga_aoc_service_hdr(aoc, service_idx);
+	if (!hdr) {
+		ret = -ENODEV;
+	} else if (aoc->services[service_idx].type != LGA_AOC_SVC_RING) {
+		ret = -EOPNOTSUPP;
+	} else {
+		*count = le32_to_cpu(READ_ONCE(hdr->regions[dir].rx));
+		dma_rmb();
+	}
+	mutex_unlock(&aoc->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(lga_aoc_ipc_ring_read_count);
+
+/**
+ * lga_aoc_mbox_wait() - wait for the AoC to signal a mailbox
+ * @dev: AoC device
+ * @mbox_idx: mailbox, from the service table (lga_aoc_service_info)
+ * @seen: the mailbox's signal count last seen by the caller; updated
+ * @timeout: in jiffies
+ *
+ * Lets a client follow a service's interrupt without its own handler, as
+ * the vendor PCM driver follows the playback mailbox.
+ *
+ * Return: 1 when the mailbox was signalled since @seen, 0 on timeout,
+ * -ENODEV when the AoC is offline, -EINVAL on a bad mailbox.
+ */
+int lga_aoc_mbox_wait(struct device *dev, unsigned int mbox_idx, u32 *seen,
+		      unsigned long timeout)
+{
+	struct lga_aoc *aoc = dev_get_drvdata(dev);
+	struct lga_aoc_mbox_slot *slot;
+	u32 now;
+
+	if (!aoc || !seen || mbox_idx >= aoc->num_mboxes)
+		return -EINVAL;
+
+	slot = &aoc->mboxes[mbox_idx];
+	wait_event_timeout(aoc->ipc_wq,
+			   !READ_ONCE(aoc->online) ||
+			   (u32)atomic_read(&slot->rx_count) != *seen,
+			   timeout);
+	if (!READ_ONCE(aoc->online))
+		return -ENODEV;
+
+	now = atomic_read(&slot->rx_count);
+	if (now == *seen)
+		return 0;
+	*seen = now;
+	return 1;
+}
+EXPORT_SYMBOL_GPL(lga_aoc_mbox_wait);
+
+/**
+ * lga_aoc_ipc_ring_reset_writer() - move a downlink ring's writer to its start
+ * @dev: AoC device
+ * @service_idx: ring service written by the AP
+ *
+ * As the vendor aoc_ring_reset_write_pointer(), which the PCM driver calls
+ * at prepare: advance the write counter over the rest of the ring, so that
+ * the next write starts at offset 0. The read side is not touched. Unlike
+ * the vendor code, a writer already at offset 0 is left alone: advancing
+ * it by a whole ring would make the ring read as full (Linux 0435d11c0 for
+ * gs201). Call it only while the AoC is not reading the ring.
+ *
+ * Return: 0, or -ENODEV, -EOPNOTSUPP, -EIO, -EINVAL.
+ */
+int lga_aoc_ipc_ring_reset_writer(struct device *dev, u32 service_idx)
+{
+	struct lga_aoc *aoc = dev_get_drvdata(dev);
+	struct lga_aoc_ipc_service_hdr *hdr;
+	struct lga_aoc_ipc_region *reg;
+	u32 size, tx, wp;
+	int ret = 0;
+
+	if (!aoc)
+		return -EINVAL;
+
+	mutex_lock(&aoc->lock);
+	hdr = lga_aoc_service_hdr(aoc, service_idx);
+	if (!hdr) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (aoc->services[service_idx].type != LGA_AOC_SVC_RING) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+
+	reg = &hdr->regions[LGA_AOC_DIR_DOWN];
+	size = le32_to_cpu(reg->size);
+	if (!lga_aoc_region_bounds_ok(aoc, le32_to_cpu(reg->offset), size,
+				      le32_to_cpu(reg->slots))) {
+		ret = -EIO;
+		goto out;
+	}
+
+	tx = le32_to_cpu(READ_ONCE(reg->tx));
+	wp = le32_to_cpu(READ_ONCE(reg->wp)) % size;
+	if (wp) {
+		WRITE_ONCE(reg->tx, cpu_to_le32(tx + (size - wp)));
+		WRITE_ONCE(reg->wp, cpu_to_le32(0));
+		dma_wmb();
+	}
+out:
+	mutex_unlock(&aoc->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(lga_aoc_ipc_ring_reset_writer);
+
 int lga_aoc_ipc_flush_tx(struct device *dev, u32 service_idx,
 			 unsigned long timeout)
 {

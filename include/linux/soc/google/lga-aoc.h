@@ -64,6 +64,11 @@ bool lga_aoc_ipc_can_write(struct device *dev, u32 service_idx);
 bool lga_aoc_ipc_tx_pending(struct device *dev, u32 service_idx);
 int lga_aoc_ipc_flush_tx(struct device *dev, u32 service_idx,
 			 unsigned long timeout);
+int lga_aoc_ipc_ring_read_count(struct device *dev, u32 service_idx,
+				enum lga_aoc_direction dir, u32 *count);
+int lga_aoc_ipc_ring_reset_writer(struct device *dev, u32 service_idx);
+int lga_aoc_mbox_wait(struct device *dev, unsigned int mbox_idx, u32 *seen,
+		      unsigned long timeout);
 
 ssize_t lga_aoc_ipc_write(struct device *dev, u32 service_idx,
 			  const void *buf, size_t len);
