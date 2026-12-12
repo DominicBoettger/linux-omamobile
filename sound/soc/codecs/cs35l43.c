@@ -2266,12 +2266,14 @@ err:
 
 void cs35l43_shutdown(struct cs35l43_private *amp)
 {
+	diag_detach(amp);
 	cs35l43_quiesce(amp);
 	prot_exit(amp);
 }
 
 int cs35l43_remove(struct cs35l43_private *cs35l43)
 {
+	diag_detach(cs35l43);
 	cs35l43_quiesce(cs35l43);
 	cs35l43_release_dsp(cs35l43);
 	destroy_workqueue(cs35l43->err_wq);

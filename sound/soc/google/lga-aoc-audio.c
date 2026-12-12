@@ -192,10 +192,10 @@ static bool amp_interlock = IS_REACHABLE(CONFIG_SND_SOC_CS35L43);
 module_param(amp_interlock, bool, 0444);
 MODULE_PARM_DESC(amp_interlock, "Require clock-gated CS35L43 output for TDM0");
 
-static bool tdm0_amps = true;
+static bool tdm0_amps;
 module_param(tdm0_amps, bool, 0444);
 MODULE_PARM_DESC(tdm0_amps,
-		 "Bind the CS35L43 amplifiers as TDM0 back ends when their DT nodes are available (default true)");
+		 "Must remain false during the silent clock diagnosis");
 
 static char *amp_l_path = "/soc/spi@db13000/cs35l43@0";
 module_param(amp_l_path, charp, 0444);
@@ -328,6 +328,8 @@ struct lga_aoc_stream {
 	struct task_struct *pump_task;
 	wait_queue_head_t pump_wq;
 	wait_queue_head_t idle_wq;
+	struct mutex diag_stop;
+	bool diag_started;
 	atomic_t running;
 	atomic_t in_pump;
 	atomic_t xfer_pos;
@@ -1387,6 +1389,9 @@ static int lga_aoc_pcm_open(struct snd_soc_component *component,
 	int (*pump_fn)(void *data);
 	const char *tname;
 
+	if (!capable(CAP_SYS_ADMIN) || st != &audio->pb || audio->use_dpcm ||
+	    st->ep_idx != 1 || st->diag_started)
+		return -EPERM;
 	if (!st->available || !lga_aoc_is_online(audio->aoc_dev))
 		return -ENODEV;
 
@@ -1433,6 +1438,15 @@ static int lga_aoc_pcm_open(struct snd_soc_component *component,
 	return 0;
 }
 
+/* No second stream generation. Fence STOP only against a CORE write,
+ * never against the entire preload or period notifications.
+ */
+static void lga_aoc_diag_stop(struct lga_aoc_stream *st)
+{
+	guard(mutex)(&st->diag_stop);
+	atomic_set(&st->running, 0);
+}
+
 static int lga_aoc_pcm_close(struct snd_soc_component *component,
 			     struct snd_pcm_substream *substream)
 {
@@ -1440,7 +1454,7 @@ static int lga_aoc_pcm_close(struct snd_soc_component *component,
 	struct lga_aoc_stream *st = lga_aoc_substream_to_stream(audio, substream);
 	int ret = 0;
 
-	atomic_set(&st->running, 0);
+	lga_aoc_diag_stop(st);
 	wake_up(&st->pump_wq);
 
 	if (st->pump_task) {
@@ -1463,7 +1477,7 @@ static int lga_aoc_pcm_hw_free(struct snd_soc_component *component,
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(component);
 	struct lga_aoc_stream *st = lga_aoc_substream_to_stream(audio, substream);
 
-	atomic_set(&st->running, 0);
+	lga_aoc_diag_stop(st);
 	/* Pairs with smp_mb() in pump threads */
 	smp_mb();
 	wake_up(&st->pump_wq);
@@ -1485,7 +1499,7 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(component);
 	struct lga_aoc_stream *st = lga_aoc_substream_to_stream(audio, substream);
 
-	atomic_set(&st->running, 0);
+	lga_aoc_diag_stop(st);
 	/* Pairs with smp_mb() in pump threads */
 	smp_mb();
 	wake_up(&st->pump_wq);
@@ -1558,8 +1572,8 @@ static int lga_aoc_publish(struct lga_aoc_stream *st, size_t pos, size_t bytes)
 	if (!bytes)
 		return 0;
 
-	if (!READ_ONCE(audio->pb_unmuted))
-		memset(frames, 0, bytes);
+	/* Ignore every caller byte, including the PREPARED prefix. */
+	memset(frames, 0, bytes);
 
 	written = lga_aoc_ipc_write(audio->aoc_dev, st->svc.index, frames, bytes);
 	if (written == bytes)
@@ -1596,6 +1610,12 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 			 * A linked START may roll back to PREPARED after
 			 * publication. Never send that prefix twice.
 			 */
+			if (st->diag_started || st->bound_sink != LGA_AOC_SINK_SPEAKER ||
+			    runtime->format != SNDRV_PCM_FORMAT_S16_LE ||
+			    runtime->channels != 2 || runtime->rate != 48000 ||
+			    runtime->period_size != 480 || runtime->buffer_size != 3840)
+				return -EPERM;
+			st->diag_started = true;
 			if (st->prefill_sent || runtime->status->hw_ptr ||
 			    queued > runtime->buffer_size)
 				return -EPIPE;
@@ -1661,7 +1681,7 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 		 * mutex which snd_pcm_period_elapsed() also acquires.
 		 */
 		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-			atomic_set(&st->running, 0);
+			lga_aoc_diag_stop(st);
 			return lga_aoc_playback_stop(st);
 		}
 
@@ -2017,7 +2037,7 @@ static struct snd_soc_dai_driver lga_aoc_dai_drv = {
 static const struct snd_soc_component_driver lga_aoc_component_drv = {
 	.name = LGA_AOC_AUDIO_DRV_NAME,
 	.controls = lga_aoc_controls,
-	.num_controls = ARRAY_SIZE(lga_aoc_controls),
+	.num_controls = 0, /* No mixer writes or rerouting. */
 	.pcm_new = lga_aoc_pcm_new,
 	.open = lga_aoc_pcm_open,
 	.close = lga_aoc_pcm_close,
@@ -2290,6 +2310,28 @@ static void lga_aoc_setup_dpcm(struct lga_aoc_audio *audio)
 	audio->card.dapm_routes = audio->routes;
 }
 
+extern int cs35l43_zero_probe(atomic_t *running, struct mutex *stop);
+
+static ssize_t zero_probe_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct snd_soc_card *card = dev_get_drvdata(dev);
+	struct lga_aoc_audio *audio = snd_soc_card_get_drvdata(card);
+	struct lga_aoc_stream *st = &audio->pb;
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN) || !sysfs_streq(buf, "measure") ||
+	    !atomic_read(&st->running) || !lga_aoc_is_online(audio->aoc_dev))
+		return -EPERM;
+	ret = cs35l43_zero_probe(&st->running, &st->diag_stop);
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR_WO(zero_probe);
+static struct attribute *diag_attrs[] = { &dev_attr_zero_probe.attr, NULL };
+static const struct attribute_group diag_group = { .attrs = diag_attrs };
+
 static int lga_aoc_audio_probe(struct platform_device *pdev)
 {
 	struct device *aoc_dev = pdev->dev.parent;
@@ -2377,6 +2419,9 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret,
 				     "failed to register ASoC component\n");
 
+	if (tdm0_amps || !audio->pb.available || pb_ep != 1)
+		return -EINVAL;
+	mutex_init(&audio->pb.diag_stop);
 	audio->use_dpcm = lga_aoc_find_amps(audio);
 	if (audio->use_dpcm) {
 		ret = devm_add_action_or_reset(&pdev->dev,
@@ -2405,7 +2450,7 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 	audio->dai_links[0].platforms = &audio->plat_dlc;
 	audio->dai_links[0].num_platforms = 1;
 	audio->dai_links[0].nonatomic = true;
-	audio->dai_links[0].playback_only = audio->pb.available && !audio->cap.available;
+	audio->dai_links[0].playback_only = 1;
 	audio->dai_links[0].capture_only = !audio->pb.available && audio->cap.available;
 
 	audio->card.dev = &pdev->dev;
@@ -2433,7 +2478,7 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 		 audio->cap.available ? audio->cap.svc.name : "none",
 		 audio->cap.available ? audio->cap.svc.up_size : 0);
 
-	return 0;
+	return devm_device_add_group(&pdev->dev, &diag_group);
 }
 
 static struct platform_driver lga_aoc_audio_pdrv = {

@@ -151,6 +151,8 @@ static int prot_clock_diag(struct cs35l43_protection *p, const char *phase)
 		 "DSP_CLOCK_FREQ=0x%08x PWRMGT_CTL=0x%08x GLOBAL_FS=0x%08x "
 		 "CCM=0x%08x HALO_STATE=0x%08x rc=0\n",
 		 phase, v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+	if (v[0] != 0x10510 || (v[1] & 0x107) != 7)
+		return prot_error(p, -ENOLINK);
 	return 0;
 }
 
@@ -198,6 +200,8 @@ static int prot_core_diag(struct cs35l43_protection *p, const char *phase)
 	dev_info(&p->spi->dev,
 		 "halo-core phase=%s CCM=0x%08x HALO_STATE=0x%08x ERROR=0x%08x SCRATCH1=0x%08x SCRATCH2=0x%08x SCRATCH3=0x%08x SCRATCH4=0x%08x rc=0\n",
 		 phase, v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+	if (v[0] != 0x10510 || (v[1] & 0x107) != 7)
+		return prot_error(p, -ENOLINK);
 	return prot_literals(p, phase);
 }
 
@@ -261,6 +265,26 @@ error:
 static int prot_model_write(struct cs35l43_protection *p, u32 reg,
 			    const void *payload, size_t bytes);
 
+/* Rango v10 only. Never take a PCM lock from the pair or DSP bus. */
+static DEFINE_MUTEX(diag_pair_lock);
+static struct cs35l43_private *diag_pair[2];
+static bool diag_used, diag_unlocked;
+static atomic_t *diag_running;
+static struct mutex *diag_stop;
+static int diag_check(const char *phase);
+
+static int diag_enable(struct cs35l43_protection *p, const void *buf, size_t len)
+{
+	int ret;
+
+	if (!diag_stop || !p->mpu_locked || len != 10)
+		return -EPERM;
+	/* Serialize just the final checks + CORE write against EP1 STOP. */
+	guard(mutex)(diag_stop);
+	ret = diag_check("core");
+	return ret ?: spi_write(p->spi, buf, len);
+}
+
 static int prot_write(void *ctx, const void *buf, size_t len)
 {
 	struct cs35l43_protection *a = ctx;
@@ -286,7 +310,10 @@ static int prot_write(void *ctx, const void *buf, size_t len)
 		if (ret)
 			return prot_error(a, ret);
 	}
-	ret = spi_write(a->spi, buf, len);
+	if (reg == CS35L43_DSP1_CCM_CORE_CONTROL && (v & BIT(0)))
+		ret = diag_enable(a, buf, len);
+	else
+		ret = spi_write(a->spi, buf, len);
 	if (ret)
 		return prot_error(a, ret);
 	/* Final write of cs_dsp_halo_configure_mpu(), before start_core. */
@@ -295,7 +322,7 @@ static int prot_write(void *ctx, const void *buf, size_t len)
 			return prot_error(a, -EIO);
 		a->mpu_locked = true;
 		return prot_sample(a, "locked") ?: prot_vio(a, "locked") ?:
-		       prot_clock_diag(a, "locked");
+		       prot_clock_diag(a, "locked") ?: diag_check("locked");
 	}
 	return 0;
 }
@@ -665,6 +692,8 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
 	if (!ret)
 		ret = prot_clock_diag(p, "started");
 	if (!ret)
+		ret = diag_check("started");
+	if (!ret)
 		ret = prot_boot_diag(p, "started");
 	if (ret)
 		return ret;
@@ -827,6 +856,13 @@ static ssize_t protection_show(struct device *dev, struct device_attribute *attr
 	struct cs35l43_protection *p = amp->protection;
 	int len;
 
+	guard(mutex)(&diag_pair_lock);
+	if (diag_pair[spi_get_chipselect(p->spi, 0)] != amp)
+		return -ENODEV;
+	if (diag_unlocked)
+		return sysfs_emit(buf, "no_start=1 playing=0\n");
+	if (!diag_used)
+		return sysfs_emit(buf, "armed=1 playing=0\n");
 	guard(mutex)(&amp->amp_lock);
 	if (prot_preloaded(p) || p->playing != amp->amp_powered ||
 	    (p->playing && (prot_active(p) || prot_power(amp) || prot_route(amp)))) {
@@ -878,10 +914,7 @@ static int prot_init(struct cs35l43_private *amp)
 	struct spi_device *spi = to_spi_device(dev);
 	unsigned int side = spi_get_chipselect(spi, 0);
 	struct cs35l43_protection *p;
-	struct prot_inputs in = {};
-	struct cs_dsp *dsp;
 	const char *prefix;
-	const char *phase = "inputs";
 	u32 ref;
 	int ret;
 
@@ -919,7 +952,38 @@ static int prot_init(struct cs35l43_private *amp)
 		ret = prot_vio(p, "rom");
 	if (ret)
 		return ret;
-	dsp = &p->dsp;
+	/* CP4A component set_sysclk, BCLK ID 0, 4 x 32 x 48 kHz. */
+	if (ref != 0x10 ||
+	    regmap_write(amp->regmap, CS35L43_REFCLK_INPUT, 0x810) ||
+	    regmap_write(amp->regmap, CS35L43_REFCLK_INPUT, 0xd10) ||
+	    regmap_write(amp->regmap, CS35L43_REFCLK_INPUT, 0xd00) ||
+	    /* Source is already BCLK. Close the loop and enable it. */
+	    regmap_write(amp->regmap, CS35L43_REFCLK_INPUT, 0x500) ||
+	    regmap_write(amp->regmap, CS35L43_REFCLK_INPUT, 0x510) ||
+	    regmap_write(amp->regmap, CS35L43_FS_MON_0, 0x21012) ||
+	    prot_expect(amp->regmap, CS35L43_FS_MON_0, U32_MAX, 0x21012) ||
+	    prot_expect(amp->regmap, CS35L43_REFCLK_INPUT, U32_MAX, 0x510))
+		return -EIO;
+	ret = regmap_read_bypassed(amp->regmap, CS35L43_IRQ1_STS_2, &ref);
+	if (ret)
+		return ret;
+	dev_info(dev, "pll phase=before REF=0x00000510 STS2=0x%08x rc=0\n", ref);
+	guard(mutex)(&diag_pair_lock);
+	if (diag_pair[side] || diag_used)
+		return -EBUSY;
+	diag_pair[side] = amp;
+	return 0;
+}
+
+static int diag_load(struct cs35l43_private *amp, int side)
+{
+	struct device *dev = amp->dev;
+	struct cs35l43_protection *p = amp->protection;
+	struct prot_inputs in = {};
+	struct cs_dsp *dsp = &p->dsp;
+	const char *phase = "inputs";
+	int ret;
+
 	dsp->num = 1;
 	dsp->type = WMFW_HALO;
 	dsp->dev = dev;
@@ -945,8 +1009,7 @@ static int prot_init(struct cs35l43_private *amp)
 	if (!ret)
 		ret = prot_image(dev, &cs35l43_media[side], &in.delta, 356);
 	if (!ret)
-		ret = regmap_write(amp->regmap, CS35L43_REFCLK_INPUT,
-				   ref | CS35L43_PLL_FORCE_EN_MASK);
+		ret = diag_check("load");
 	if (!ret) {
 		phase = "load";
 		ret = prot_run(dsp, &in, side, &phase);
@@ -955,26 +1018,106 @@ static int prot_init(struct cs35l43_private *amp)
 	release_firmware(in.model);
 	p->delta = in.delta;
 	memzero_explicit(&in, sizeof(in));
-	if (regmap_write(amp->regmap, CS35L43_REFCLK_INPUT, ref) ||
-	    prot_expect(amp->regmap, CS35L43_REFCLK_INPUT, U32_MAX, ref)) {
-		dev_err(dev, "protection clock restore failed\n");
-		ret = ret ?: -EIO;
-	}
-	if (!ret) {
-		phase = "preload";
-		ret = prot_sample(p, "ref");
-		if (!ret)
-			ret = prot_vio(p, "ref");
-		if (!ret)
-			ret = prot_boot_diag(p, "ref");
-		if (!ret)
-			ret = prot_log_xm(dsp);
-		if (!ret)
-			ret = prot_preloaded(p);
-	}
-	if (ret) {
+	if (ret)
 		dev_err(dev, "protection %s failed: %d\n", phase, ret);
-		prot_exit(amp);
-	}
 	return ret;
 }
+
+static int diag_finish(struct cs35l43_protection *p)
+{
+	return prot_sample(p, "ref") ?: prot_vio(p, "ref") ?:
+	       prot_boot_diag(p, "ref") ?: prot_log_xm(&p->dsp) ?: prot_preloaded(p);
+}
+
+static int diag_off(struct regmap *map)
+{
+	return prot_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ?:
+	       prot_expect(map, CS35L43_BLOCK_ENABLES, U32_MAX, 0x20);
+}
+
+/* Both maps are live throughout the synchronous card request. Never
+ * recurse into the HALO map from the lock or CORE write callbacks.
+ */
+static int diag_check(const char *phase)
+{
+	int i, ret = 0;
+
+	for (i = 0; i < 2; i++) {
+		struct cs35l43_private *amp = diag_pair[i];
+		struct regmap *map = amp->regmap;
+		u32 sts;
+
+		if (diag_off(map) ||
+		    prot_expect(map, CS35L43_REFCLK_INPUT, U32_MAX, 0x10510) ||
+		    regmap_read_bypassed(map, CS35L43_IRQ1_STS_2, &sts))
+			return -EIO;
+		dev_info(amp->dev, "pll phase=%s REF=0x00010510 STS2=0x%08x rc=0\n",
+			 phase, sts);
+		if ((sts & 0x107) != 7)
+			ret = -ENOLINK;
+	}
+	return atomic_read(diag_running) ? ret : -EPIPE;
+}
+
+static void diag_detach(struct cs35l43_private *amp)
+{
+	guard(mutex)(&diag_pair_lock);
+	for (int i = 0; i < 2; i++)
+		if (diag_pair[i] == amp)
+			diag_pair[i] = NULL;
+}
+
+int cs35l43_zero_probe(atomic_t *running, struct mutex *stop);
+int cs35l43_zero_probe(atomic_t *running, struct mutex *stop)
+{
+	bool missing = false;
+	int i, ret = 0;
+
+	guard(mutex)(&diag_pair_lock);
+	if (diag_used || !diag_pair[0] || !diag_pair[1] || !atomic_read(running))
+		return -EPERM;
+	diag_used = true;
+	diag_running = running;
+	diag_stop = stop;
+	for (i = 0; i < 2; i++) {
+		struct regmap *map = diag_pair[i]->regmap;
+
+		if (diag_off(map) || prot_expect(map, CS35L43_REFCLK_INPUT, U32_MAX, 0x510) ||
+		    regmap_write(map, CS35L43_REFCLK_INPUT, 0x10510)) {
+			ret = -EIO;
+			break;
+		}
+	}
+	if (!ret) {
+		usleep_range(5000, 6000);
+		ret = diag_check("stream");
+		missing = ret == -ENOLINK;
+	}
+	for (i = 0; !ret && i < 2; i++)
+		ret = diag_load(diag_pair[i], i);
+	if (!ret)
+		ret = diag_check("loaded");
+
+	/* Even a failed SPI write may have reached the device. */
+	for (i = 0; i < 2; i++) {
+		struct regmap *map = diag_pair[i]->regmap;
+		int err = regmap_write(map, CS35L43_REFCLK_INPUT, 0x510);
+
+		if (prot_expect(map, CS35L43_REFCLK_INPUT, U32_MAX, 0x510) ||
+		    diag_off(map) || err)
+			ret = -EIO;
+	}
+	for (i = 0; !ret && i < 2; i++)
+		ret = diag_finish(diag_pair[i]->protection);
+	if (!atomic_read(running))
+		ret = -EPIPE;
+	diag_unlocked = missing && ret == -ENOLINK;
+	diag_running = NULL;
+	diag_stop = NULL;
+	if (ret)
+		for (i = 0; i < 2; i++)
+			prot_exit(diag_pair[i]);
+	dev_info(diag_pair[0]->dev, "pll pair rc=%d\n", ret);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cs35l43_zero_probe);
