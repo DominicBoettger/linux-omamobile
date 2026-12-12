@@ -279,23 +279,19 @@ static int prot_expect(struct regmap *map, u32 reg, u32 mask, u32 expected)
 	return ret ?: ((v & mask) == expected ? 0 : -EIO);
 }
 
-static int prot_masks(struct regmap *map, bool set)
+/* Keep the stock writes. Only bits 29:0 of IRQ bank 2 have sources. */
+static int prot_set_mask(struct regmap *map, u32 reg, u32 value)
 {
-	int i, ret;
+	u32 valid = reg == CS35L43_IRQ1_MASK_2 ? GENMASK(29, 0) : U32_MAX;
+	int ret;
 
-	for (i = 0; i < 3; i++) {
-		u32 reg = CS35L43_IRQ1_MASK_1 + 4 * i;
-
-		if (set) {
-			ret = regmap_write(map, reg, U32_MAX);
-			if (ret)
-				return ret;
-		}
-		ret = prot_expect(map, reg, U32_MAX, U32_MAX);
-		if (ret)
-			return ret;
-	}
-	return 0;
+	ret = regmap_write(map, reg, value);
+	if (!ret)
+		ret = prot_expect(map, reg, valid, value & valid);
+	if (ret)
+		dev_err(regmap_get_device(map), "protection IRQ mask %#x failed: %d\n",
+			reg, ret);
+	return ret;
 }
 
 static int prot_live(struct regmap *map, u32 *beat, u32 *audio)
@@ -331,7 +327,8 @@ static int prot_cal_word(struct cs_dsp *dsp, u32 value, bool write)
 	return ret ?: (actual == value ? 0 : -EIO);
 }
 
-static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side, u32 *audio)
+static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side, u32 *audio,
+		    const char **phase)
 {
 	u32 before, after;
 	int ret;
@@ -343,6 +340,7 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side, u32 *a
 		return ret;
 	if (dsp->fw_id != 0x1820d6 || dsp->fw_id_version != 0x071d01)
 		return -EINVAL;
+	*phase = "model";
 	ret = prot_coeff(dsp, in->model, false, PROT_VALIDATE);
 	if (!ret)
 		ret = prot_coeff(dsp, in->delta, true, PROT_VALIDATE);
@@ -355,20 +353,25 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side, u32 *a
 	if (!ret)
 		ret = prot_expect(dsp->regmap, CS35L43_PWRMGT_CTL,
 				  CS35L43_MEM_RDY, CS35L43_MEM_RDY);
-	if (!ret)
+	if (!ret) {
+		*phase = "run";
 		ret = cs_dsp_run(dsp);
+	}
 	if (!ret)
 		ret = regmap_write(dsp->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
 				   CS35L43_MBOX_CMD_PREVENT_HIBERNATE);
 	if (ret)
 		return ret;
 
+	*phase = "initial health";
 	msleep(100);
 	ret = prot_expect(dsp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0);
 	if (!ret)
 		ret = prot_live(dsp->regmap, &before, audio);
-	if (!ret)
+	if (!ret) {
+		*phase = "profile";
 		ret = prot_cal_word(dsp, in->resistance, true);
+	}
 	if (!ret)
 		ret = prot_coeff(dsp, in->delta, true, PROT_WRITE);
 	if (!ret)
@@ -380,6 +383,7 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side, u32 *a
 	if (ret)
 		return ret;
 
+	*phase = "verify";
 	msleep(50);
 	ret = prot_live(dsp->regmap, &after, audio);
 	if (ret || (s32)(after - before) <= 0)
@@ -547,6 +551,7 @@ static int prot_init(struct cs35l43_private *amp)
 	struct prot_inputs in = {};
 	struct cs_dsp *dsp;
 	const char *prefix;
+	const char *phase = "inputs";
 	u32 ref, audio;
 	int ret;
 
@@ -565,8 +570,12 @@ static int prot_init(struct cs35l43_private *amp)
 	amp->protection = p;
 	p->spi = spi;
 	INIT_DELAYED_WORK(&p->monitor, prot_monitor);
-	if (prot_masks(amp->regmap, true) ||
-	    prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ||
+	for (int i = 0; i < 3; i++) {
+		ret = prot_set_mask(amp->regmap, CS35L43_IRQ1_MASK_1 + 4 * i, U32_MAX);
+		if (ret)
+			return ret;
+	}
+	if (prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ||
 	    regmap_write(amp->regmap, CS35L43_BLOCK_ENABLES, 0x20) ||
 	    prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x20) ||
 	    prot_expect(amp->regmap, CS35L43_DSP1_WDT_CONTROL, BIT(0), 0) ||
@@ -603,19 +612,27 @@ static int prot_init(struct cs35l43_private *amp)
 	if (!ret)
 		ret = regmap_write(amp->regmap, CS35L43_REFCLK_INPUT,
 				   ref | CS35L43_PLL_FORCE_EN_MASK);
-	if (!ret)
-		ret = prot_run(dsp, &in, side, &audio);
+	if (!ret) {
+		phase = "load";
+		ret = prot_run(dsp, &in, side, &audio, &phase);
+	}
 	p->resistance = in.resistance;
 	release_firmware(in.program);
 	release_firmware(in.model);
 	release_firmware(in.delta);
 	memzero_explicit(&in, sizeof(in));
 	if (regmap_write(amp->regmap, CS35L43_REFCLK_INPUT, ref) ||
-	    prot_expect(amp->regmap, CS35L43_REFCLK_INPUT, U32_MAX, ref))
-		ret = -EIO;
-	if (!ret)
+	    prot_expect(amp->regmap, CS35L43_REFCLK_INPUT, U32_MAX, ref)) {
+		dev_err(dev, "protection clock restore failed\n");
+		ret = ret ?: -EIO;
+	}
+	if (!ret) {
+		phase = "idle health";
 		ret = prot_health(amp, false);
-	if (ret)
+	}
+	if (ret) {
+		dev_err(dev, "protection %s failed: %d\n", phase, ret);
 		prot_exit(amp);
+	}
 	return ret;
 }

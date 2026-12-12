@@ -2289,9 +2289,9 @@ static int cs35l43_protect_irqs(struct regmap *map)
 	for (i = 0; i < ARRAY_SIZE(enabled); i++) {
 		u32 reg = CS35L43_IRQ1_MASK_1 + i * 4;
 
-		ret = regmap_write(map, reg, ~enabled[i]);
-		if (ret || prot_expect(map, reg, U32_MAX, ~enabled[i]))
-			return ret ?: -EIO;
+		ret = prot_set_mask(map, reg, ~enabled[i]);
+		if (ret)
+			return ret;
 	}
 	ret = regmap_write_bits(map, CS35L43_ALIVE_DCIN_WD, mask, value);
 	return ret ?: prot_expect(map, CS35L43_ALIVE_DCIN_WD, mask, value);
@@ -2410,8 +2410,10 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 		goto err_queue;
 
 	ret = prot_init(cs35l43);
-	if (ret)
+	if (ret) {
+		dev_err(cs35l43->dev, "protection init failed: %d\n", ret);
 		goto err_dsp;
+	}
 
 	irq_pol = cs35l43_irq_gpio_config(cs35l43);
 	ret = cs35l43_protect_irqs(cs35l43->regmap);
