@@ -404,11 +404,14 @@ static struct work_struct lga_aoc_audio_detach_work;
  * further by the EP ring, so that every committed frame fits into it. The
  * card keeps its two playback channels. The vendor driver also offers
  * mmap, through its own mmap op that maps the EP ring; frames reach the
- * ring here only through the copy op, so playback offers no mmap.
+ * ring here only through the copy op, so playback offers no mmap. Frames
+ * the copy op has written are in the ring and cannot be taken back, so
+ * playback refuses rewinds (PipeWire rewinds on a follower resync).
  */
 static const struct snd_pcm_hardware lga_aoc_pb_hw = {
 	.info = SNDRV_PCM_INFO_INTERLEAVED |
-		SNDRV_PCM_INFO_BLOCK_TRANSFER,
+		SNDRV_PCM_INFO_BLOCK_TRANSFER |
+		SNDRV_PCM_INFO_NO_REWINDS,
 	.formats = SNDRV_PCM_FMTBIT_S16_LE |
 		   SNDRV_PCM_FMTBIT_S24_LE |
 		   SNDRV_PCM_FMTBIT_S32_LE,
