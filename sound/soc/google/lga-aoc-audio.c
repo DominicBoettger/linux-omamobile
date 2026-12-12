@@ -1191,7 +1191,7 @@ static int lga_aoc_playback_pos(void *data)
 		while (!kthread_should_stop() && atomic_read(&st->running)) {
 			struct snd_pcm_substream *sub = st->substream;
 			size_t buf_bytes, period_bytes;
-			u64 periods;
+			u64 periods, reported;
 			u32 rd, rem, delta;
 			unsigned long dt;
 			int ret, mret;
@@ -1230,8 +1230,22 @@ static int lga_aoc_playback_pos(void *data)
 			} else if (buf_bytes && period_bytes) {
 				/* The counter is free running: add the 32-bit delta */
 				delta = rd - st->rd_last;
+				reported = st->consumed;
 				st->consumed += delta;
 				st->rd_last = rd;
+				/*
+				 * The AoC takes the ring in bursts: one step of a
+				 * whole buffer or more would leave the position
+				 * where it was, and ALSA would never see it. Report
+				 * such a step in half buffers first.
+				 */
+				while (st->consumed - reported >= buf_bytes) {
+					reported += buf_bytes / 2;
+					div_u64_rem(reported, buf_bytes, &rem);
+					atomic_set(&st->xfer_pos, rem);
+					if (atomic_read(&st->running))
+						snd_pcm_period_elapsed(sub);
+				}
 				div_u64_rem(st->consumed, buf_bytes, &rem);
 				atomic_set(&st->xfer_pos, rem);
 				periods = div_u64(st->consumed, period_bytes);
