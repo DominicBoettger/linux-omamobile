@@ -1539,6 +1539,51 @@ int lga_aoc_ipc_ring_read_count(struct device *dev, u32 service_idx,
 EXPORT_SYMBOL_GPL(lga_aoc_ipc_ring_read_count);
 
 /**
+ * lga_aoc_ipc_ring_peek_count() - read a ring's read counter without locking
+ * @dev: AoC device
+ * @service_idx: service index from lga_aoc_find_service()
+ * @dir: LGA_AOC_DIR_DOWN or LGA_AOC_DIR_UP
+ * @count: the region's free running read counter (rx), in bytes
+ *
+ * As lga_aoc_ipc_ring_read_count(), but without aoc->lock, so that it can
+ * run in atomic context, such as a PCM pointer callback. It does not look
+ * at the service table either: the caller must have found the service as
+ * a ring and keep using it only while it is open. The DRAM window stays
+ * mapped for the life of the device, and the header is bounds checked
+ * against it, so a concurrent offline or reload gives -ENODEV or a stale
+ * count, never a fault.
+ *
+ * Return: 0 on success, -ENODEV when the AoC is offline or the service is
+ * out of range, -EINVAL on a bad argument.
+ */
+int lga_aoc_ipc_ring_peek_count(struct device *dev, u32 service_idx,
+				enum lga_aoc_direction dir, u32 *count)
+{
+	struct lga_aoc *aoc = dev_get_drvdata(dev);
+	struct lga_aoc_ipc_service_hdr *hdr;
+	u64 off;
+
+	if (!aoc || !count ||
+	    (dir != LGA_AOC_DIR_UP && dir != LGA_AOC_DIR_DOWN))
+		return -EINVAL;
+	if (!READ_ONCE(aoc->online) ||
+	    service_idx >= READ_ONCE(aoc->num_services))
+		return -ENODEV;
+
+	off = (u64)READ_ONCE(aoc->ipc_offset) +
+	      READ_ONCE(aoc->services_offset) +
+	      (u64)service_idx * READ_ONCE(aoc->service_size);
+	if (off + sizeof(*hdr) > aoc->dram_size)
+		return -ENODEV;
+
+	hdr = (struct lga_aoc_ipc_service_hdr *)(aoc->dram + off);
+	*count = le32_to_cpu(READ_ONCE(hdr->regions[dir].rx));
+	dma_rmb();
+	return 0;
+}
+EXPORT_SYMBOL_GPL(lga_aoc_ipc_ring_peek_count);
+
+/**
  * lga_aoc_mbox_wait() - wait for the AoC to signal a mailbox
  * @dev: AoC device
  * @mbox_idx: mailbox, from the service table (lga_aoc_service_info)
