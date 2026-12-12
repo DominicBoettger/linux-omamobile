@@ -548,10 +548,10 @@ static int pvr_laguna_pack_frag(struct pvr_job *job, void *stream, u32 len,
 	out->sample_positions = common->multi_sample_ctl;
 	out->flags = BIT(21); /* ordinary pass */
 	if (zls_ext) {
-		/* K9/K10 are set when the format has depth and stencil, even
-		 * for a read-only aspect. DBIAS_IS_INT follows an integer
-		 * ZFORMAT; neither depends on ZSTORE. The store bases mirror
-		 * both load bases.
+		/* Flags bit 7 is set when the format has depth and bit 8 when
+		 * it has stencil, even for a read-only aspect. DBIAS_IS_INT
+		 * follows an integer ZFORMAT; none depends on ZSTORE. The store
+		 * bases mirror both load bases.
 		 */
 		if (zls.depth)
 			out->flags |= BIT(7);

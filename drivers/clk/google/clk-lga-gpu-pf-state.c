@@ -428,7 +428,9 @@ int lga_gpu_pf_state_populate_fw_opps(struct device *consumer_dev,
 			.u_volt = o->voltage_mv == LGA_OPP_VOLT_SENTINEL ? 0 : o->voltage_mv * 1000,
 		};
 
-		/* The firmware table takes the unmodified 14-bit CPM field in uV. */
+		/* The firmware table takes the CPM field (mV) times 1000, the
+		 * 0x3fff marker included; the OPP gets 0 for it.
+		 */
 		static_assert(ARRAY_SIZE(voltages->uv_by_level) == LGA_CPM_MAX_OPPS);
 		if (voltages)
 			voltages->uv_by_level[o->level] = o->voltage_mv * 1000;

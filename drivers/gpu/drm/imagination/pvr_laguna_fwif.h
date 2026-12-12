@@ -465,7 +465,9 @@ static_assert(sizeof(struct pvr_laguna_fwif_hwperf_data) == PVR_LAGUNA_FWIF_HWPE
 static_assert(offsetof(struct pvr_laguna_fwif_hwperf_data, buf_size) == 0x0c);
 static_assert(offsetof(struct pvr_laguna_fwif_hwperf_data, filter) == 0x20);
 
-/* FW HWPerf runtime config (40 bytes, META DMA addr at +0x18). */
+/* FW HWPerf runtime config: ABI 33 40 bytes, control DMA address at +0x18;
+ * ABI 41 24 bytes, at +0x10 (the DMA descriptor is 16 or 8 bytes).
+ */
 struct pvr_laguna_fwif_hwperf_rtcfg {
 	u64 reserved_00;
 	struct pvr_laguna_fwif_dma_addr l1_buf_dma_addr;
@@ -1002,7 +1004,9 @@ struct pvr_laguna_fwif_cdm_regs_cswitch {
 } __aligned(8);
 static_assert(sizeof(struct pvr_laguna_fwif_cdm_regs_cswitch) == 96);
 
-/* Volcanic FW common context (488 bytes in the production firmware). */
+/* Volcanic FW common context: 472 bytes plus the DMA descriptor, so 488
+ * bytes with ABI 33 and 480 with ABI 41.
+ */
 struct pvr_laguna_fwif_fwcommoncontext {
 	u32 cccb_ctl_fw_addr;
 	u32 cccb_fw_addr;

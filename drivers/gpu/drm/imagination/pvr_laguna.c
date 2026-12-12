@@ -103,7 +103,9 @@
 #define PVR_LAGUNA_TZ_BUF_TIMEOUT_MS		30000U
 #define PVR_LAGUNA_TZ_MSG_TIMEOUT_MS		30000U
 
-/* Firmware trailer constants (25.x layout table at body_end - 4 KiB). */
+/* Firmware trailer constants: with both ABIs the trailer starts at
+ * body_end - 4 KiB, and its layout table follows its header.
+ */
 #define PVR_LAGUNA_FW_BLOCK_SIZE		SZ_4K
 #define PVR_LAGUNA_FW_LAYOUT_MAX_ENTRIES	16U
 #define PVR_LAGUNA_FW_BUILD_ID_LEN		24U
