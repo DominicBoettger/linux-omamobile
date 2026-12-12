@@ -977,14 +977,14 @@ err_free:
 
 static int cs35l43_dsp_reset(struct cs35l43_private *cs35l43)
 {
-	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(cs35l43->component);
-	struct snd_soc_dapm_widget fake_dapm_widget = {.dapm = dapm};
-
+	struct snd_soc_dapm_widget fake_dapm_widget = {};
 	unsigned int val = 0;
 	int ret, retry = 10;
 
-	if (!dapm || !cs35l43->component || !cs35l43->dsp.cs_dsp.booted)
+	if (!cs35l43->component || !cs35l43->dsp.cs_dsp.booted)
 		return -EINVAL;
+
+	fake_dapm_widget.dapm = snd_soc_component_to_dapm(cs35l43->component);
 
 	dev_info(cs35l43->dev, "%s\n", __func__);
 
@@ -2720,22 +2720,29 @@ static int cs35l43_component_probe(struct snd_soc_component *component)
 	ret = cs35l43_apply_cap(cs35l43);
 	if (ret)
 		return ret;
+
+	guard(mutex)(&cs35l43->err_lock);
+	ret = wm_adsp2_component_probe(&cs35l43->dsp, component);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&cs35l43->amp_lock);
 	cs35l43->component = component;
-	wm_adsp2_component_probe(&cs35l43->dsp, component);
-
-
-	return ret;
+	return 0;
 }
 
 static void cs35l43_component_remove(struct snd_soc_component *component)
 {
 	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
 
+	/* Fault recovery uses the component to dispatch DAPM events. */
+	guard(mutex)(&cs35l43->err_lock);
 	scoped_guard(mutex, &cs35l43->amp_lock) {
 		cs35l43->component = NULL;
 		cs35l43->amp_requested = false;
 	}
 	cs35l43_set_tdm_clock(component, false);
+	wm_adsp2_component_remove(&cs35l43->dsp, component);
 }
 
 static const struct cs_dsp_region cs35l43_dsp1_regions[] = {
@@ -2908,6 +2915,39 @@ static struct reg_sequence cs35l43_errata_patch[] = {
 	{ CS35L43_BST_RSVD_1,		0x50000802 },
 };
 
+static void cs35l43_mask_irqs(struct cs35l43_private *cs35l43)
+{
+	unsigned int i;
+
+	for (i = 0; i < 3; i++)
+		if (regmap_write(cs35l43->regmap, CS35L43_IRQ1_MASK_1 + i * 4, U32_MAX))
+			dev_warn(cs35l43->dev, "Failed to mask IRQ bank %u\n", i + 1);
+}
+
+static void cs35l43_quiesce(struct cs35l43_private *cs35l43)
+{
+	/* The IRQ is shared. Only detach this device's handler. */
+	cs35l43_mask_irqs(cs35l43);
+	devm_free_irq(cs35l43->dev, cs35l43->irq, cs35l43);
+	disable_work_sync(&cs35l43->mbox_work);
+	/* DAPM can also queue recovery while unregistering the component. */
+	disable_work_sync(&cs35l43->err_work);
+	disable_delayed_work_sync(&cs35l43->clock_work);
+}
+
+static void cs35l43_release_dsp(struct cs35l43_private *cs35l43)
+{
+	if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE) {
+		pm_runtime_disable(cs35l43->dev);
+		pm_runtime_put_noidle(cs35l43->dev);
+	}
+
+	/* A recovery already running at IRQ teardown can unmask the mailbox. */
+	cs35l43_mask_irqs(cs35l43);
+	cancel_work_sync(&cs35l43->dsp.boot_work);
+	wm_adsp2_remove(&cs35l43->dsp);
+}
+
 int cs35l43_probe(struct cs35l43_private *cs35l43,
 				struct cs35l43_platform_data *pdata)
 {
@@ -2937,8 +2977,7 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 		if (ret != 0)
 			return ret;
 	} else {
-		ret = -EINVAL;
-		goto err;
+		return -EINVAL;
 	}
 
 	ret = regulator_bulk_enable(cs35l43->num_supplies, cs35l43->supplies);
@@ -2998,10 +3037,26 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 	mutex_init(&cs35l43->err_lock);
 
 	cs35l43->mbox_wq = create_singlethread_workqueue("cs35l43_mbox");
+	if (!cs35l43->mbox_wq) {
+		ret = -ENOMEM;
+		goto err;
+	}
 	INIT_WORK(&cs35l43->mbox_work, cs35l43_mbox_work);
 
 	cs35l43->err_wq = create_singlethread_workqueue("cs35l43_err");
+	if (!cs35l43->err_wq) {
+		ret = -ENOMEM;
+		goto err_mbox;
+	}
 	INIT_WORK(&cs35l43->err_work, cs35l43_error_work);
+
+	/* ACK core wakeup message before core disabled in dsp_init */
+	regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
+		     CS35L43_DSP_VIRTUAL2_MBOX_WR_EINT1_MASK);
+
+	ret = cs35l43_dsp_init(cs35l43);
+	if (ret)
+		goto err_queue;
 
 	irq_pol = cs35l43_irq_gpio_config(cs35l43);
 	regmap_write(cs35l43->regmap, CS35L43_IRQ1_MASK_1, 0xFFFFFFFF);
@@ -3030,25 +3085,21 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 				CS35L43_DCIN_WD_THLD_MASK,
 				1 << CS35L43_DCIN_WD_THLD_SHIFT);
 
-	/* ACK core wakeup message before core disabled in dsp_init */
-	regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
-					CS35L43_DSP_VIRTUAL2_MBOX_WR_EINT1_MASK);
-
-	ret = devm_request_threaded_irq(cs35l43->dev, cs35l43->irq, NULL,
-				cs35l43_irq, IRQF_ONESHOT | IRQF_SHARED |
-				irq_pol, "cs35l43", cs35l43);
-
-	cs35l43_dsp_init(cs35l43);
-
 	if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE)
 		cs35l43_pm_runtime_setup(cs35l43);
+
+	ret = devm_request_threaded_irq(cs35l43->dev, cs35l43->irq, NULL,
+					cs35l43_irq, IRQF_ONESHOT | IRQF_SHARED |
+					irq_pol, "cs35l43", cs35l43);
+	if (ret)
+		goto err_dsp;
 
 	ret = snd_soc_register_component(cs35l43->dev,
 					&soc_component_dev_cs35l43,
 					cs35l43_dai, ARRAY_SIZE(cs35l43_dai));
 	if (ret < 0) {
 		dev_err(cs35l43->dev, "%s: Register codec failed\n", __func__);
-		goto err_pm;
+		goto err_irq;
 	}
 
 	if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE)
@@ -3059,11 +3110,14 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 
 	return 0;
 
-err_pm:
-	pm_runtime_disable(cs35l43->dev);
-	pm_runtime_put_noidle(cs35l43->dev);
-	wm_adsp2_remove(&cs35l43->dsp);
-	mutex_destroy(&cs35l43->hb_lock);
+err_irq:
+	cs35l43_quiesce(cs35l43);
+err_dsp:
+	cs35l43_release_dsp(cs35l43);
+err_queue:
+	destroy_workqueue(cs35l43->err_wq);
+err_mbox:
+	destroy_workqueue(cs35l43->mbox_wq);
 err:
 	regulator_bulk_disable(cs35l43->num_supplies, cs35l43->supplies);
 	return ret;
@@ -3071,13 +3125,15 @@ err:
 
 int cs35l43_remove(struct cs35l43_private *cs35l43)
 {
-	pm_runtime_get_sync(cs35l43->dev);
-	pm_runtime_disable(cs35l43->dev);
+	if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE)
+		pm_runtime_get_sync(cs35l43->dev);
+
+	cs35l43_quiesce(cs35l43);
 	snd_soc_unregister_component(cs35l43->dev);
+	cs35l43_release_dsp(cs35l43);
+	destroy_workqueue(cs35l43->err_wq);
+	destroy_workqueue(cs35l43->mbox_wq);
 	regulator_bulk_disable(cs35l43->num_supplies, cs35l43->supplies);
-	wm_adsp2_remove(&cs35l43->dsp);
-	pm_runtime_put_noidle(cs35l43->dev);
-	mutex_destroy(&cs35l43->hb_lock);
 
 	return 0;
 }
