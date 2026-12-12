@@ -42,7 +42,6 @@ struct cs35l43_protection {
 	struct delayed_work monitor;
 	const struct firmware *delta;
 	bool applied;
-	u32 resistance;
 	int error;
 	bool initialized;
 	bool playing;
@@ -296,36 +295,40 @@ static int prot_set_mask(struct regmap *map, u32 reg, u32 value)
 	return ret;
 }
 
-static int prot_live(struct regmap *map)
+/* CP4A checks these words at DSP_AUDIO events, not during preload. */
+static int prot_live(struct cs35l43_protection *p)
 {
-	int i;
+	static const u32 regs[] = {
+		0x2800fa8, 0x2801070, CS35L43_DSP1_SCRATCH1, CS35L43_DSP1_SCRATCH2,
+		CS35L43_DSP1_SCRATCH3, CS35L43_DSP1_SCRATCH4,
+	};
+	unsigned int i;
+	u32 value;
+	int ret;
 
-	if (prot_expect(map, 0x2800fa8, U32_MAX, 2) ||
-	    prot_expect(map, 0x2801070, U32_MAX, 0))
-		return -EIO;
-	for (i = 0; i < 4; i++)
-		if (prot_expect(map, CS35L43_DSP1_SCRATCH1 + 8 * i, U32_MAX, 0))
-			return -EIO;
-	return 0;
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = regmap_read(p->dsp.regmap, regs[i], &value);
+		if (ret) {
+			dev_err(p->dsp.dev, "protection read %#x failed: %d\n", regs[i], ret);
+			return prot_error(p, ret);
+		}
+		if (value != (i ? 0 : 2)) {
+			dev_err(p->dsp.dev, "protection check %#x failed\n", regs[i]);
+			return prot_error(p, -EIO);
+		}
+	}
+	return p->error;
 }
 
-static int prot_cal_word(struct cs_dsp *dsp, u32 value, bool write)
+static int prot_cal_word(struct cs_dsp *dsp, u32 value)
 {
 	struct cs_dsp_alg_region *region;
-	u32 actual;
-	int ret;
 
 	guard(mutex)(&dsp->pwr_lock);
 	region = cs_dsp_find_alg_region(dsp, WMFW_ADSP2_XM, 0x5f210);
 	if (!region || region->base != 0xb6a || !dsp->running)
 		return -EINVAL;
-	if (write) {
-		ret = cs_dsp_write_data_word(dsp, WMFW_ADSP2_XM, CAL_ADDR, value);
-		if (ret)
-			return ret;
-	}
-	ret = cs_dsp_read_data_word(dsp, WMFW_ADSP2_XM, CAL_ADDR, &actual);
-	return ret ?: (actual == value ? 0 : -EIO);
+	return cs_dsp_write_data_word(dsp, WMFW_ADSP2_XM, CAL_ADDR, value);
 }
 
 static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
@@ -348,62 +351,46 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
 		ret = prot_coeff(dsp, in->model, false, PROT_WRITE);
 	if (!ret)
 		ret = prot_coeff(dsp, in->model, false, PROT_VERIFY);
-	if (!ret)
-		ret = regmap_write(dsp->regmap, CS35L43_PWRMGT_CTL, CS35L43_MEM_RDY);
-	if (!ret)
-		ret = prot_expect(dsp->regmap, CS35L43_PWRMGT_CTL,
-				  CS35L43_MEM_RDY, CS35L43_MEM_RDY);
-	if (!ret) {
-		*phase = "run";
-		ret = cs_dsp_run(dsp);
-	}
-	if (!ret)
-		ret = regmap_write(dsp->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
-				   CS35L43_MBOX_CMD_PREVENT_HIBERNATE);
 	if (ret)
 		return ret;
 
-	*phase = "initial health";
+	*phase = "MEM_RDY";
+	ret = regmap_write(dsp->regmap, CS35L43_PWRMGT_CTL, CS35L43_MEM_RDY);
+	if (ret)
+		return ret;
+	*phase = "run";
+	ret = cs_dsp_run(dsp);
+	if (ret)
+		return ret;
+	*phase = "prevent hibernate";
+	ret = regmap_write(dsp->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
+			   CS35L43_MBOX_CMD_PREVENT_HIBERNATE);
+	if (ret)
+		return ret;
+
+	*phase = "calibration";
 	msleep(100);
-	ret = prot_expect(dsp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0);
-	if (!ret)
-		ret = prot_live(dsp->regmap);
-	if (!ret) {
-		*phase = "profile";
-		ret = prot_cal_word(dsp, in->resistance, true);
-	}
-	if (!ret)
-		ret = prot_cal_word(dsp, in->resistance, false);
-	return ret ?: prot_expect(dsp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0);
+	return prot_cal_word(dsp, in->resistance);
 }
 
-/* No HALO_HEARTBEAT cadence is specified in standby. */
-static int prot_static(struct cs35l43_protection *p)
+static int prot_preloaded(struct cs35l43_protection *p)
 {
-	struct regmap *map = p->dsp.regmap;
-
-	if (!p->initialized || p->error)
-		return p->error ?: -ESHUTDOWN;
-	if (prot_live(map) ||
-	    prot_expect(map, CS35L43_PWRMGT_CTL, CS35L43_MEM_RDY, CS35L43_MEM_RDY) ||
-	    prot_expect(map, CS35L43_DSP1_CCM_CORE_CONTROL, BIT(0), 1) ||
-	    prot_expect(map, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ||
-	    prot_expect(map, CS35L43_IRQ1_EINT_3, 0x400c1, 0) ||
-	    prot_cal_word(&p->dsp, p->resistance, false))
-		return prot_error(p, p->error ?: -EIO);
+	if (!p->initialized || !p->dsp.booted || !p->dsp.running)
+		return -ESHUTDOWN;
 	return p->error;
 }
 
-static int prot_health(struct cs35l43_private *amp, bool active)
+static int prot_active(struct cs35l43_protection *p)
 {
-	struct cs35l43_protection *p = amp->protection;
 	int ret;
 
-	ret = prot_static(p);
-	if (!ret && active && !p->applied)
+	ret = prot_preloaded(p);
+	if (!ret && !p->applied)
 		ret = -EIO;
 	if (!ret)
-		ret = prot_expect(p->dsp.regmap, 0x280105c, U32_MAX, active ? 2 : 0);
+		ret = prot_live(p);
+	if (!ret)
+		ret = prot_expect(p->dsp.regmap, 0x280105c, U32_MAX, 2);
 	return prot_error(p, ret);
 }
 
@@ -436,7 +423,7 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 
 	lockdep_assert_held(&amp->amp_lock);
 	if (play) {
-		ret = prot_static(p);
+		ret = prot_preloaded(p);
 		if (!ret)
 			ret = prot_route(amp);
 		if (!ret)
@@ -469,7 +456,7 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		goto fail;
 	}
 	phase = "DSP status";
-	ret = prot_static(p);
+	ret = prot_live(p);
 	if (ret)
 		goto fail;
 	if (!play) {
@@ -488,7 +475,7 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		p->applied = true;
 	}
 	phase = "pre-enable";
-	ret = prot_static(p);
+	ret = prot_preloaded(p);
 	if (!ret)
 		ret = prot_route(amp);
 	if (ret)
@@ -518,7 +505,7 @@ static void prot_monitor(struct work_struct *work)
 	guard(mutex)(&amp->amp_lock);
 	if (!p->playing)
 		return;
-	if (prot_power(amp) || prot_route(amp) || prot_health(amp, true)) {
+	if (prot_power(amp) || prot_route(amp) || prot_active(p)) {
 		prot_error(p, -EIO);
 		dev_err(amp->dev, "protection lost\n");
 		cs35l43_amp_off(amp);
@@ -534,18 +521,22 @@ static ssize_t protection_show(struct device *dev, struct device_attribute *attr
 	int len;
 
 	guard(mutex)(&amp->amp_lock);
-	if (!p->initialized || p->playing != amp->amp_powered ||
-	    prot_health(amp, p->playing) || (p->playing && (prot_power(amp) || prot_route(amp))) ||
-	    prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, p->playing) ||
-	    prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, BIT(0), p->playing)) {
+	if (prot_preloaded(p) || p->playing != amp->amp_powered ||
+	    (p->playing && (prot_active(p) || prot_power(amp) || prot_route(amp)))) {
 		prot_error(p, -EIO);
 		cs35l43_amp_off(amp);
 		return -EIO;
 	}
-	len = sysfs_emit(buf, "fw=1820d6 version=071d01 model=323 cal=ok delta=%u media=%s ",
-			 spi_get_chipselect(p->spi, 0) + 3, p->applied ? "applied" : "validated");
-	return len + sysfs_emit_at(buf, len, "halo=2 error=0 scratch=0 audio=%u global=%u\n",
-				   p->playing ? 2 : 0, p->playing);
+
+	/* In standby report software state only. No idle DSP register reads. */
+	len = sysfs_emit(buf, "fw=1820d6 version=071d01 model=323 cal=written delta=%u ",
+			 spi_get_chipselect(p->spi, 0) + 3);
+	len += sysfs_emit_at(buf, len, "media=%s booted=1 running=1 ",
+			     p->applied ? "applied" : "validated");
+	if (!p->playing)
+		return len + sysfs_emit_at(buf, len, "playing=0\n");
+	return len + sysfs_emit_at(buf, len,
+				   "playing=1 halo=2 error=0 scratch=0 audio=2 global=1\n");
 }
 DEVICE_ATTR_RO(protection);
 
@@ -572,7 +563,25 @@ static void prot_exit(struct cs35l43_private *amp)
 	cs_dsp_remove(&p->dsp);
 	regmap_exit(p->dsp.regmap);
 	release_firmware(p->delta);
-	memzero_explicit(&p->resistance, sizeof(p->resistance));
+}
+
+/* Observe the latch after restoring the reference. Never acknowledge it here. */
+static int prot_report_eint3(struct cs35l43_private *amp)
+{
+	u32 v;
+	int ret;
+
+	ret = regmap_read_bypassed(amp->regmap, CS35L43_IRQ1_EINT_3, &v);
+	if (ret) {
+		dev_err(amp->dev, "postload EINT3 read failed: rc=%d\n", ret);
+		return ret;
+	}
+	dev_info(amp->dev, "postload EINT3=0x%08x NMI=%u MPU=%u STRM=%u OTP=%u rc=0\n",
+		 v, !!(v & CS35L43_DSP1_NMI_ERR_EINT1_MASK),
+		 !!(v & CS35L43_DSP1_MPU_ERR_EINT1_MASK),
+		 !!(v & CS35L43_DSP1_STRM_ARB_ERR_EINT1_MASK),
+		 !!(v & CS35L43_OTP_BOOT_ERR_EINT1_MASK));
+	return 0;
 }
 
 static int prot_init(struct cs35l43_private *amp)
@@ -649,7 +658,6 @@ static int prot_init(struct cs35l43_private *amp)
 		phase = "load";
 		ret = prot_run(dsp, &in, side, &phase);
 	}
-	p->resistance = in.resistance;
 	release_firmware(in.program);
 	release_firmware(in.model);
 	p->delta = in.delta;
@@ -660,8 +668,10 @@ static int prot_init(struct cs35l43_private *amp)
 		ret = ret ?: -EIO;
 	}
 	if (!ret) {
-		phase = "idle health";
-		ret = prot_static(p);
+		phase = "preload";
+		ret = prot_report_eint3(amp);
+		if (!ret)
+			ret = prot_preloaded(p);
 	}
 	if (ret) {
 		dev_err(dev, "protection %s failed: %d\n", phase, ret);

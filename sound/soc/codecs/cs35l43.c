@@ -1426,6 +1426,9 @@ static irqreturn_t cs35l43_irq(int irq, void *data)
 			goto done;
 		}
 	}
+	if (status[2] & 0x400c1)
+		dev_err_ratelimited(cs35l43->dev, "protection fault EINT3=%#x\n",
+				    status[2] & 0x400c1);
 	if ((status[0] & GENMASK(29, 18)) || (status[2] & 0x400c1))
 		cs35l43_inhibit(cs35l43);
 
