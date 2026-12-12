@@ -406,12 +406,15 @@ static struct work_struct lga_aoc_audio_detach_work;
  * mmap, through its own mmap op that maps the EP ring; frames reach the
  * ring here only through the copy op, so playback offers no mmap. Frames
  * the copy op has written are in the ring and cannot be taken back, so
- * playback refuses rewinds (PipeWire rewinds on a follower resync).
+ * playback refuses rewinds (PipeWire rewinds on a follower resync). It
+ * also requires appl_ptr updates through the kernel, so that no mapped
+ * control page moves appl_ptr past that check, as q6asm-dai does.
  */
 static const struct snd_pcm_hardware lga_aoc_pb_hw = {
 	.info = SNDRV_PCM_INFO_INTERLEAVED |
 		SNDRV_PCM_INFO_BLOCK_TRANSFER |
-		SNDRV_PCM_INFO_NO_REWINDS,
+		SNDRV_PCM_INFO_NO_REWINDS |
+		SNDRV_PCM_INFO_SYNC_APPLPTR,
 	.formats = SNDRV_PCM_FMTBIT_S16_LE |
 		   SNDRV_PCM_FMTBIT_S24_LE |
 		   SNDRV_PCM_FMTBIT_S32_LE,
