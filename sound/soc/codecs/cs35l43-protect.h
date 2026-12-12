@@ -119,6 +119,53 @@ static int prot_vio(struct cs35l43_protection *p, const char *phase)
 	return 0;
 }
 
+/* Both gaps in the CP4A control map contain 0x0fffff in the WMFW.
+ * Neither literal has an established type or pointer interpretation.
+ */
+static int prot_literals(struct cs35l43_protection *p, const char *phase)
+{
+	const u32 xm = CS35L43_DSP1_XMEM_UNPACKED24_0;
+	struct regmap *map = p->dsp.regmap;
+	u32 a, b;
+	int ret;
+
+	ret = regmap_read(map, xm + 4 * 0x3dc, &a);
+	if (!ret)
+		ret = regmap_read(map, xm + 4 * 0x157a, &b);
+	if (ret) {
+		dev_err(&p->spi->dev, "halo-xm phase=%s rc=%d\n", phase, ret);
+		return prot_error(p, ret);
+	}
+	dev_info(&p->spi->dev, "halo-xm phase=%s XM_03dc=0x%08x XM_157a=0x%08x rc=0\n",
+		 phase, a, b);
+	return 0;
+}
+
+static int prot_core_diag(struct cs35l43_protection *p, const char *phase)
+{
+	static const u32 regs[] = {
+		CS35L43_DSP1_CCM_CORE_CONTROL, 0x2800fa8, 0x2801070,
+		CS35L43_DSP1_SCRATCH1, CS35L43_DSP1_SCRATCH2,
+		CS35L43_DSP1_SCRATCH3, CS35L43_DSP1_SCRATCH4,
+	};
+	u32 v[ARRAY_SIZE(regs)];
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = regmap_read(p->dsp.regmap, regs[i], &v[i]);
+		if (ret) {
+			dev_err(&p->spi->dev, "halo-core phase=%s reg=%#x rc=%d\n",
+				phase, regs[i], ret);
+			return prot_error(p, ret);
+		}
+	}
+	dev_info(&p->spi->dev,
+		 "halo-core phase=%s CCM=0x%08x HALO_STATE=0x%08x ERROR=0x%08x SCRATCH1=0x%08x SCRATCH2=0x%08x SCRATCH3=0x%08x SCRATCH4=0x%08x rc=0\n",
+		 phase, v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+	return prot_literals(p, phase);
+}
+
 /*
  * CP4A 0x5f224 v6.5.1, XM base 0x479. Read only the pinned controls.
  * Preserve the preceding VIO snapshot. Never follow firmware pointers,
@@ -169,7 +216,7 @@ static int prot_boot_diag(struct cs35l43_protection *p, const char *phase)
 		 "halo-count phase=%s RAM_INIT_COUNT=0x%08x HIBER_COUNT=0x%08x WDT_WARN_COUNT=0x%08x MIPS_OVERRUN_FLG=0x%08x rc=0\n",
 		 phase, be32_to_cpu(counts[0]), be32_to_cpu(counts[1]),
 		 be32_to_cpu(counts[2]), overrun);
-	return 0;
+	return prot_core_diag(p, phase);
 
 error:
 	dev_err(dev, "halo-diag phase=%s reads=%u rc=%d\n", phase, reads, ret);
@@ -562,6 +609,8 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
 	ret = prot_sample(p, "tuned");
 	if (!ret)
 		ret = prot_vio(p, "tuned");
+	if (!ret)
+		ret = prot_literals(p, "tuned");
 	if (ret)
 		return ret;
 	*phase = "MEM_RDY";
