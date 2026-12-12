@@ -118,15 +118,28 @@ static const struct of_device_id cs35l43_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, cs35l43_of_match);
 
+static void cs35l43_spi_shutdown(struct spi_device *spi)
+{
+	cs35l43_shutdown(spi_get_drvdata(spi));
+}
+
+static struct attribute *cs35l43_attrs[] = {
+	&dev_attr_protection.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(cs35l43);
+
 static struct spi_driver cs35l43_spi_driver = {
 	.driver = {
 		.name		= "cs35l43",
 		.of_match_table = cs35l43_of_match,
+		.dev_groups = cs35l43_groups,
 		.pm = &cs35l43_pm_ops,
 	},
 	.id_table	= cs35l43_id_spi,
 	.probe		= cs35l43_spi_probe,
 	.remove		= cs35l43_spi_remove,
+	.shutdown	= cs35l43_spi_shutdown,
 };
 
 module_spi_driver(cs35l43_spi_driver);

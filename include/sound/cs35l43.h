@@ -133,6 +133,7 @@ struct cs35l43_private {
 	bool amp_requested;
 	bool clock_ready;
 	bool amp_powered;
+	struct cs35l43_protection *protection;
 	struct mutex hb_lock;
 	struct workqueue_struct *mbox_wq;
 	struct work_struct mbox_work;
@@ -145,6 +146,8 @@ struct cs35l43_private {
 
 int cs35l43_probe(struct cs35l43_private *cs35l43,
 				struct cs35l43_platform_data *pdata);
+extern struct device_attribute dev_attr_protection;
+void cs35l43_shutdown(struct cs35l43_private *amp);
 int cs35l43_remove(struct cs35l43_private *cs35l43);
 
 bool cs35l43_readable_reg(struct device *dev, unsigned int reg);

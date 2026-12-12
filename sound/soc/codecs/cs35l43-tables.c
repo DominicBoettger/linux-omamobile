@@ -259,6 +259,9 @@ bool cs35l43_precious_reg(struct device *dev, unsigned int reg)
 {
 
 	switch (reg) {
+	/* The unpacked view includes the device calibration word. */
+	case CS35L43_DSP1_XMEM_UNPACKED24_0 ... CS35L43_DSP1_XMEM_UNPACKED24_8191:
+	case CS35L43_DSP1_YMEM_UNPACKED24_0 ... CS35L43_DSP1_YMEM_UNPACKED24_2045:
 	case CS35L43_DSP1_XMEM_PACKED_0 ... CS35L43_DSP1_XMEM_PACKED_6143:
 	case CS35L43_DSP1_XMEM_UNPACKED32_0 ...
 					CS35L43_DSP1_XMEM_UNPACKED32_4095:
