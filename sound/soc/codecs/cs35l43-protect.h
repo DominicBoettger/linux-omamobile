@@ -119,6 +119,41 @@ static int prot_vio(struct cs35l43_protection *p, const char *phase)
 	return 0;
 }
 
+/*
+ * Observe the existing preload clock request on either side of core
+ * start. Use the separate codec map even for HALO_STATE because the
+ * locked sample runs inside the DSP map's write callback. STS2 is
+ * live status. Do not acknowledge interrupts or change the clock.
+ */
+static int prot_clock_diag(struct cs35l43_protection *p, const char *phase)
+{
+	static const u32 regs[] = {
+		CS35L43_REFCLK_INPUT, CS35L43_IRQ1_STS_2,
+		CS35L43_DSP1_CLOCK_FREQ, CS35L43_PWRMGT_CTL,
+		CS35L43_GLOBAL_SAMPLE_RATE, CS35L43_DSP1_CCM_CORE_CONTROL,
+		CS35L43_DSP1_XMEM_UNPACKED24_0 + 4 * 0x3ea,
+	};
+	struct cs35l43_private *amp = spi_get_drvdata(p->spi);
+	u32 v[ARRAY_SIZE(regs)];
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = regmap_read_bypassed(amp->regmap, regs[i], &v[i]);
+		if (ret) {
+			dev_err(amp->dev, "halo-clock phase=%s reg=%#x rc=%d\n",
+				phase, regs[i], ret);
+			return prot_error(p, ret);
+		}
+	}
+	dev_info(amp->dev,
+		 "halo-clock phase=%s REFCLK_INPUT=0x%08x STS2=0x%08x "
+		 "DSP_CLOCK_FREQ=0x%08x PWRMGT_CTL=0x%08x GLOBAL_FS=0x%08x "
+		 "CCM=0x%08x HALO_STATE=0x%08x rc=0\n",
+		 phase, v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+	return 0;
+}
+
 /* Both gaps in the CP4A control map contain 0x0fffff in the WMFW.
  * Neither literal has an established type or pointer interpretation.
  */
@@ -259,7 +294,8 @@ static int prot_write(void *ctx, const void *buf, size_t len)
 		if (a->mpu_locked)
 			return prot_error(a, -EIO);
 		a->mpu_locked = true;
-		return prot_sample(a, "locked") ?: prot_vio(a, "locked");
+		return prot_sample(a, "locked") ?: prot_vio(a, "locked") ?:
+		       prot_clock_diag(a, "locked");
 	}
 	return 0;
 }
@@ -626,6 +662,8 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
 	ret = prot_sample(p, "started");
 	if (!ret)
 		ret = prot_vio(p, "started");
+	if (!ret)
+		ret = prot_clock_diag(p, "started");
 	if (!ret)
 		ret = prot_boot_diag(p, "started");
 	if (ret)
