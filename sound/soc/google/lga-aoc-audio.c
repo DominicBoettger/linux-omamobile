@@ -70,8 +70,9 @@
 #define LGA_AOC_AUDIO_PUMP_POLL_MS	20
 /* The vendor playback position timer runs every 10 ms (hrtimer fallback) */
 #define LGA_AOC_PB_POLL_MS		10
-/* Diagnostics: position steps logged per playback prepare */
+/* Diagnostics: position steps logged per prepare, then every Nth */
 #define LGA_AOC_PB_POSDIAG_MAX		64
+#define LGA_AOC_PB_POSDIAG_EVERY	25
 #define LGA_AOC_AUDIO_PUMP_CHUNK_MAX	4096U
 #define LGA_AOC_CAPTURE_FLUSH_LIMIT	64
 #define LGA_AOC_AUDIO_PCM_BUF_MAX	(128 * 1024)
@@ -340,7 +341,7 @@ struct lga_aoc_stream {
 	u64 period_seen;	/* periods reported since prepare */
 	u32 mbox_seen;		/* the ring mailbox's signal count, last seen */
 	unsigned long start_jiffies;	/* diagnostics: playback START */
-	u32 pos_logged;		/* diagnostics: steps logged since prepare */
+	u32 pos_steps;		/* diagnostics: steps since prepare */
 	u8 *scratch;
 	bool available;
 	bool configured;
@@ -1266,14 +1267,13 @@ static int lga_aoc_playback_pos(void *data)
 					if (atomic_read(&st->running))
 						snd_pcm_period_elapsed(sub);
 				}
-				if (delta && st->pos_logged < LGA_AOC_PB_POSDIAG_MAX) {
-					st->pos_logged++;
+				if (delta && (++st->pos_steps <= LGA_AOC_PB_POSDIAG_MAX ||
+					      !(st->pos_steps % LGA_AOC_PB_POSDIAG_EVERY)))
 					dev_info(audio->dev,
-						 "ep1pos: dt=%lu rd=%u delta=%u consumed=%llu pos=%u periods=%llu mbox=%d hw_ptr=%lu\n",
-						 dt, rd, delta, st->consumed, rem,
-						 periods, mret,
+						 "ep1pos: dt=%lu step=%u rd=%u delta=%u consumed=%llu pos=%u periods=%llu mbox=%d hw_ptr=%lu\n",
+						 dt, st->pos_steps, rd, delta,
+						 st->consumed, rem, periods, mret,
 						 READ_ONCE(sub->runtime->status->hw_ptr));
-				}
 				if (delta >= buf_bytes)
 					dev_warn_ratelimited(audio->dev,
 							     "ep1pos: dt=%lu whole-buffer step delta=%u buffer=%zu\n",
@@ -1516,7 +1516,7 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 		}
 		st->consumed = 0;
 		st->period_seen = 0;
-		st->pos_logged = 0;
+		st->pos_steps = 0;
 		ret = lga_aoc_ipc_ring_read_count(audio->aoc_dev,
 						  st->svc.index,
 						  LGA_AOC_DIR_DOWN,
