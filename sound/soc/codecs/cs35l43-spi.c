@@ -29,6 +29,10 @@
 #include "cs35l43.h"
 #include <sound/cs35l43.h>
 
+static bool standby_test;
+module_param(standby_test, bool, 0444);
+MODULE_PARM_DESC(standby_test, "One silent CP4A standby test instead of ASoC");
+
 static struct regmap_config cs35l43_regmap_spi = {
 	.reg_bits = 32,
 	.val_bits = 32,
@@ -79,6 +83,9 @@ static int cs35l43_spi_probe(struct spi_device *spi)
 	struct cs35l43_private *cs35l43;
 	int ret;
 
+	if (standby_test)
+		return cs35l43_standby_probe(spi);
+
 	cs35l43 = devm_kzalloc(&spi->dev,
 			       sizeof(struct cs35l43_private),
 			       GFP_KERNEL);
@@ -109,7 +116,10 @@ static void cs35l43_spi_remove(struct spi_device *spi)
 {
 	struct cs35l43_private *cs35l43 = spi_get_drvdata(spi);
 
-	cs35l43_remove(cs35l43);
+	if (standby_test)
+		cs35l43_standby_remove(spi);
+	else
+		cs35l43_remove(cs35l43);
 }
 
 static const struct of_device_id cs35l43_of_match[] = {

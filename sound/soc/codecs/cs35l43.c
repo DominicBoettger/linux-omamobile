@@ -3150,6 +3150,8 @@ static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43)
 	pm_runtime_enable(dev);
 }
 
+#include "cs35l43-standby.h"
+
 MODULE_DESCRIPTION("ASoC CS35L43 driver");
 MODULE_AUTHOR("David Rhodes, Cirrus Logic Inc, <david.rhodes@cirrus.com>");
 MODULE_LICENSE("GPL");
