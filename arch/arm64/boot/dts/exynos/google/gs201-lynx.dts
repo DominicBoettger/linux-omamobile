@@ -361,6 +361,40 @@
 };
 
 /*
+ * Haptics: Cirrus Logic CS40L26A at 0x43 on PERIC0 USI8 (Google's I2C bus
+ * 8, gpp16-0/1 at 400 kHz), INTb on gpa8-1 and RESET on gpp24-3, wired as
+ * on the Pixel 7 and 7 Pro. The boost and actuator values are lynx's own,
+ * from its live tree: cirrus,bst-ipk-microamp 2500000,
+ * cirrus,bst-ctl-microvolt 10000000 (the Pixel 7's is 11 V),
+ * cirrus,f0-default 0x2a8000 (170 Hz in the driver's Q14) and
+ * cirrus,redc-default 0x68000 (13 ohm in its Q15). The driver loads the
+ * phone's own cs40l26.wmfw and cs40l26.bin, and does not probe without
+ * them.
+ */
+&usi8 {
+	samsung,mode = <USI_MODE_I2C>;
+	status = "okay";
+};
+
+&hsi2c_8 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	haptics: haptic-driver@43 {
+		compatible = "cirrus,cs40l26a";
+		reg = <0x43>;
+		interrupts-extended = <&gpa8 1 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&gpp24 3 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&hapt_amp_irq &hapt_amp_rst>;
+		pinctrl-names = "default";
+		cirrus,boost-peak-microamp = <2500000>;
+		cirrus,boost-ctl-microvolt = <10000000>;
+		cirrus,lra-f0-hz = <170>;
+		cirrus,lra-redc-micro-ohms = <13000000>;
+	};
+};
+
+/*
  * MAX77759 (charger, Type-C port controller, fuel gauge) on USI13, as on
  * the Pixel 7 and 7 Pro: TCPC 0x25, PMIC 0x66, fuel gauge 0x36, charger
  * 0x69, bus pins gpp25-0/1, at 400 kHz in the live tree. The Type-C port
@@ -501,6 +535,24 @@
 		samsung,pins = "gpa9-4";
 		samsung,pin-function = <GS101_PIN_FUNC_EINT>;
 		samsung,pin-pud = <GS101_PIN_PULL_UP>;
+		samsung,pin-drv = <GS101_PIN_DRV_2_5_MA>;
+	};
+};
+
+&pinctrl_far_alive {
+	hapt_amp_irq: hapt-amp-irq-pins {
+		samsung,pins = "gpa8-1";
+		samsung,pin-function = <GS101_PIN_FUNC_EINT>;
+		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
+		samsung,pin-drv = <GS101_PIN_DRV_2_5_MA>;
+	};
+};
+
+&pinctrl_peric1 {
+	hapt_amp_rst: hapt-amp-rst-pins {
+		samsung,pins = "gpp24-3";
+		samsung,pin-function = <GS101_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
 		samsung,pin-drv = <GS101_PIN_DRV_2_5_MA>;
 	};
 };
