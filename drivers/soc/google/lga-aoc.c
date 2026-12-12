@@ -1578,13 +1578,16 @@ int lga_aoc_mbox_wait(struct device *dev, unsigned int mbox_idx, u32 *seen,
 EXPORT_SYMBOL_GPL(lga_aoc_mbox_wait);
 
 /**
- * lga_aoc_ipc_ring_reset_writer() - drop what the AoC has not read yet
+ * lga_aoc_ipc_ring_reset_writer() - move a downlink ring's writer to its start
  * @dev: AoC device
  * @service_idx: ring service written by the AP
  *
- * Moves the AP's write counter and offset of the downlink region back to
- * the AoC's read counter and offset, as the vendor PCM driver does at
- * prepare. Call it only while the AoC is not reading the ring.
+ * As the vendor aoc_ring_reset_write_pointer(), which the PCM driver calls
+ * at prepare: advance the write counter over the rest of the ring, so that
+ * the next write starts at offset 0. The read side is not touched. Unlike
+ * the vendor code, a writer already at offset 0 is left alone: advancing
+ * it by a whole ring would make the ring read as full (Linux 0435d11c0 for
+ * gs201). Call it only while the AoC is not reading the ring.
  *
  * Return: 0, or -ENODEV, -EOPNOTSUPP, -EIO, -EINVAL.
  */
@@ -1593,7 +1596,7 @@ int lga_aoc_ipc_ring_reset_writer(struct device *dev, u32 service_idx)
 	struct lga_aoc *aoc = dev_get_drvdata(dev);
 	struct lga_aoc_ipc_service_hdr *hdr;
 	struct lga_aoc_ipc_region *reg;
-	u32 size, rx, rp;
+	u32 size, tx, wp;
 	int ret = 0;
 
 	if (!aoc)
@@ -1618,12 +1621,13 @@ int lga_aoc_ipc_ring_reset_writer(struct device *dev, u32 service_idx)
 		goto out;
 	}
 
-	rx = le32_to_cpu(READ_ONCE(reg->rx));
-	rp = le32_to_cpu(READ_ONCE(reg->rp));
-	dma_rmb();
-	WRITE_ONCE(reg->tx, cpu_to_le32(rx));
-	WRITE_ONCE(reg->wp, cpu_to_le32(rp % size));
-	dma_wmb();
+	tx = le32_to_cpu(READ_ONCE(reg->tx));
+	wp = le32_to_cpu(READ_ONCE(reg->wp)) % size;
+	if (wp) {
+		WRITE_ONCE(reg->tx, cpu_to_le32(tx + (size - wp)));
+		WRITE_ONCE(reg->wp, cpu_to_le32(0));
+		dma_wmb();
+	}
 out:
 	mutex_unlock(&aoc->lock);
 	return ret;

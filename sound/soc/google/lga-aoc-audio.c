@@ -402,13 +402,13 @@ static struct work_struct lga_aoc_audio_detach_work;
  * in aoc_alsa_dev_util.ko): no BATCH and no PAUSE, 16 to 15360 bytes per
  * period, 2 to 6144 periods, 98304 bytes of buffer. Open bounds the buffer
  * further by the EP ring, so that every committed frame fits into it. The
- * card keeps its two playback channels.
+ * card keeps its two playback channels. The vendor driver also offers
+ * mmap, through its own mmap op that maps the EP ring; frames reach the
+ * ring here only through the copy op, so playback offers no mmap.
  */
 static const struct snd_pcm_hardware lga_aoc_pb_hw = {
 	.info = SNDRV_PCM_INFO_INTERLEAVED |
-		SNDRV_PCM_INFO_BLOCK_TRANSFER |
-		SNDRV_PCM_INFO_MMAP |
-		SNDRV_PCM_INFO_MMAP_VALID,
+		SNDRV_PCM_INFO_BLOCK_TRANSFER,
 	.formats = SNDRV_PCM_FMTBIT_S16_LE |
 		   SNDRV_PCM_FMTBIT_S24_LE |
 		   SNDRV_PCM_FMTBIT_S32_LE,
@@ -1202,12 +1202,13 @@ static int lga_aoc_playback_pos(void *data)
 
 			buf_bytes = snd_pcm_lib_buffer_bytes(sub);
 			period_bytes = snd_pcm_lib_period_bytes(sub);
+			/* Only the mailbox's -EINVAL falls back to the timer */
 			if (ret != -ENODEV)
 				ret = lga_aoc_ipc_ring_read_count(audio->aoc_dev,
 								  st->svc.index,
 								  LGA_AOC_DIR_DOWN,
 								  &rd);
-			if (ret < 0 && ret != -EINVAL) {
+			if (ret < 0) {
 				atomic_set(&st->running, 0);
 			} else if (buf_bytes && period_bytes) {
 				/* The counter is free running: add the 32-bit delta */
@@ -1439,9 +1440,12 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 		if (ret)
 			return ret;
 		/*
-		 * As the vendor prepare: drop what the AoC has not read
+		 * As the vendor prepare: move the ring's writer to its start
 		 * (the source is off), set the EP up, then take the ring's
-		 * read counter as the base of the position.
+		 * read counter as the base of the position. The vendor code
+		 * does not check the ring afterwards; require it empty, so
+		 * that no frame of an earlier stream is played and every
+		 * committed frame fits.
 		 */
 		ret = lga_aoc_ipc_ring_reset_writer(audio->aoc_dev,
 						    st->svc.index);
@@ -1450,6 +1454,10 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 		ret = lga_aoc_playback_setup(st, substream->runtime);
 		if (ret)
 			return ret;
+		if (lga_aoc_ipc_tx_pending(audio->aoc_dev, st->svc.index)) {
+			dev_err(audio->dev, "EP ring not empty after setup\n");
+			return -EIO;
+		}
 		st->consumed = 0;
 		st->period_seen = 0;
 		return lga_aoc_ipc_ring_read_count(audio->aoc_dev,
