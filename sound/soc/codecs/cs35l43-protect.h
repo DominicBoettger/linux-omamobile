@@ -119,6 +119,63 @@ static int prot_vio(struct cs35l43_protection *p, const char *phase)
 	return 0;
 }
 
+/*
+ * CP4A 0x5f224 v6.5.1, XM base 0x479. Read only the pinned controls.
+ * Preserve the preceding VIO snapshot. Never follow firmware pointers,
+ * acknowledge an event or infer an instruction address from a link word.
+ */
+static int prot_boot_diag(struct cs35l43_protection *p, const char *phase)
+{
+	struct device *dev = &p->spi->dev;
+	struct regmap *map = p->dsp.regmap;
+	const u32 xm = CS35L43_DSP1_XMEM_UNPACKED24_0;
+	__be32 header[6], boot[6], counts[3];
+	u32 first[5], overrun;
+	unsigned int i, reads = 0;
+	int ret;
+
+	/* Match the stock host-buffer poll, including the last zero's sleep.
+	 * An empty header is evidence only. A bus error invalidates the run.
+	 */
+	do {
+		ret = regmap_raw_read(map, xm + 4 * 0x47c, header, sizeof(header));
+		if (ret)
+			goto error;
+		first[reads++] = be32_to_cpu(header[0]);
+		if (first[reads - 1])
+			break;
+		usleep_range(1000, 2000);
+	} while (reads < ARRAY_SIZE(first));
+
+	ret = regmap_raw_read(map, xm + 4 * 0x499, boot, sizeof(boot));
+	if (ret)
+		goto error;
+	ret = regmap_raw_read(map, xm + 4 * 0x48f, counts, sizeof(counts));
+	if (ret)
+		goto error;
+	ret = regmap_read(map, xm + 4 * 0x494, &overrun);
+	if (ret)
+		goto error;
+
+	for (i = 0; i < reads; i++)
+		dev_info(dev, "halo-evlog phase=%s read=%u first=0x%08x rc=0\n",
+			 phase, i + 1, first[i]);
+	dev_info(dev,
+		 "halo-boot phase=%s BOOT_TIN0=0x%08x BOOT_LR0=0x%08x BOOT_TIN1=0x%08x BOOT_LR1=0x%08x BOOT_CTX=0x%08x BOOT_SP=0x%08x rc=0\n",
+		 phase, be32_to_cpu(boot[0]), be32_to_cpu(boot[1]),
+		 be32_to_cpu(boot[2]), be32_to_cpu(boot[3]),
+		 be32_to_cpu(boot[4]), be32_to_cpu(boot[5]));
+	dev_info(dev,
+		 "halo-count phase=%s RAM_INIT_COUNT=0x%08x HIBER_COUNT=0x%08x WDT_WARN_COUNT=0x%08x MIPS_OVERRUN_FLG=0x%08x rc=0\n",
+		 phase, be32_to_cpu(counts[0]), be32_to_cpu(counts[1]),
+		 be32_to_cpu(counts[2]), overrun);
+	return 0;
+
+error:
+	dev_err(dev, "halo-diag phase=%s reads=%u rc=%d\n", phase, reads, ret);
+	return prot_error(p, ret);
+}
+
 static int prot_model_write(struct cs35l43_protection *p, u32 reg,
 			    const void *payload, size_t bytes);
 
@@ -520,6 +577,8 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
 	ret = prot_sample(p, "started");
 	if (!ret)
 		ret = prot_vio(p, "started");
+	if (!ret)
+		ret = prot_boot_diag(p, "started");
 	if (ret)
 		return ret;
 	*phase = "prevent hibernate";
@@ -819,6 +878,8 @@ static int prot_init(struct cs35l43_private *amp)
 		ret = prot_sample(p, "ref");
 		if (!ret)
 			ret = prot_vio(p, "ref");
+		if (!ret)
+			ret = prot_boot_diag(p, "ref");
 		if (!ret)
 			ret = prot_log_xm(dsp);
 		if (!ret)
