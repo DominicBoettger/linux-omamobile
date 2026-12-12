@@ -409,10 +409,14 @@ static struct work_struct lga_aoc_audio_detach_work;
  * playback refuses rewinds (PipeWire rewinds on a follower resync). It
  * also requires appl_ptr updates through the kernel, so that no mapped
  * control page moves appl_ptr past that check, as q6asm-dai does.
+ * Unlike the vendor driver it reports BATCH: the position moves only when
+ * the position thread runs (on the mailbox or every 10 ms), so it may lag
+ * the AoC by a whole tick and clients must not take it as exact.
  */
 static const struct snd_pcm_hardware lga_aoc_pb_hw = {
 	.info = SNDRV_PCM_INFO_INTERLEAVED |
 		SNDRV_PCM_INFO_BLOCK_TRANSFER |
+		SNDRV_PCM_INFO_BATCH |
 		SNDRV_PCM_INFO_NO_REWINDS |
 		SNDRV_PCM_INFO_SYNC_APPLPTR,
 	.formats = SNDRV_PCM_FMTBIT_S16_LE |
