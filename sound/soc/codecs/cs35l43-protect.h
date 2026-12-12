@@ -91,6 +91,28 @@ static int prot_sample(struct cs35l43_protection *p, const char *phase)
 	return 0;
 }
 
+/*
+ * Only outside prot_write(). Read the same six words as the HALO error
+ * handler on the private uncached map, without its status clear writes.
+ */
+static int prot_vio(struct cs35l43_protection *p, const char *phase)
+{
+	struct device *dev = &p->spi->dev;
+	u32 pair[6];
+	int ret;
+
+	ret = regmap_bulk_read(p->dsp.regmap, CS35L43_DSP1_MPU_XM_VIO_STATUS - 4,
+			       pair, ARRAY_SIZE(pair));
+	if (ret) {
+		dev_err(dev, "mpu-vio phase=%s rc=%d\n", phase, ret);
+		return prot_error(p, ret);
+	}
+	dev_info(dev,
+		 "mpu-vio phase=%s XM_ADDR=0x%08x XM=0x%08x YM_ADDR=0x%08x YM=0x%08x PM_ADDR=0x%08x PM=0x%08x rc=0\n",
+		 phase, pair[0], pair[1], pair[2], pair[3], pair[4], pair[5]);
+	return 0;
+}
+
 static int prot_write(void *ctx, const void *buf, size_t len)
 {
 	struct cs35l43_protection *a = ctx;
@@ -232,6 +254,27 @@ static const struct {
 	{ 0x5f231, 0x20203, 0x18de, 0x34 },
 	{ 0x5f232, 0x10100, 0x1748, 0x12 },
 };
+
+/*
+ * cs_dsp retains the loaded bases and versions. Sizes come from the
+ * pinned WMFW header, not from the lengths of individual BIN writes.
+ */
+static int prot_log_xm(struct cs_dsp *dsp)
+{
+	struct cs_dsp_alg_region *region;
+	int i;
+
+	guard(mutex)(&dsp->pwr_lock);
+	for (i = 0; i < ARRAY_SIZE(prot_xm); i++) {
+		region = cs_dsp_find_alg_region(dsp, WMFW_ADSP2_XM, prot_xm[i].id);
+		if (!region || region->base != prot_xm[i].base ||
+		    region->ver != prot_xm[i].ver)
+			return -EBADMSG;
+		dev_info(dsp->dev, "mpu-xm id=0x%06x ver=0x%06x base=0x%04x words=0x%04x\n",
+			 region->alg, region->ver, region->base, prot_xm[i].words);
+	}
+	return 0;
+}
 
 static bool prot_region(const struct cs_dsp_alg_region *region, u32 end)
 {
@@ -411,6 +454,8 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
 	if (!p->mpu_locked)
 		return -EIO;
 	ret = prot_sample(p, "started");
+	if (!ret)
+		ret = prot_vio(p, "started");
 	if (ret)
 		return ret;
 	*phase = "prevent hibernate";
@@ -706,6 +751,10 @@ static int prot_init(struct cs35l43_private *amp)
 	if (!ret) {
 		phase = "preload";
 		ret = prot_sample(p, "ref");
+		if (!ret)
+			ret = prot_vio(p, "ref");
+		if (!ret)
+			ret = prot_log_xm(dsp);
 		if (!ret)
 			ret = prot_preloaded(p);
 	}
