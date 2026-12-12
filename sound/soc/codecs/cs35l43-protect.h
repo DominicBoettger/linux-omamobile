@@ -35,14 +35,23 @@ static const struct cs35l43_image cs35l43_media[] = {
 	  "579f477fa8c3f652d0071f5249e2f6693859b955c2f70eed2dbd7d650e1172ae" },
 };
 
-
 struct cs35l43_protection {
 	struct cs_dsp dsp;
 	struct spi_device *spi;
 	struct delayed_work monitor;
 	const struct firmware *delta;
+	const struct firmware *loading_model;
+	size_t model_pos;
+	unsigned int model_writes;
 	bool applied;
 	int error;
+	bool mpu_locked;
+	u32 ccm_request[2];
+	unsigned int ccm_writes;
+	bool ccm_armed;
+	bool ccm_read;
+	bool pm_match;
+	bool ready;
 	bool initialized;
 	bool playing;
 };
@@ -60,15 +69,129 @@ static int prot_error(struct cs35l43_protection *a, int ret)
 	return ret;
 }
 
+/* The DSP map can already be locked here. Use the independent codec
+ * transport, never its cache, to check the disabled output and latches.
+ */
+static int prot_cold_check(struct cs35l43_protection *p, const char *phase, u32 ccm)
+{
+	static const u32 regs[] = {
+		CS35L43_DSP1_CCM_CORE_CONTROL, CS35L43_PWRMGT_CTL,
+		CS35L43_GLOBAL_ENABLES, CS35L43_BLOCK_ENABLES, CS35L43_IRQ1_EINT_3,
+		CS35L43_DSP1_MPU_XM_VIO_STATUS, CS35L43_DSP1_MPU_YM_VIO_STATUS,
+		CS35L43_DSP1_MPU_PM_VIO_STATUS,
+	};
+	struct cs35l43_private *amp = spi_get_drvdata(p->spi);
+	u32 v[ARRAY_SIZE(regs)];
+	unsigned int i;
+	int ret;
+
+	if (p->error)
+		return p->error;
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = regmap_read_bypassed(amp->regmap, regs[i], &v[i]);
+		if (ret)
+			return prot_error(p, ret);
+	}
+
+	dev_info(amp->dev,
+		 "cold %s CCM=%#x PWR=%#x GLOBAL=%#x BLOCK=%#x EINT3=%#x XM=%#x YM=%#x PM=%#x\n",
+		 phase, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+	if (v[0] != ccm || !(v[1] & CS35L43_MEM_RDY) || v[2] || v[3] != 0x20 ||
+	    (v[4] & 0x400c1) || ((v[5] | v[6] | v[7]) & GENMASK(22, 17)))
+		return prot_error(p, -EIO);
+	return 0;
+}
+
+/*
+ * CP4A stops ROM and starts FW through the same nonvolatile CCM cache.
+ * Keep the private, uncached path for all other transfers, including
+ * stop_core on a failed start. A failed bus write can dirty the cache.
+ */
+static int prot_ccm_pair(struct cs35l43_private *amp, const char *phase,
+			 u32 *cached, u32 *live)
+{
+	int ret;
+
+	ret = regmap_read(amp->regmap, CS35L43_DSP1_CCM_CORE_CONTROL, cached);
+	if (!ret)
+		ret = regmap_read_bypassed(amp->regmap, CS35L43_DSP1_CCM_CORE_CONTROL, live);
+	if (ret)
+		dev_err(amp->dev, "ccm phase=%s rc=%d\n", phase, ret);
+	else
+		dev_info(amp->dev, "ccm phase=%s cache=0x%08x live=0x%08x rc=0\n",
+			 phase, *cached, *live);
+	return ret;
+}
+
+static int prot_ccm_arm(struct cs35l43_protection *p)
+{
+	struct cs35l43_private *amp = spi_get_drvdata(p->spi);
+	u32 cached, live;
+	int ret;
+
+	if (p->error || !p->pm_match || !p->mpu_locked || p->ccm_armed || p->ccm_writes)
+		return prot_error(p, -EPERM);
+	ret = prot_ccm_pair(amp, "locked", &cached, &live);
+	if (ret || cached != BIT(7) || live)
+		return prot_error(p, ret ?: -ENOLINK);
+	p->ccm_armed = true;
+	return 0;
+}
+
+/* Return the codec map value only to the two cs_dsp_halo_start_core
+ * read-modify-writes. cs_dsp still computes both outgoing words.
+ */
+static int prot_ccm_read(struct cs35l43_protection *p, void *val, size_t len)
+{
+	struct cs35l43_private *amp = spi_get_drvdata(p->spi);
+	u32 cached;
+	int ret;
+
+	if (p->ccm_read || len != 4 || p->ccm_writes > 1)
+		return prot_error(p, -EPROTO);
+	ret = regmap_read(amp->regmap, CS35L43_DSP1_CCM_CORE_CONTROL, &cached);
+	if (ret || cached != (p->ccm_writes ? 0x281 : 0x80))
+		return prot_error(p, ret ?: -EPROTO);
+	put_unaligned_be32(cached, val);
+	p->ccm_read = true;
+	return 0;
+}
+
+static int prot_ccm_write(struct cs35l43_protection *p, u32 v, size_t len)
+{
+	struct cs35l43_private *amp = spi_get_drvdata(p->spi);
+	int ret;
+
+	if (p->error || !p->pm_match || !p->mpu_locked || !p->ccm_armed ||
+	    !p->ccm_read || len != 10 || p->ccm_writes > 1 ||
+	    v != (p->ccm_writes ? 0x81 : 0x281))
+		return prot_error(p, -EPROTO);
+
+	p->ccm_read = false;
+	p->ccm_request[p->ccm_writes] = v;
+	ret = regmap_write(amp->regmap, CS35L43_DSP1_CCM_CORE_CONTROL, v);
+	if (ret)
+		return prot_error(p, ret);
+	if (++p->ccm_writes == 2)
+		p->ccm_armed = false;
+	return 0;
+}
+
+static int prot_model_write(struct cs35l43_protection *p, u32 reg,
+			    const void *payload, size_t bytes);
+
 static int prot_write(void *ctx, const void *buf, size_t len)
 {
 	struct cs35l43_protection *a = ctx;
 	u32 reg, v;
+	int ret;
 
 	if (len < 10 || (len - 6) % 4)
 		return prot_error(a, -EINVAL);
 	reg = get_unaligned_be32(buf);
 	v = get_unaligned_be32(buf + 6);
+	if (reg == CS35L43_DSP1_CCM_CORE_CONTROL && (v & BIT(0)))
+		return prot_ccm_write(a, v, len);
 	if ((len != 10 && reg < CS35L43_DSP1_XMEM_PACKED_0) ||
 	    (reg == CS35L43_GLOBAL_ENABLES && v) ||
 	    (reg == CS35L43_BLOCK_ENABLES && v != 0x20) ||
@@ -76,13 +199,34 @@ static int prot_write(void *ctx, const void *buf, size_t len)
 	     v != CS35L43_MBOX_CMD_AUDIO_PLAY && v != CS35L43_MBOX_CMD_AUDIO_PAUSE &&
 	     v != CS35L43_MBOX_CMD_PREVENT_HIBERNATE))
 		return prot_error(a, -EPERM);
-	return prot_error(a, spi_write(a->spi, buf, len));
+	/* setup_algs populates the list after WMFW, before the first BIN write. */
+	if (a->loading_model && !list_empty(&a->dsp.alg_regions)) {
+		if (a->error)
+			return a->error;
+		ret = prot_model_write(a, reg, buf + 6, len - 6);
+		if (ret)
+			return prot_error(a, ret);
+	}
+	ret = spi_write(a->spi, buf, len);
+	if (ret)
+		return prot_error(a, ret);
+	/* Final write of cs_dsp_halo_configure_mpu(), before start_core. */
+	if (reg == CS35L43_DSP1_MPU_LOCK_STATE && len == 10 && !v) {
+		if (a->mpu_locked)
+			return prot_error(a, -EIO);
+		a->mpu_locked = true;
+		return prot_cold_check(a, "locked", 0) ?: prot_ccm_arm(a);
+	}
+	return 0;
 }
 
 static int prot_read(void *ctx, const void *reg, size_t n, void *val, size_t len)
 {
 	struct cs35l43_protection *a = ctx;
 
+	if (a->ccm_armed && !a->error && n == 6 &&
+	    get_unaligned_be32(reg) == (CS35L43_DSP1_CCM_CORE_CONTROL | BIT(31)))
+		return prot_ccm_read(a, val, len);
 	return prot_error(a, spi_write_then_read(a->spi, reg, n, val, len));
 }
 
@@ -109,7 +253,6 @@ static const struct regmap_config prot_map = {
 	.cache_type = REGCACHE_NONE,
 };
 
-
 static int prot_image(struct device *dev, const struct cs35l43_image *image,
 		      const struct firmware **fw, size_t size)
 {
@@ -135,8 +278,8 @@ static int prot_calibration(struct prot_inputs *in, int side)
 
 	ret = kernel_read_file_from_path_initns(PROT_ROOT "speaker.cal", 0, &data,
 						sizeof(raw), NULL, READING_FIRMWARE);
-	if (ret != sizeof(raw)) {
-		ret = -EINVAL;
+	if (ret != sizeof(raw) || side < 0 || side > 1) {
+		ret = ret < 0 ? ret : -EINVAL;
 		goto out;
 	}
 	ret = 0;
@@ -191,6 +334,10 @@ static const struct {
 	{ 0x5f232, 0x10100, 0x1748, 0x12 },
 };
 
+/*
+ * cs_dsp retains the loaded bases and versions. Sizes come from the
+ * pinned WMFW header, not from the lengths of individual BIN writes.
+ */
 static bool prot_region(const struct cs_dsp_alg_region *region, u32 end)
 {
 	int i;
@@ -203,7 +350,45 @@ static bool prot_region(const struct cs_dsp_alg_region *region, u32 end)
 	return false;
 }
 
-/* Validate all destinations before writing. Packed offsets are byte offsets. */
+/*
+ * The generic loader can skip a block or swallow a transport error.
+ * While it holds pwr_lock, check each transfer against the pinned BIN
+ * and the loaded regions without performing recursive regmap I/O.
+ */
+static int prot_model_write(struct cs35l43_protection *p, u32 reg,
+			    const void *payload, size_t bytes)
+{
+	const struct firmware *fw = p->loading_model;
+	const struct wmfw_coeff_item *item;
+	struct cs_dsp_alg_region *region;
+	unsigned int type, off, addr;
+
+	lockdep_assert_held(&p->dsp.pwr_lock);
+	if (p->dsp.fw_id != 0x1820d6 || p->dsp.fw_id_version != 0x071d01 ||
+	    p->model_pos > fw->size || fw->size - p->model_pos < sizeof(*item))
+		return -EBADMSG;
+	item = (const void *)(fw->data + p->model_pos);
+	off = le16_to_cpu(item->offset);
+	type = le16_to_cpu(item->type);
+	if (bytes != le32_to_cpu(item->len) || bytes > 552 || (bytes | off) & 3 ||
+	    bytes > fw->size - p->model_pos - sizeof(*item) || item->offset32 ||
+	    (type != WMFW_ADSP2_XM && type != WMFW_HALO_XM_PACKED))
+		return -EBADMSG;
+	region = cs_dsp_find_alg_region(&p->dsp, type, le32_to_cpu(item->id));
+	if (!region || !prot_region(region, off + bytes) ||
+	    region->ver != le32_to_cpu(item->ver) >> 8)
+		return -EBADMSG;
+	if (type == WMFW_ADSP2_XM)
+		addr = CS35L43_DSP1_XMEM_UNPACKED24_0 + region->base * 4;
+	else
+		addr = CS35L43_DSP1_XMEM_PACKED_0 + (region->base * 3 & ~3U);
+	if (reg != addr + off || memcmp(payload, item->data, bytes))
+		return -EBADMSG;
+	p->model_pos += sizeof(*item) + bytes;
+	p->model_writes++;
+	return 0;
+}
+
 enum prot_op { PROT_VALIDATE, PROT_WRITE, PROT_VERIFY };
 
 static int prot_coeff(struct cs_dsp *dsp, const struct firmware *fw,
@@ -295,7 +480,7 @@ static int prot_set_mask(struct regmap *map, u32 reg, u32 value)
 	return ret;
 }
 
-/* CP4A checks these words at DSP_AUDIO events, not during preload. */
+/* CP4A DSP_AUDIO event checks, also used to qualify the silent handoff. */
 static int prot_live(struct cs35l43_protection *p)
 {
 	static const u32 regs[] = {
@@ -320,35 +505,139 @@ static int prot_live(struct cs35l43_protection *p)
 	return p->error;
 }
 
-static int prot_cal_word(struct cs_dsp *dsp, u32 value)
+/* Select by chip select at input validation. Keep the two checks under
+ * pwr_lock and never expose the resistance through the codec regcache.
+ */
+static int prot_cal_word(struct cs_dsp *dsp, u32 expected, bool program)
 {
 	struct cs_dsp_alg_region *region;
+	u32 value = 0;
+	int ret;
 
 	guard(mutex)(&dsp->pwr_lock);
 	region = cs_dsp_find_alg_region(dsp, WMFW_ADSP2_XM, 0x5f210);
-	if (!region || region->base != 0xb6a || !dsp->running)
+	if (!region || region->base != 0xb6a || region->ver != 0x60603 ||
+	    !dsp->running || !expected || expected >= 0xfffffd)
 		return -EINVAL;
-	return cs_dsp_write_data_word(dsp, WMFW_ADSP2_XM, CAL_ADDR, value);
+	if (program) {
+		ret = cs_dsp_write_data_word(dsp, WMFW_ADSP2_XM, CAL_ADDR, expected);
+		if (ret)
+			return ret;
+	}
+
+	ret = cs_dsp_read_data_word(dsp, WMFW_ADSP2_XM, CAL_ADDR, &value);
+	if (!ret && value != expected)
+		ret = -EBADMSG;
+	memzero_explicit(&value, sizeof(value));
+	return ret;
+}
+
+/* CP4A EVLOG_HEADER at 5f224 + 3. As in wm_adsp_post_run, give the
+ * firmware five attempts. No host buffer content is dereferenced.
+ */
+static int prot_progress(struct cs35l43_protection *p, const char *phase)
+{
+	const u32 xm = CS35L43_DSP1_XMEM_UNPACKED24_0;
+	struct regmap *map = p->dsp.regmap;
+	__be32 header[6];
+	u32 count;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < 5; i++) {
+		ret = regmap_raw_read(map, xm + 4 * 0x47c, header, sizeof(header));
+		if (ret)
+			return ret;
+		if (header[0])
+			break;
+		usleep_range(1000, 2000);
+	}
+	if (i == 5)
+		return -ETIMEDOUT;
+	ret = regmap_read(map, xm + 4 * 0x48f, &count);
+	if (ret)
+		return ret;
+	dev_info(p->dsp.dev, "cold %s EVLOG=%#x poll=%u RAM_INIT_COUNT=%u\n",
+		 phase, be32_to_cpu(header[0]), i + 1, count);
+	return prot_live(p);
+}
+
+/* CP4A only. Both digest-pinned images have a single packed PM block. */
+#define PROT_PM_OFFSET 0x1350
+#define PROT_PM_BYTES (4072 * 5)
+
+static int prot_stopped(struct cs35l43_protection *p)
+{
+	struct regmap *map = p->dsp.regmap;
+
+	if (p->error || !p->dsp.booted || p->dsp.running || p->playing)
+		return -EIO;
+	return prot_expect(map, CS35L43_DSP1_CCM_CORE_CONTROL, BIT(0), 0) ?:
+	       prot_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ?:
+	       prot_expect(map, CS35L43_BLOCK_ENABLES, U32_MAX, 0x20) ?:
+	       prot_expect(map, CS35L43_PWRMGT_CTL, CS35L43_MEM_RDY, CS35L43_MEM_RDY);
+}
+
+static int prot_compare_pm(struct cs35l43_protection *p, const struct firmware *fw)
+{
+	struct device *dev = p->dsp.dev;
+	const u8 *image;
+	unsigned int off, i, len;
+	int first = -1, ret;
+	u8 buf[500];
+
+	if (fw->size < PROT_PM_OFFSET + PROT_PM_BYTES)
+		return -EBADMSG;
+	image = fw->data + PROT_PM_OFFSET;
+	if (get_unaligned_le32(image - 8) != (WMFW_HALO_PM_PACKED << 24) ||
+	    get_unaligned_le32(image - 4) != PROT_PM_BYTES)
+		return -EBADMSG;
+
+	/* Four 40-bit words per five registers. Preserve wire byte order. */
+	for (off = 0; off < PROT_PM_BYTES; off += len) {
+		len = min_t(unsigned int, sizeof(buf), PROT_PM_BYTES - off);
+		ret = regmap_raw_read(p->dsp.regmap, CS35L43_DSP1_PMEM_0 + off, buf, len);
+		if (ret) {
+			dev_err(dev, "pm-read offset=%u rc=%d\n", off, ret);
+			memzero_explicit(buf, sizeof(buf));
+			return ret;
+		}
+		for (i = 0; first < 0 && i < len; i++)
+			if (buf[i] != image[off + i])
+				first = off + i;
+	}
+	memzero_explicit(buf, sizeof(buf));
+	/* Record mismatches separately from transport errors. */
+	dev_info(dev, "pm-compare bytes=%u match=%u first=%d rc=0\n", off, first < 0, first);
+	p->pm_match = first < 0;
+	return 0;
 }
 
 static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
 		    const char **phase)
 {
+	struct cs35l43_protection *p = container_of(dsp, struct cs35l43_protection, dsp);
 	int ret;
 
-	/* The generic coefficient loader can log and swallow write failures. */
+	/* CP4A loads coefficients before initializing the control caches. */
+	if (!list_empty(&dsp->alg_regions))
+		return -EINVAL;
+	p->model_pos = sizeof(struct wmfw_coeff_hdr);
+	p->model_writes = 0;
+	p->loading_model = in->model;
 	ret = cs_dsp_power_up(dsp, in->program, cs35l43_program[side].name,
-			      NULL, NULL, "Protection");
-	if (ret)
-		return ret;
+			      in->model, cs35l43_model[side].name, "Protection");
+	p->loading_model = NULL;
+	if (ret || p->error)
+		return ret ?: p->error;
+	if (p->model_pos != in->model->size || p->model_writes != 323)
+		return -EBADMSG;
 	if (dsp->fw_id != 0x1820d6 || dsp->fw_id_version != 0x071d01)
 		return -EINVAL;
 	*phase = "model";
 	ret = prot_coeff(dsp, in->model, false, PROT_VALIDATE);
 	if (!ret)
 		ret = prot_coeff(dsp, in->delta, true, PROT_VALIDATE);
-	if (!ret)
-		ret = prot_coeff(dsp, in->model, false, PROT_WRITE);
 	if (!ret)
 		ret = prot_coeff(dsp, in->model, false, PROT_VERIFY);
 	if (ret)
@@ -358,8 +647,20 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
 	ret = regmap_write(dsp->regmap, CS35L43_PWRMGT_CTL, CS35L43_MEM_RDY);
 	if (ret)
 		return ret;
+	*phase = "PM compare";
+	ret = prot_stopped(p) ?: prot_compare_pm(p, in->program) ?: prot_stopped(p);
+	if (ret || !p->pm_match)
+		return ret ?: -EBADMSG;
 	*phase = "run";
 	ret = cs_dsp_run(dsp);
+	dev_info(dsp->dev, "ccm start request1=0x%08x request2=0x%08x completed=%u rc=%d\n",
+		 p->ccm_request[0], p->ccm_request[1], p->ccm_writes, ret);
+	if (ret)
+		return ret;
+	if (!p->mpu_locked || p->ccm_armed || p->ccm_writes != 2 || p->error)
+		return p->error ?: -EIO;
+	*phase = "live start";
+	ret = prot_cold_check(p, "started", 0x81) ?: prot_progress(p, "started");
 	if (ret)
 		return ret;
 	*phase = "prevent hibernate";
@@ -370,12 +671,12 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
 
 	*phase = "calibration";
 	msleep(100);
-	return prot_cal_word(dsp, in->resistance);
+	return prot_cal_word(dsp, in->resistance, true);
 }
 
 static int prot_preloaded(struct cs35l43_protection *p)
 {
-	if (!p->initialized || !p->dsp.booted || !p->dsp.running)
+	if (!p->ready || !p->initialized || !p->dsp.booted || !p->dsp.running)
 		return -ESHUTDOWN;
 	return p->error;
 }
@@ -529,7 +830,7 @@ static ssize_t protection_show(struct device *dev, struct device_attribute *attr
 	}
 
 	/* In standby report software state only. No idle DSP register reads. */
-	len = sysfs_emit(buf, "fw=1820d6 version=071d01 model=323 cal=written delta=%u ",
+	len = sysfs_emit(buf, "fw=1820d6 version=071d01 model=323 cal=verified delta=%u ",
 			 spi_get_chipselect(p->spi, 0) + 3);
 	len += sysfs_emit_at(buf, len, "media=%s booted=1 running=1 ",
 			     p->applied ? "applied" : "validated");
@@ -543,6 +844,7 @@ DEVICE_ATTR_RO(protection);
 static void prot_exit(struct cs35l43_private *amp)
 {
 	struct cs35l43_protection *p = amp->protection;
+	u32 live;
 	int ret;
 
 	if (!p || !p->initialized)
@@ -552,10 +854,17 @@ static void prot_exit(struct cs35l43_private *amp)
 	amp->clock_ready = false;
 	cs35l43_amp_off(amp);
 	p->playing = false;
+	p->ready = false;
 	p->initialized = false;
+	p->ccm_armed = false;
 	if (p->dsp.running)
 		cs_dsp_stop(&p->dsp);
-	ret = prot_expect(p->dsp.regmap, CS35L43_DSP1_CCM_CORE_CONTROL, BIT(0), 0);
+	ret = regmap_read_bypassed(amp->regmap, CS35L43_DSP1_CCM_CORE_CONTROL, &live);
+	if (!ret) {
+		dev_info(amp->dev, "ccm phase=shutdown live=0x%08x rc=0\n", live);
+		if (live & BIT(0))
+			ret = -EIO;
+	}
 	if (ret || p->error)
 		dev_err(amp->dev, "protection shutdown unverified: core=%d latched=%d\n",
 			ret, p->error);
@@ -563,25 +872,6 @@ static void prot_exit(struct cs35l43_private *amp)
 	cs_dsp_remove(&p->dsp);
 	regmap_exit(p->dsp.regmap);
 	release_firmware(p->delta);
-}
-
-/* Observe the latch after restoring the reference. Never acknowledge it here. */
-static int prot_report_eint3(struct cs35l43_private *amp)
-{
-	u32 v;
-	int ret;
-
-	ret = regmap_read_bypassed(amp->regmap, CS35L43_IRQ1_EINT_3, &v);
-	if (ret) {
-		dev_err(amp->dev, "postload EINT3 read failed: rc=%d\n", ret);
-		return ret;
-	}
-	dev_info(amp->dev, "postload EINT3=0x%08x NMI=%u MPU=%u STRM=%u OTP=%u rc=0\n",
-		 v, !!(v & CS35L43_DSP1_NMI_ERR_EINT1_MASK),
-		 !!(v & CS35L43_DSP1_MPU_ERR_EINT1_MASK),
-		 !!(v & CS35L43_DSP1_STRM_ARB_ERR_EINT1_MASK),
-		 !!(v & CS35L43_OTP_BOOT_ERR_EINT1_MASK));
-	return 0;
 }
 
 static int prot_init(struct cs35l43_private *amp)
@@ -598,6 +888,7 @@ static int prot_init(struct cs35l43_private *amp)
 	int ret;
 
 	if (!of_machine_is_compatible("google,lga-rango") || side > 1 ||
+	    !amp->limit_spi_clock || amp->max_spi_freq != 10000000 ||
 	    amp->low_pwr_mode != CS35L43_LOW_PWR_MODE_STANDBY ||
 	    max_gain != 6 || max_pcm != 817 ||
 	    prot_expect(amp->regmap, CS35L43_DEVID, U32_MAX, 0x35a43) ||
@@ -612,11 +903,6 @@ static int prot_init(struct cs35l43_private *amp)
 	amp->protection = p;
 	p->spi = spi;
 	INIT_DELAYED_WORK(&p->monitor, prot_monitor);
-	for (int i = 0; i < 3; i++) {
-		ret = prot_set_mask(amp->regmap, CS35L43_IRQ1_MASK_1 + 4 * i, U32_MAX);
-		if (ret)
-			return ret;
-	}
 	if (prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ||
 	    regmap_write(amp->regmap, CS35L43_BLOCK_ENABLES, 0x20) ||
 	    prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x20) ||
@@ -651,29 +937,49 @@ static int prot_init(struct cs35l43_private *amp)
 		ret = prot_image(dev, &cs35l43_model[side], &in.model, 11684);
 	if (!ret)
 		ret = prot_image(dev, &cs35l43_media[side], &in.delta, 356);
-	if (!ret)
+	if (!ret) {
+		phase = "force reference";
 		ret = regmap_write(amp->regmap, CS35L43_REFCLK_INPUT,
 				   ref | CS35L43_PLL_FORCE_EN_MASK);
+		if (!ret)
+			ret = prot_expect(amp->regmap, CS35L43_REFCLK_INPUT, U32_MAX,
+					  ref | CS35L43_PLL_FORCE_EN_MASK);
+	}
 	if (!ret) {
-		phase = "load";
-		ret = prot_run(dsp, &in, side, &phase);
+		phase = "SPI speed";
+		ret = amp->limit_spi_clock(amp, false);
+		if (!ret) {
+			phase = "load";
+			ret = prot_run(dsp, &in, side, &phase);
+		}
+		if (amp->limit_spi_clock(amp, true)) {
+			dev_err(dev, "protection SPI restore failed\n");
+			ret = ret ?: -EIO;
+		}
 	}
 	release_firmware(in.program);
 	release_firmware(in.model);
 	p->delta = in.delta;
-	memzero_explicit(&in, sizeof(in));
 	if (regmap_write(amp->regmap, CS35L43_REFCLK_INPUT, ref) ||
 	    prot_expect(amp->regmap, CS35L43_REFCLK_INPUT, U32_MAX, ref)) {
 		dev_err(dev, "protection clock restore failed\n");
 		ret = ret ?: -EIO;
 	}
 	if (!ret) {
-		phase = "preload";
-		ret = prot_report_eint3(amp);
-		if (!ret)
-			ret = prot_preloaded(p);
+		phase = "live reference";
+		ret = prot_cold_check(p, "ref", 0x81) ?: prot_progress(p, "ref");
 	}
-	if (ret) {
+	if (!ret) {
+		phase = "calibration persistence";
+		ret = prot_cal_word(dsp, in.resistance, false);
+	}
+	memzero_explicit(&in, sizeof(in));
+	if (!ret)
+		ret = p->error;
+	if (!ret) {
+		p->ready = true;
+		dev_info(dev, "cold preload verified, calibration matched twice\n");
+	} else {
 		dev_err(dev, "protection %s failed: %d\n", phase, ret);
 		prot_exit(amp);
 	}

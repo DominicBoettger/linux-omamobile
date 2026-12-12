@@ -1105,11 +1105,11 @@ static int cs35l43_amp_off(struct cs35l43_private *cs35l43)
 		return 0;
 
 	dev_info(cs35l43->dev, "cs35l43_main_amp_event PMD\n");
-	if (cs35l43->limit_spi_clock)
-		cs35l43->limit_spi_clock(cs35l43, true);
+	ret = cs35l43->limit_spi_clock(cs35l43, true);
 
 	/* Complete the shutdown even if an earlier transfer failed. */
-	ret = regmap_write_bits(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0);
+	err = regmap_write_bits(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0);
+	ret = ret ?: err;
 	err = regmap_multi_reg_write_bypassed(map, cs35l43_pdn_patch,
 					      ARRAY_SIZE(cs35l43_pdn_patch));
 	ret = ret ?: err;
@@ -1168,9 +1168,9 @@ static int cs35l43_amp_sync(struct cs35l43_private *cs35l43)
 		return ret;
 	}
 
-	if (cs35l43->limit_spi_clock)
-		cs35l43->limit_spi_clock(cs35l43, false);
-	if (cs35l43_log_status(cs35l43)) {
+	ret = cs35l43->limit_spi_clock(cs35l43, false);
+	if (ret || cs35l43_log_status(cs35l43)) {
+		prot_error(cs35l43->protection, ret ?: -EIO);
 		cs35l43_amp_off(cs35l43);
 		return -EIO;
 	}
@@ -1741,8 +1741,7 @@ static int cs35l43_component_set_sysclk(struct snd_soc_component *component,
 			cs35l43_pll_config(cs35l43);
 			regmap_write(cs35l43->regmap, CS35L43_FS_MON_0, val);
 		}
-		if (cs35l43->limit_spi_clock)
-			cs35l43->limit_spi_clock(cs35l43, false);
+		return cs35l43->limit_spi_clock(cs35l43, false);
 	}
 
 	return 0;
@@ -2078,6 +2077,7 @@ static void cs35l43_component_remove(struct snd_soc_component *component)
 static int cs35l43_dsp_init(struct cs35l43_private *cs35l43)
 {
 	struct wm_adsp *dsp;
+	u32 cached, live;
 	int ret;
 
 	dsp = &cs35l43->dsp;
@@ -2101,7 +2101,19 @@ static int cs35l43_dsp_init(struct cs35l43_private *cs35l43)
 		goto err;
 	}
 
+	ret = regmap_read_bypassed(cs35l43->regmap, CS35L43_DSP1_CCM_CORE_CONTROL, &live);
+	if (!ret)
+		dev_info(cs35l43->dev, "ccm phase=rom live=0x%08x rc=0\n", live);
 	cs_dsp_stop(&dsp->cs_dsp);
+	if (ret) {
+		wm_adsp2_remove(dsp);
+		return ret;
+	}
+	ret = prot_ccm_pair(cs35l43, "stopped", &cached, &live);
+	if (ret || (live & BIT(0))) {
+		wm_adsp2_remove(dsp);
+		return ret ?: -EIO;
+	}
 
 	if (regmap_write(cs35l43->regmap, CS35L43_DSP1RX3_INPUT, CS35L43_INPUT_SRC_VBSTMON) ||
 	    regmap_write(cs35l43->regmap, CS35L43_DSP1RX4_INPUT, CS35L43_INPUT_SRC_IMON) ||
@@ -2237,7 +2249,6 @@ static const struct snd_soc_component_driver soc_component_dev_cs35l43 = {
 
 static struct reg_sequence cs35l43_errata_patch[] = {
 	{ CS35L43_TST_DAC_MSM_CONFIG,	0x11330000 },
-	{ CS35L43_BST_RSVD_1,		0x50000802 },
 };
 
 static void cs35l43_mask_irqs(struct cs35l43_private *cs35l43)
@@ -2274,6 +2285,26 @@ static void cs35l43_release_dsp(struct cs35l43_private *cs35l43)
 	wm_adsp2_remove(&cs35l43->dsp);
 }
 
+/* Keep all sources masked until preload is verified and the IRQ can be handled. */
+static int cs35l43_cold_setup(struct regmap *map)
+{
+	int i, ret;
+
+	for (i = 0; i < 3; i++) {
+		ret = prot_set_mask(map, CS35L43_IRQ1_MASK_1 + i * 4, U32_MAX);
+		if (ret)
+			return ret;
+	}
+
+	return regmap_update_bits(map, CS35L43_GPIO_PAD_CONTROL,
+				  CS35L43_GP2_CTRL_MASK,
+				  CS35L43_GP2_CTRL_OPEN_DRAIN_ACTV_LO << CS35L43_GP2_CTRL_SHIFT) ?:
+	       regmap_update_bits(map, CS35L43_ALIVE_DCIN_WD, 1, 1) ?:
+	       regmap_update_bits(map, CS35L43_ALIVE_DCIN_WD, 0x7e, 2) ?:
+	       prot_expect(map, CS35L43_ALIVE_DCIN_WD, 0x7f, 3) ?:
+	       regmap_write(map, CS35L43_IRQ1_EINT_1, BIT(31));
+}
+
 static int cs35l43_protect_irqs(struct regmap *map)
 {
 	const u32 enabled[] = {
@@ -2285,8 +2316,6 @@ static int cs35l43_protect_irqs(struct regmap *map)
 		CS35L43_DSP1_NMI_ERR_EINT1_MASK | CS35L43_DSP1_MPU_ERR_EINT1_MASK |
 		CS35L43_DSP1_STRM_ARB_ERR_EINT1_MASK,
 	};
-	u32 mask = CS35L43_DCIN_WD_EN_MASK | CS35L43_DCIN_WD_THLD_MASK;
-	u32 value = CS35L43_DCIN_WD_EN_MASK | BIT(CS35L43_DCIN_WD_THLD_SHIFT);
 	int i, ret;
 
 	for (i = 0; i < ARRAY_SIZE(enabled); i++) {
@@ -2296,8 +2325,7 @@ static int cs35l43_protect_irqs(struct regmap *map)
 		if (ret)
 			return ret;
 	}
-	ret = regmap_write_bits(map, CS35L43_ALIVE_DCIN_WD, mask, value);
-	return ret ?: prot_expect(map, CS35L43_ALIVE_DCIN_WD, mask, value);
+	return 0;
 }
 
 int cs35l43_probe(struct cs35l43_private *cs35l43,
@@ -2402,15 +2430,20 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 	}
 	INIT_WORK(&cs35l43->err_work, cs35l43_error_work);
 
-	/* ACK core wakeup message before core disabled in dsp_init */
-	ret = regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
-			   CS35L43_DSP_VIRTUAL2_MBOX_WR_EINT1_MASK);
+	ret = cs35l43_cold_setup(cs35l43->regmap);
 	if (ret)
 		goto err_queue;
 
 	ret = cs35l43_dsp_init(cs35l43);
 	if (ret)
 		goto err_queue;
+
+	/* Apply the Rango component defaults before the first firmware load. */
+	ret = regmap_update_bits(cs35l43->regmap, CS35L43_BST_IPK_CTL, 0x7f, 0x40) ?:
+	      regmap_update_bits(cs35l43->regmap, CS35L43_ASP_CONTROL3, 3, 3) ?:
+	      regmap_update_bits(cs35l43->regmap, CS35L43_NG_CONFIG, 0x3f00, 0x3f00);
+	if (ret)
+		goto err_dsp;
 
 	ret = prot_init(cs35l43);
 	if (ret) {
@@ -2419,9 +2452,6 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 	}
 
 	irq_pol = cs35l43_irq_gpio_config(cs35l43);
-	ret = cs35l43_protect_irqs(cs35l43->regmap);
-	if (ret)
-		goto err_dsp;
 
 	if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE)
 		cs35l43_pm_runtime_setup(cs35l43);
@@ -2431,6 +2461,11 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 					irq_pol, "cs35l43", cs35l43);
 	if (ret)
 		goto err_dsp;
+
+	/* Keep the shared line masked until our handler can inhibit the amp. */
+	ret = cs35l43_protect_irqs(cs35l43->regmap);
+	if (ret)
+		goto err_irq;
 
 	ret = snd_soc_register_component(cs35l43->dev,
 					&soc_component_dev_cs35l43,

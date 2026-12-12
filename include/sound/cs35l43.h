@@ -141,7 +141,7 @@ struct cs35l43_private {
 	struct workqueue_struct *err_wq;
 	struct work_struct err_work;
 	struct cs35l43_write_seq power_on_seq;
-	void (*limit_spi_clock)(struct cs35l43_private *cs35l43, bool state);
+	int (*limit_spi_clock)(struct cs35l43_private *cs35l43, bool state);
 };
 
 int cs35l43_probe(struct cs35l43_private *cs35l43,

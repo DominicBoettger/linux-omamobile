@@ -52,14 +52,14 @@ static const struct spi_device_id cs35l43_id_spi[] = {
 
 MODULE_DEVICE_TABLE(spi, cs35l43_id_spi);
 
-static void cs35l43_limit_spi_clock(struct cs35l43_private *cs35l43, bool state)
+static int cs35l43_limit_spi_clock(struct cs35l43_private *cs35l43, bool state)
 {
 	struct spi_device *spi;
 
 	spi = to_spi_device(cs35l43->dev);
 	if (!spi) {
 		dev_err(cs35l43->dev, "%s: No SPI device\n", __func__);
-		return;
+		return -ENODEV;
 	}
 
 	if (state)
@@ -68,7 +68,7 @@ static void cs35l43_limit_spi_clock(struct cs35l43_private *cs35l43, bool state)
 		spi->max_speed_hz = cs35l43->max_spi_freq;
 
 	dev_dbg(&spi->dev, "Set SPI freq: %d\n", spi->max_speed_hz);
-	spi_setup(spi);
+	return spi_setup(spi);
 }
 
 static int cs35l43_spi_probe(struct spi_device *spi)
@@ -100,7 +100,9 @@ static int cs35l43_spi_probe(struct spi_device *spi)
 
 	cs35l43->limit_spi_clock = cs35l43_limit_spi_clock;
 
-	cs35l43_limit_spi_clock(cs35l43, true);
+	ret = cs35l43_limit_spi_clock(cs35l43, true);
+	if (ret)
+		return ret;
 
 	return cs35l43_probe(cs35l43, pdata);
 }
