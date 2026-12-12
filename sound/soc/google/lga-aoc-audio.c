@@ -70,6 +70,8 @@
 #define LGA_AOC_AUDIO_PUMP_POLL_MS	20
 /* The vendor playback position timer runs every 10 ms (hrtimer fallback) */
 #define LGA_AOC_PB_POLL_MS		10
+/* Diagnostics: position steps logged per playback prepare */
+#define LGA_AOC_PB_POSDIAG_MAX		64
 #define LGA_AOC_AUDIO_PUMP_CHUNK_MAX	4096U
 #define LGA_AOC_CAPTURE_FLUSH_LIMIT	64
 #define LGA_AOC_AUDIO_PCM_BUF_MAX	(128 * 1024)
@@ -337,6 +339,8 @@ struct lga_aoc_stream {
 	u32 rd_last;		/* the ring's DOWN read counter, last seen */
 	u64 period_seen;	/* periods reported since prepare */
 	u32 mbox_seen;		/* the ring mailbox's signal count, last seen */
+	unsigned long start_jiffies;	/* diagnostics: playback START */
+	u32 pos_logged;		/* diagnostics: steps logged since prepare */
 	u8 *scratch;
 	bool available;
 	bool configured;
@@ -1188,12 +1192,13 @@ static int lga_aoc_playback_pos(void *data)
 			struct snd_pcm_substream *sub = st->substream;
 			size_t buf_bytes, period_bytes;
 			u64 periods;
-			u32 rd, rem;
-			int ret;
+			u32 rd, rem, delta;
+			int ret, mret;
 
 			ret = lga_aoc_mbox_wait(audio->aoc_dev,
 						st->svc.mbox_index,
 						&st->mbox_seen, poll);
+			mret = ret;
 			if (ret == -EINVAL)	/* no mailbox: the timer alone */
 				schedule_timeout_interruptible(poll);
 
@@ -1215,14 +1220,31 @@ static int lga_aoc_playback_pos(void *data)
 								  LGA_AOC_DIR_DOWN,
 								  &rd);
 			if (ret < 0) {
+				dev_warn(audio->dev,
+					 "ep1pos: dt=%lu read_count %d, position stops\n",
+					 jiffies - st->start_jiffies, ret);
 				atomic_set(&st->running, 0);
 			} else if (buf_bytes && period_bytes) {
 				/* The counter is free running: add the 32-bit delta */
-				st->consumed += (u32)(rd - st->rd_last);
+				delta = rd - st->rd_last;
+				st->consumed += delta;
 				st->rd_last = rd;
 				div_u64_rem(st->consumed, buf_bytes, &rem);
 				atomic_set(&st->xfer_pos, rem);
 				periods = div_u64(st->consumed, period_bytes);
+				if (delta && st->pos_logged < LGA_AOC_PB_POSDIAG_MAX) {
+					st->pos_logged++;
+					dev_info(audio->dev,
+						 "ep1pos: dt=%lu rd=%u delta=%u consumed=%llu pos=%u periods=%llu mbox=%d\n",
+						 jiffies - st->start_jiffies, rd,
+						 delta, st->consumed, rem, periods,
+						 mret);
+				}
+				if (delta >= buf_bytes)
+					dev_warn_ratelimited(audio->dev,
+							     "ep1pos: dt=%lu whole-buffer step delta=%u buffer=%zu\n",
+							     jiffies - st->start_jiffies,
+							     delta, buf_bytes);
 				if (periods != st->period_seen) {
 					st->period_seen = periods;
 					if (atomic_read(&st->running))
@@ -1466,10 +1488,18 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 		}
 		st->consumed = 0;
 		st->period_seen = 0;
-		return lga_aoc_ipc_ring_read_count(audio->aoc_dev,
-						   st->svc.index,
-						   LGA_AOC_DIR_DOWN,
-						   &st->rd_last);
+		st->pos_logged = 0;
+		ret = lga_aoc_ipc_ring_read_count(audio->aoc_dev,
+						  st->svc.index,
+						  LGA_AOC_DIR_DOWN,
+						  &st->rd_last);
+		if (!ret)
+			dev_info(audio->dev,
+				 "ep1pos: prepare rd=%u buffer=%zu period=%zu\n",
+				 st->rd_last,
+				 snd_pcm_lib_buffer_bytes(substream),
+				 snd_pcm_lib_period_bytes(substream));
+		return ret;
 	}
 
 	/*
@@ -1543,6 +1573,7 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 			}
 		}
 
+		st->start_jiffies = jiffies;
 		atomic_set(&st->running, 1);
 		wake_up(&st->pump_wq);
 		return 0;
