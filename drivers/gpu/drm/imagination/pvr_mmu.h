@@ -97,7 +97,7 @@ void pvr_mmu_free_detached_tree(struct pvr_mmu_context *ctx);
 void pvr_mmu_context_destroy(struct pvr_mmu_context *ctx);
 
 dma_addr_t pvr_mmu_get_root_table_dma_addr(struct pvr_mmu_context *ctx);
-int pvr_mmu_dump_va(struct pvr_mmu_context *ctx, u64 device_addr,
+void pvr_mmu_dump_va(struct pvr_mmu_context *ctx, u64 device_addr,
 		     const char *tag);
 
 bool pvr_mmu_finish_laguna_edit(struct pvr_mmu_op_context *op_ctx);

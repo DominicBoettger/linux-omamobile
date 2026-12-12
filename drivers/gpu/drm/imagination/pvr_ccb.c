@@ -270,12 +270,11 @@ pvr_kccb_used_slot_count_locked(struct pvr_device *pvr_dev)
  * @cmd: Command to send.
  * @kccb_slot: Address to store the KCCB slot for this command. May be %NULL.
  * @kick_epoch: Destination for the Laguna client kick generation, NULL for control commands.
- * @timing: Optional diagnostic observation, NULL for control commands.
  */
 int
 pvr_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 				   struct rogue_fwif_kccb_cmd *cmd,
-				   u32 *kccb_slot, u64 *kick_epoch, struct lga_timing_kick *timing)
+				   u32 *kccb_slot, u64 *kick_epoch)
 {
 	struct pvr_ccb *pvr_ccb = &pvr_dev->kccb.ccb;
 	struct rogue_fwif_kccb_cmd *kccb = pvr_ccb->ccb;
@@ -285,7 +284,7 @@ pvr_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 	int err = -EIO;
 
 	if (pvr_dev->laguna)
-		return pvr_laguna_kccb_send_cmd_reserved_powered(pvr_dev, cmd, kccb_slot, kick_epoch, timing);
+		return pvr_laguna_kccb_send_cmd_reserved_powered(pvr_dev, cmd, kccb_slot, kick_epoch);
 
 	WARN_ON(pvr_dev->lost);
 
@@ -403,7 +402,7 @@ pvr_kccb_send_cmd_powered(struct pvr_device *pvr_dev, struct rogue_fwif_kccb_cmd
 	if (err)
 		return err;
 
-	return pvr_kccb_send_cmd_reserved_powered(pvr_dev, cmd, kccb_slot, NULL, NULL);
+	return pvr_kccb_send_cmd_reserved_powered(pvr_dev, cmd, kccb_slot, NULL);
 }
 
 /**

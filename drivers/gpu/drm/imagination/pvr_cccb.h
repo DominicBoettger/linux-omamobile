@@ -14,7 +14,6 @@
 #define PADDING_COMMAND_SIZE sizeof(struct rogue_fwif_ccb_cmd_header)
 
 /* Forward declaration from pvr_device.h. */
-struct lga_timing_kick;
 struct pvr_device;
 
 /* Forward declaration from pvr_gem.h. */
@@ -67,14 +66,14 @@ void pvr_cccb_write_command_with_header(struct pvr_cccb *pvr_cccb,
 					u32 ext_job_ref, u32 int_job_ref);
 int pvr_cccb_send_kccb_kick(struct pvr_device *pvr_dev,
 			     struct pvr_cccb *pvr_cccb, u32 cctx_fw_addr,
-			     struct pvr_hwrt_data *hwrt, u64 *kick_epoch, struct lga_timing_kick *timing);
+			     struct pvr_hwrt_data *hwrt, u64 *kick_epoch);
 int pvr_cccb_send_kccb_combined_kick(struct pvr_device *pvr_dev,
 				      struct pvr_cccb *geom_cccb,
 				      struct pvr_cccb *frag_cccb,
 				      u32 geom_ctx_fw_addr,
 				      u32 frag_ctx_fw_addr,
 				      struct pvr_hwrt_data *hwrt,
-				      bool frag_is_pr, u64 *kick_epoch, struct lga_timing_kick *timing);
+				      bool frag_is_pr, u64 *kick_epoch);
 bool pvr_cccb_cmdseq_fits(struct pvr_cccb *pvr_cccb, size_t size);
 
 static __always_inline u32

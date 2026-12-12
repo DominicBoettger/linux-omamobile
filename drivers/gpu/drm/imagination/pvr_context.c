@@ -15,7 +15,6 @@
 #include "pvr_stream.h"
 #include "pvr_stream_defs.h"
 #include "pvr_vm.h"
-#include "pvr_vm_diag.h"
 
 #include <drm/drm_auth.h>
 #include <drm/drm_managed.h>
@@ -421,8 +420,6 @@ int pvr_context_create(struct pvr_file *pvr_file, struct drm_pvr_ioctl_create_co
 		goto err_put_vm;
 	}
 
-	ctx->diag_selected = pvr_vm_diag_select_task(pvr_dev);
-
 	err = xa_alloc(&pvr_dev->ctx_ids, &ctx->ctx_id, ctx, xa_limit_32b, GFP_KERNEL);
 	if (err)
 		goto err_free_ctx_data;
@@ -448,7 +445,6 @@ int pvr_context_create(struct pvr_file *pvr_file, struct drm_pvr_ioctl_create_co
 	spin_lock(&pvr_dev->ctx_list_lock);
 	list_add_tail(&ctx->file_link, &pvr_file->contexts);
 	spin_unlock(&pvr_dev->ctx_list_lock);
-	pvr_vm_diag_context(ctx, args->handle, args->vm_context_handle);
 
 	return 0;
 

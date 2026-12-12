@@ -16,8 +16,6 @@
 #include "pvr_queue.h"
 #include "pvr_trace.h"
 #include "pvr_vm.h"
-#include "pvr_vm_diag.h"
-#include "pvr-gpu-timing.h"
 
 #include "pvr_rogue_fwif_client.h"
 
@@ -794,42 +792,7 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
  * The reset path takes the queue off the active/idle lists before taking
  * exclusive ownership of pending jobs.
  */
-#define LGA_TIMING_SOURCE 1
-#include "gpu-timing-ring.inc"
-
-void pvr_gpu_timing_init(void)
-{
-	timing_debugfs_init("laguna_gpu_job_timing");
-}
-
-void pvr_gpu_timing_fini(void)
-{
-	timing_debugfs_fini();
-}
-
-static void pvr_timing_job(const struct pvr_job *job, u32 kind, u64 time,
-			   u64 a, u64 b, u64 c, int status)
-{
-	const struct dma_fence *f = &job->base.s_fence->finished;
-
-	timing_emit(&(struct lga_timing_row) {
-		.ns = time, .kind = kind, .context = f->context, .seqno = f->seqno,
-		.vm = pvr_vm_diag_cookie(job->ctx->vm_ctx),
-		.ctx_id = job->ctx->ctx_id, .job_type = job->type, .job_id = job->id,
-		.cmd_type = job->fw_ccb_cmd_type,
-		.a = a, .b = b, .c = c, .status = status,
-	});
-}
-
-static void pvr_timing_publish(const struct pvr_job *job, const struct lga_timing_kick *kick,
-			       u64 epoch)
-{
-	u64 ring = kick->slot | ((u64)kick->rd << 16) | ((u64)kick->next << 32);
-
-	pvr_timing_job(job, LGA_JOB_PUBLISH, kick->ns, epoch, ring, kick->exec, 0);
-}
-
-static bool pvr_queue_complete_job(struct pvr_queue *queue, struct pvr_job *job, u32 seqno, bool catch_up)
+static bool pvr_queue_complete_job(struct pvr_queue *queue, struct pvr_job *job, u32 seqno)
 {
 	if (!job->fw_published || (s32)(seqno - lower_32_bits(job->done_fence->seqno)) < 0)
 		return false;
@@ -845,9 +808,6 @@ static bool pvr_queue_complete_job(struct pvr_queue *queue, struct pvr_job *job,
 			    job->done_fence->seqno >= queue->reset_error_seqno)
 				dma_fence_set_error(job->done_fence, -EIO);
 		}
-		if (queue->ctx->pvr_dev->laguna && timing_enabled())
-			pvr_timing_job(job, LGA_JOB_TIMELINE, ktime_get_ns(), seqno,
-				       job->done_fence->seqno, catch_up, job->done_fence->error);
 		dma_fence_signal(job->done_fence);
 		pvr_job_release_pm_ref(job);
 		atomic_dec(&queue->in_flight_job_count);
@@ -866,20 +826,10 @@ static void pvr_laguna_check_paired_completion(struct pvr_job *job)
 	 */
 	mutex_lock(&dev->queues.lock);
 	if (!list_empty(&queue->node)) {
-		pvr_queue_complete_job(queue, job, READ_ONCE(*queue->timeline_ufo.value), true);
+		pvr_queue_complete_job(queue, job, READ_ONCE(*queue->timeline_ufo.value));
 		pvr_queue_update_active_state_locked(queue);
 	}
 	mutex_unlock(&dev->queues.lock);
-}
-
-static void pvr_queue_diag_group(struct pvr_job *job, bool published)
-{
-	pvr_vm_diag_kick(job, published);
-	if (job->paired_job) {
-		pvr_vm_diag_kick(job->paired_job, published);
-		if (job->paired_job->group_full)
-			pvr_vm_diag_kick(job->paired_job->group_full, published);
-	}
 }
 
 /*
@@ -898,8 +848,6 @@ static int pvr_queue_publish_jobs(struct pvr_job *job)
 	u32 saved_woff = queue->cccb.write_offset;
 	u32 saved_frag_woff = frag ? frag_queue->cccb.write_offset : 0;
 	u32 ctx_addr = pvr_context_get_fw_addr(job->ctx);
-	struct lga_timing_kick kick;
-	struct lga_timing_kick *sample = dev->laguna && timing_enabled() ? &kick : NULL;
 	int err;
 
 	pvr_queue_submit_job_to_cccb(job);
@@ -910,17 +858,16 @@ static int pvr_queue_publish_jobs(struct pvr_job *job)
 	 * publication with active-list insertion before it can inspect jobs.
 	 */
 	mutex_lock(&dev->queues.lock);
-	pvr_queue_diag_group(job, false);
 	if (frag)
 		err = pvr_cccb_send_kccb_combined_kick(dev, &queue->cccb, &frag_queue->cccb,
 						       ctx_addr + queue->ctx_offset,
 						       ctx_addr + frag_queue->ctx_offset,
 						       job->hwrt, !frag->group_full &&
 						       frag->fw_ccb_cmd_type ==
-						       ROGUE_FWIF_CCB_CMD_TYPE_FRAG_PR, &job->kick_epoch, sample);
+						       ROGUE_FWIF_CCB_CMD_TYPE_FRAG_PR, &job->kick_epoch);
 	else
 		err = pvr_cccb_send_kccb_kick(dev, &queue->cccb, ctx_addr + queue->ctx_offset,
-					      job->hwrt, &job->kick_epoch, sample);
+					      job->hwrt, &job->kick_epoch);
 	if (err) {
 		queue->cccb.write_offset = saved_woff;
 		if (frag)
@@ -939,15 +886,6 @@ static int pvr_queue_publish_jobs(struct pvr_job *job)
 			atomic_add(frag->group_full ? 2 : 1, &frag_queue->in_flight_job_count);
 			pvr_queue_update_active_state_locked(frag_queue);
 		}
-		if (sample) {
-			pvr_timing_publish(job, sample, job->kick_epoch);
-			if (frag) {
-				pvr_timing_publish(frag, sample, job->kick_epoch);
-				if (frag->group_full)
-					pvr_timing_publish(frag->group_full, sample, job->kick_epoch);
-			}
-		}
-		pvr_queue_diag_group(job, true);
 	}
 	mutex_unlock(&dev->queues.lock);
 	return err;
@@ -1051,17 +989,6 @@ err_cancel_slot:
 	pvr_kccb_cancel_job_slot(pvr_dev, job->kccb_fence);
 	job->kccb_fence = NULL;
 err_companions:
-	if (pvr_dev->laguna && timing_enabled()) {
-		u64 time = ktime_get_ns();
-
-		pvr_timing_job(job, LGA_JOB_REJECTED, time, 0, 0, 0, err);
-		if (job->paired_job) {
-			pvr_timing_job(job->paired_job, LGA_JOB_REJECTED, time, 0, 0, 0, err);
-			if (job->paired_job->group_full)
-				pvr_timing_job(job->paired_job->group_full, LGA_JOB_REJECTED,
-					       time, 0, 0, 0, err);
-		}
-	}
 	if (job->paired_job) {
 		/* The paired scheduler takes this fence as its parent. There
 		 * will be no fragment interrupt for an unsubmitted kick.
@@ -1088,8 +1015,6 @@ static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
 	if (!dev->laguna)
 		return pvr_queue_submit_job(sched_job);
 	if (drm_dev_enter(from_pvr_device(dev), &idx)) {
-		if (timing_enabled())
-			pvr_timing_job(job, LGA_JOB_DISPATCH, ktime_get_ns(), 0, 0, 0, 0);
 		f = pvr_queue_submit_job(sched_job);
 		drm_dev_exit(idx);
 		return f;
@@ -1257,9 +1182,6 @@ pvr_queue_timedout_job(struct drm_sched_job *s_job)
 		list_for_each_entry(job, &sched->pending_list, base.list) {
 			if (!dma_fence_is_signaled(job->done_fence)) {
 				dma_fence_set_error(job->done_fence, -ETIMEDOUT);
-				if (timing_enabled())
-					pvr_timing_job(job, LGA_JOB_TIMEOUT, ktime_get_ns(), 0, 0, 0,
-						       -ETIMEDOUT);
 				dma_fence_signal(job->done_fence);
 				if (job->fw_published) {
 					pvr_job_release_pm_ref(job);
@@ -1374,7 +1296,7 @@ pvr_queue_signal_done_fences(struct pvr_queue *queue)
 	list_for_each_entry_safe(job, tmp_job, &queue->scheduler.pending_list, base.list) {
 		if (!job->fw_published)
 			continue;
-		if (!pvr_queue_complete_job(queue, job, cur_seqno, false))
+		if (!pvr_queue_complete_job(queue, job, cur_seqno))
 			break;
 	}
 	spin_unlock(&queue->scheduler.job_list_lock);
@@ -1622,9 +1544,6 @@ void pvr_queue_job_push(struct pvr_job *job)
 	queue->last_queued_job_scheduled_fence = dma_fence_get(&job->base.s_fence->scheduled);
 
 	pvr_job_get(job);
-	if (job->pvr_dev->laguna && timing_enabled())
-		pvr_timing_job(job, LGA_JOB_ENQUEUE, ktime_get_ns(),
-			       task_tgid_nr(current), atomic_read(&queue->in_flight_job_count), 0, 0);
 	drm_sched_entity_push_job(&job->base);
 }
 

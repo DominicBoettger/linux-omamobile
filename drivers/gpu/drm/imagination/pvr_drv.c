@@ -10,7 +10,6 @@
 #include "pvr_hwrt.h"
 #include "pvr_job.h"
 #include "pvr_laguna.h"
-#include "pvr-gpu-timing.h"
 #include "pvr_mmu.h"
 #include "pvr_power.h"
 #include "pvr_rogue_defs.h"
@@ -1712,15 +1711,12 @@ static int __init pvr_init(void)
 
 	if (err)
 		pvr_queue_module_fini();
-	else
-		pvr_gpu_timing_init();
 	return err;
 }
 module_init(pvr_init);
 
 static void __exit pvr_exit(void)
 {
-	pvr_gpu_timing_fini();
 	platform_driver_unregister(&pvr_driver);
 	pvr_queue_module_fini();
 }

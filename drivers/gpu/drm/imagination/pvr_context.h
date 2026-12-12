@@ -70,9 +70,6 @@ struct pvr_context {
 	/** @ctx_id: FW context ID. */
 	u32 ctx_id;
 
-	/* Immutable recorder selection made by the context creator. */
-	bool diag_selected;
-
 	/**
 	 * @faulty: Set to 1 when the context queues had unfinished job when
 	 * a GPU reset happened.
