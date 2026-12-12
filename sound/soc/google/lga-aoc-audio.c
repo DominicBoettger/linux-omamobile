@@ -333,6 +333,7 @@ struct lga_aoc_stream {
 	atomic_t xfer_pos;
 	size_t period_accum;
 	/* Playback: what the AoC has consumed from the EP ring since prepare */
+	spinlock_t pos_lock;	/* consumed and rd_last: thread and pointer() */
 	u64 consumed;
 	u32 rd_last;		/* the ring's DOWN read counter, last seen */
 	u64 period_seen;	/* periods reported since prepare */
@@ -1169,6 +1170,29 @@ err_mics:
 }
 
 /*
+ * Add what the AoC consumed since the last read of the ring's DOWN read
+ * counter @rd. The counter is free running: the 32-bit delta is the step.
+ * A step back is a stale read and is ignored, so is a step larger than
+ * @max (0: no bound). Returns the consumption since prepare.
+ */
+static u64 lga_aoc_pb_advance(struct lga_aoc_stream *st, u32 rd, u32 max)
+{
+	unsigned long flags;
+	u32 step;
+	u64 consumed;
+
+	spin_lock_irqsave(&st->pos_lock, flags);
+	step = rd - st->rd_last;
+	if ((s32)step > 0 && (!max || step <= max)) {
+		st->consumed += step;
+		st->rd_last = rd;
+	}
+	consumed = st->consumed;
+	spin_unlock_irqrestore(&st->pos_lock, flags);
+	return consumed;
+}
+
+/*
  * The playback position, as the vendor driver's EP interrupt keeps it: wait
  * for the ring's mailbox (or 10 ms, the vendor timer), read how many bytes
  * the AoC has consumed from the EP ring since prepare, and report each
@@ -1221,12 +1245,11 @@ static int lga_aoc_playback_pos(void *data)
 			if (ret < 0) {
 				atomic_set(&st->running, 0);
 			} else if (buf_bytes && period_bytes) {
-				/* The counter is free running: add the 32-bit delta */
-				st->consumed += (u32)(rd - st->rd_last);
-				st->rd_last = rd;
-				div_u64_rem(st->consumed, buf_bytes, &rem);
+				u64 consumed = lga_aoc_pb_advance(st, rd, 0);
+
+				div_u64_rem(consumed, buf_bytes, &rem);
 				atomic_set(&st->xfer_pos, rem);
-				periods = div_u64(st->consumed, period_bytes);
+				periods = div_u64(consumed, period_bytes);
 				if (periods != st->period_seen) {
 					st->period_seen = periods;
 					if (atomic_read(&st->running))
@@ -1446,6 +1469,7 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		int ret = lga_aoc_playback_teardown(st);
+		u32 rd;
 
 		if (ret)
 			return ret;
@@ -1468,12 +1492,17 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 			dev_err(audio->dev, "EP ring not empty after setup\n");
 			return -EIO;
 		}
+		ret = lga_aoc_ipc_ring_read_count(audio->aoc_dev,
+						  st->svc.index,
+						  LGA_AOC_DIR_DOWN, &rd);
+		if (ret)
+			return ret;
+		spin_lock_irq(&st->pos_lock);
 		st->consumed = 0;
+		st->rd_last = rd;
+		spin_unlock_irq(&st->pos_lock);
 		st->period_seen = 0;
-		return lga_aoc_ipc_ring_read_count(audio->aoc_dev,
-						   st->svc.index,
-						   LGA_AOC_DIR_DOWN,
-						   &st->rd_last);
+		return 0;
 	}
 
 	/*
@@ -1579,12 +1608,28 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 	}
 }
 
+/*
+ * Playback reads the ring's read counter itself, so that the position is
+ * as fresh as the AoC's counter and not up to a tick of the position
+ * thread old. Period wakeups stay with the thread. A failed read keeps
+ * the thread's last position.
+ */
 static snd_pcm_uframes_t lga_aoc_pcm_pointer(struct snd_soc_component *component,
 					     struct snd_pcm_substream *substream)
 {
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(component);
 	struct lga_aoc_stream *st = lga_aoc_substream_to_stream(audio, substream);
+	size_t buf_bytes = snd_pcm_lib_buffer_bytes(substream);
+	u32 rd, rem;
 
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+	    atomic_read(&st->running) && buf_bytes &&
+	    !lga_aoc_ipc_ring_peek_count(audio->aoc_dev, st->svc.index,
+					 LGA_AOC_DIR_DOWN, &rd)) {
+		div_u64_rem(lga_aoc_pb_advance(st, rd, st->svc.down_size),
+			    buf_bytes, &rem);
+		atomic_set(&st->xfer_pos, rem);
+	}
 	return bytes_to_frames(substream->runtime, atomic_read(&st->xfer_pos));
 }
 
@@ -2192,6 +2237,7 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 	audio->pb.bound_sink = LGA_AOC_SINK_NONE;
 	init_waitqueue_head(&audio->pb.pump_wq);
 	init_waitqueue_head(&audio->pb.idle_wq);
+	spin_lock_init(&audio->pb.pos_lock);
 
 	audio->cap.audio = audio;
 	audio->cap.bound_sink = LGA_AOC_SINK_NONE;
