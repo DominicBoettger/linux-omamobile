@@ -12,6 +12,7 @@
 #include <linux/device.h>
 #include <linux/jiffies.h>
 #include <linux/kthread.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
@@ -20,6 +21,7 @@
 #include <linux/slab.h>
 #include <linux/soc/google/lga-aoc.h>
 #include <linux/string.h>
+#include <linux/uio.h>
 #include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -66,6 +68,8 @@
 #define LGA_AOC_AUDIO_CMD_TIMEOUT_MS	1000
 #define LGA_AOC_AUDIO_TX_TIMEOUT_MS	500
 #define LGA_AOC_AUDIO_PUMP_POLL_MS	20
+/* The vendor playback position timer runs every 10 ms (hrtimer fallback) */
+#define LGA_AOC_PB_POLL_MS		10
 #define LGA_AOC_AUDIO_PUMP_CHUNK_MAX	4096U
 #define LGA_AOC_CAPTURE_FLUSH_LIMIT	64
 #define LGA_AOC_AUDIO_PCM_BUF_MAX	(128 * 1024)
@@ -328,6 +332,11 @@ struct lga_aoc_stream {
 	atomic_t in_pump;
 	atomic_t xfer_pos;
 	size_t period_accum;
+	/* Playback: what the AoC has consumed from the EP ring since prepare */
+	u64 consumed;
+	u32 rd_last;		/* the ring's DOWN read counter, last seen */
+	u64 period_seen;	/* periods reported since prepare */
+	u32 mbox_seen;		/* the ring mailbox's signal count, last seen */
 	u8 *scratch;
 	bool available;
 	bool configured;
@@ -388,6 +397,40 @@ static struct platform_device *lga_aoc_audio_pdev;
 static struct work_struct lga_aoc_audio_attach_work;
 static struct work_struct lga_aoc_audio_detach_work;
 
+/*
+ * EP1 playback as the vendor PCM driver advertises it (snd_aoc_playback_hw
+ * in aoc_alsa_dev_util.ko): no BATCH and no PAUSE, 16 to 15360 bytes per
+ * period, 2 to 6144 periods, 98304 bytes of buffer. Open bounds the buffer
+ * further by the EP ring, so that every committed frame fits into it. The
+ * card keeps its two playback channels. The vendor driver also offers
+ * mmap, through its own mmap op that maps the EP ring; frames reach the
+ * ring here only through the copy op, so playback offers no mmap.
+ */
+static const struct snd_pcm_hardware lga_aoc_pb_hw = {
+	.info = SNDRV_PCM_INFO_INTERLEAVED |
+		SNDRV_PCM_INFO_BLOCK_TRANSFER,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE |
+		   SNDRV_PCM_FMTBIT_S24_LE |
+		   SNDRV_PCM_FMTBIT_S32_LE,
+	.rates = SNDRV_PCM_RATE_8000 |
+		 SNDRV_PCM_RATE_16000 |
+		 SNDRV_PCM_RATE_24000 |
+		 SNDRV_PCM_RATE_32000 |
+		 SNDRV_PCM_RATE_44100 |
+		 SNDRV_PCM_RATE_48000 |
+		 SNDRV_PCM_RATE_96000,
+	.rate_min = 8000,
+	.rate_max = 96000,
+	.channels_min = 1,
+	.channels_max = 2,
+	.buffer_bytes_max = 98304,
+	.period_bytes_min = 16,
+	.period_bytes_max = 15360,
+	.periods_min = 2,
+	.periods_max = 6144,
+};
+
+/* Capture */
 static const struct snd_pcm_hardware lga_aoc_pcm_hw = {
 	.info = SNDRV_PCM_INFO_INTERLEAVED |
 		SNDRV_PCM_INFO_BLOCK_TRANSFER |
@@ -1115,15 +1158,20 @@ err_mics:
 	return ret;
 }
 
-static int lga_aoc_playback_pump(void *data)
+/*
+ * The playback position, as the vendor driver's EP interrupt keeps it: wait
+ * for the ring's mailbox (or 10 ms, the vendor timer), read how many bytes
+ * the AoC has consumed from the EP ring since prepare, and report each
+ * completed period. The position is consumption by the AoC, not the
+ * transfer into the ring: the application writes straight into the ring
+ * (lga_aoc_pcm_copy()), so the AoC can never consume more than was
+ * committed.
+ */
+static int lga_aoc_playback_pos(void *data)
 {
 	struct lga_aoc_stream *st = data;
 	struct lga_aoc_audio *audio = st->audio;
-	unsigned long poll = msecs_to_jiffies(LGA_AOC_AUDIO_PUMP_POLL_MS);
-	size_t ring_cap;
-
-	ring_cap = min_t(size_t, LGA_AOC_AUDIO_PUMP_CHUNK_MAX,
-			 max_t(size_t, st->svc.down_size / 4, 256));
+	unsigned long poll = msecs_to_jiffies(LGA_AOC_PB_POLL_MS);
 
 	while (!kthread_should_stop()) {
 		wait_event_interruptible(st->pump_wq,
@@ -1132,58 +1180,48 @@ static int lga_aoc_playback_pump(void *data)
 
 		while (!kthread_should_stop() && atomic_read(&st->running)) {
 			struct snd_pcm_substream *sub = st->substream;
-			struct snd_pcm_runtime *rt;
-			size_t buf_bytes, period_bytes, pos, chunk;
-			const void *src;
-			ssize_t written;
-			bool muted;
+			size_t buf_bytes, period_bytes;
+			u64 periods;
+			u32 rd, rem;
+			int ret;
+
+			ret = lga_aoc_mbox_wait(audio->aoc_dev,
+						st->svc.mbox_index,
+						&st->mbox_seen, poll);
+			if (ret == -EINVAL)	/* no mailbox: the timer alone */
+				schedule_timeout_interruptible(poll);
 
 			atomic_set(&st->in_pump, 1);
 			/* Pairs with smp_mb() in hw_free/prepare */
 			smp_mb();
-			if (!atomic_read(&st->running) || !sub || !sub->runtime ||
-			    !sub->runtime->dma_area) {
+			if (!atomic_read(&st->running) || !sub || !sub->runtime) {
 				atomic_set_release(&st->in_pump, 0);
 				wake_up(&st->idle_wq);
 				break;
 			}
 
-			rt = sub->runtime;
 			buf_bytes = snd_pcm_lib_buffer_bytes(sub);
 			period_bytes = snd_pcm_lib_period_bytes(sub);
-			pos = atomic_read(&st->xfer_pos);
-			if (!buf_bytes || !period_bytes || pos >= buf_bytes) {
-				atomic_set_release(&st->in_pump, 0);
-				wake_up(&st->idle_wq);
-				break;
-			}
-
-			chunk = min_t(size_t, ring_cap, buf_bytes - pos);
-			chunk = min_t(size_t, chunk,
-				      period_bytes - (st->period_accum % period_bytes));
-
-			muted = !READ_ONCE(audio->pb_unmuted);
-			if (muted) {
-				memset(st->scratch, 0, chunk);
-				src = st->scratch;
-			} else {
-				src = rt->dma_area + pos;
-			}
-
-			written = lga_aoc_ipc_write_timeout(audio->aoc_dev,
-							    st->svc.index,
-							    src, chunk, poll);
-			if (written > 0) {
-				pos = (pos + written) % buf_bytes;
-				atomic_set(&st->xfer_pos, pos);
-				st->period_accum += written;
-				if (st->period_accum >= period_bytes) {
-					st->period_accum -= period_bytes;
+			/* Only the mailbox's -EINVAL falls back to the timer */
+			if (ret != -ENODEV)
+				ret = lga_aoc_ipc_ring_read_count(audio->aoc_dev,
+								  st->svc.index,
+								  LGA_AOC_DIR_DOWN,
+								  &rd);
+			if (ret < 0) {
+				atomic_set(&st->running, 0);
+			} else if (buf_bytes && period_bytes) {
+				/* The counter is free running: add the 32-bit delta */
+				st->consumed += (u32)(rd - st->rd_last);
+				st->rd_last = rd;
+				div_u64_rem(st->consumed, buf_bytes, &rem);
+				atomic_set(&st->xfer_pos, rem);
+				periods = div_u64(st->consumed, period_bytes);
+				if (periods != st->period_seen) {
+					st->period_seen = periods;
 					if (atomic_read(&st->running))
 						snd_pcm_period_elapsed(sub);
 				}
-			} else if (written == -ENODEV) {
-				atomic_set(&st->running, 0);
 			}
 
 			atomic_set_release(&st->in_pump, 0);
@@ -1302,8 +1340,12 @@ static int lga_aoc_pcm_open(struct snd_soc_component *component,
 		return -ENODEV;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		hw.channels_max = 2;
-		pump_fn = lga_aoc_playback_pump;
+		if (!st->svc.down_size)
+			return -ENODEV;
+		hw = lga_aoc_pb_hw;
+		hw.buffer_bytes_max = min_t(size_t, hw.buffer_bytes_max,
+					    st->svc.down_size);
+		pump_fn = lga_aoc_playback_pos;
 		tname = "lga-aoc-pb";
 	} else {
 		hw.channels_max = 4;
@@ -1397,7 +1439,31 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 
 		if (ret)
 			return ret;
-		return lga_aoc_playback_setup(st, substream->runtime);
+		/*
+		 * As the vendor prepare: move the ring's writer to its start
+		 * (the source is off), set the EP up, then take the ring's
+		 * read counter as the base of the position. The vendor code
+		 * does not check the ring afterwards; require it empty, so
+		 * that no frame of an earlier stream is played and every
+		 * committed frame fits.
+		 */
+		ret = lga_aoc_ipc_ring_reset_writer(audio->aoc_dev,
+						    st->svc.index);
+		if (ret)
+			return ret;
+		ret = lga_aoc_playback_setup(st, substream->runtime);
+		if (ret)
+			return ret;
+		if (lga_aoc_ipc_tx_pending(audio->aoc_dev, st->svc.index)) {
+			dev_err(audio->dev, "EP ring not empty after setup\n");
+			return -EIO;
+		}
+		st->consumed = 0;
+		st->period_seen = 0;
+		return lga_aoc_ipc_ring_read_count(audio->aoc_dev,
+						   st->svc.index,
+						   LGA_AOC_DIR_DOWN,
+						   &st->rd_last);
 	}
 
 	/*
@@ -1510,6 +1576,46 @@ static snd_pcm_uframes_t lga_aoc_pcm_pointer(struct snd_soc_component *component
 	struct lga_aoc_stream *st = lga_aoc_substream_to_stream(audio, substream);
 
 	return bytes_to_frames(substream->runtime, atomic_read(&st->xfer_pos));
+}
+
+/*
+ * Playback writes the application's frames straight into the EP ring, as
+ * the vendor driver (aoc_audio_write(): free space check, copy from the
+ * iterator, aoc_service_write() without blocking). The buffer is no larger
+ * than the ring and the position counts what the AoC consumed, so the
+ * ring always has room for what ALSA lets the application write; a full
+ * ring is an error, as in the vendor driver. dma_area only stages the
+ * frames. Capture keeps the default copy from dma_area, which the uplink
+ * pump fills.
+ */
+static int lga_aoc_pcm_copy(struct snd_soc_component *component,
+			    struct snd_pcm_substream *substream, int channel,
+			    unsigned long pos, struct iov_iter *iter,
+			    unsigned long bytes)
+{
+	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(component);
+	struct lga_aoc_stream *st = lga_aoc_substream_to_stream(audio, substream);
+	void *frames = substream->runtime->dma_area + pos;
+	ssize_t written;
+
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+		return copy_to_iter(frames, bytes, iter) == bytes ? 0 : -EFAULT;
+
+	if (copy_from_iter(frames, bytes, iter) != bytes)
+		return -EFAULT;
+	if (!READ_ONCE(audio->pb_unmuted))
+		memset(frames, 0, bytes);
+
+	written = lga_aoc_ipc_write(audio->aoc_dev, st->svc.index, frames,
+				    bytes);
+	if (written == bytes)
+		return 0;
+
+	dev_err_ratelimited(audio->dev, "EP ring write of %lu bytes failed: %zd\n",
+			    bytes, written);
+	if (written == -ENOSPC)
+		return -EFAULT;
+	return written < 0 ? written : -EIO;
 }
 
 /* Mixer kcontrols */
@@ -1774,6 +1880,7 @@ static const struct snd_soc_component_driver lga_aoc_component_drv = {
 	.prepare = lga_aoc_pcm_prepare,
 	.trigger = lga_aoc_pcm_trigger,
 	.pointer = lga_aoc_pcm_pointer,
+	.copy = lga_aoc_pcm_copy,
 	.module_get_upon_open = 1,
 };
 
@@ -2075,11 +2182,6 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 	audio->pb.bound_sink = LGA_AOC_SINK_NONE;
 	init_waitqueue_head(&audio->pb.pump_wq);
 	init_waitqueue_head(&audio->pb.idle_wq);
-	audio->pb.scratch = devm_kmalloc(&pdev->dev,
-					 LGA_AOC_AUDIO_PUMP_CHUNK_MAX,
-					 GFP_KERNEL);
-	if (!audio->pb.scratch)
-		return -ENOMEM;
 
 	audio->cap.audio = audio;
 	audio->cap.bound_sink = LGA_AOC_SINK_NONE;
