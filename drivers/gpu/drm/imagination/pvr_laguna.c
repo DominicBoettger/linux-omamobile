@@ -3765,13 +3765,13 @@ static int pvr_laguna_parse_fw_carveout(struct device *dev,
 	return 0;
 }
 
-static unsigned int laguna_demand_khz;
-module_param(laguna_demand_khz, uint, 0444);
-MODULE_PARM_DESC(laguna_demand_khz, "Temporary Full render demand floor in kHz (0 disables)");
-
-static unsigned int laguna_demand_hold_ms = 36;
-module_param(laguna_demand_hold_ms, uint, 0444);
-MODULE_PARM_DESC(laguna_demand_hold_ms, "Hold for the Laguna render demand floor in milliseconds");
+/*
+ * Render demand floor: each combined geometry/partial/full render
+ * submission holds the GPU at its highest software OPP for a little over
+ * two frames at 60 Hz, through a device PM QoS minimum-frequency request.
+ */
+#define PVR_LAGUNA_DEMAND_KHZ		(PVR_LAGUNA_GPU_SOFT_MAX_FREQ_HZ / 1000)
+#define PVR_LAGUNA_DEMAND_HOLD_MS	36
 
 static void pvr_laguna_demand_worker(struct work_struct *work)
 {
@@ -3799,7 +3799,7 @@ static void pvr_laguna_demand_worker(struct work_struct *work)
 	}
 	if (want != laguna->demand_applied) {
 		ret = dev_pm_qos_update_request(&laguna->demand_request,
-						want ? laguna_demand_khz :
+						want ? PVR_LAGUNA_DEMAND_KHZ :
 						PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE);
 		if (ret >= 0) {
 			laguna->demand_applied = want;
@@ -3812,8 +3812,8 @@ out:
 	up_read(&pvr_dev->reset_sem);
 
 	if (changed)
-		drm_dbg(from_pvr_device(pvr_dev), "Laguna demand floor %u kHz\n",
-			want ? laguna_demand_khz : 0);
+		drm_dbg(from_pvr_device(pvr_dev), "Laguna demand floor %lu kHz\n",
+			want ? PVR_LAGUNA_DEMAND_KHZ : 0);
 
 retry:
 	spin_lock(&laguna->demand_lock);
@@ -3843,7 +3843,7 @@ void pvr_laguna_demand_hint(struct pvr_device *pvr_dev)
 		now = ktime_get_ns();
 		if (now >= laguna->demand_deadline)
 			mod_delayed_work(system_freezable_wq, &laguna->demand_work, 0);
-		laguna->demand_deadline = now + (u64)laguna_demand_hold_ms * NSEC_PER_MSEC;
+		laguna->demand_deadline = now + (u64)PVR_LAGUNA_DEMAND_HOLD_MS * NSEC_PER_MSEC;
 	}
 	spin_unlock(&laguna->demand_lock);
 }
@@ -3911,13 +3911,10 @@ static bool pvr_laguna_demand_register(struct pvr_laguna_data *laguna, struct de
 	struct dev_pm_opp *opp;
 	int ret;
 
-	if (!laguna_demand_khz || !IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
+	if (!IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41))
 		return false;
-	if (laguna_demand_khz > PVR_LAGUNA_GPU_SOFT_MAX_FREQ_HZ / 1000 ||
-	    laguna_demand_hold_ms < 8 || laguna_demand_hold_ms > 100)
-		goto disabled;
 
-	opp = dev_pm_opp_find_freq_exact(dev, (unsigned long)laguna_demand_khz * 1000, true);
+	opp = dev_pm_opp_find_freq_exact(dev, PVR_LAGUNA_GPU_SOFT_MAX_FREQ_HZ, true);
 	if (IS_ERR(opp))
 		goto disabled;
 	dev_pm_opp_put(opp);
@@ -3937,8 +3934,8 @@ static bool pvr_laguna_demand_register(struct pvr_laguna_data *laguna, struct de
 	return true;
 
 disabled:
-	dev_warn(dev, "Laguna render demand disabled (floor=%u kHz hold=%u ms)\n",
-		 laguna_demand_khz, laguna_demand_hold_ms);
+	dev_warn(dev, "Laguna render demand disabled (floor=%lu kHz hold=%u ms)\n",
+		 PVR_LAGUNA_DEMAND_KHZ, PVR_LAGUNA_DEMAND_HOLD_MS);
 	return false;
 }
 
