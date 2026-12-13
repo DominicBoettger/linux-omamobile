@@ -2458,9 +2458,16 @@ static void cs35l43_pair_leave(struct cs35l43_private *amp)
 
 	guard(mutex)(&rango_lock);
 	if (rango_amps[side] == amp) {
+		struct cs35l43_private *peer = rango_amps[side ^ 1];
+
+		cs35l43_pair_off(amp, 0);
+		/* A detached preload is stale even when shutdown succeeded. */
 		amp->clock_ready = false;
-		/* Do not mix a fresh probe with the old peer's DSP state. */
-		cs35l43_pair_off(amp, -ESHUTDOWN);
+		amp->protection->ready = false;
+		if (peer) {
+			peer->clock_ready = false;
+			peer->protection->ready = false;
+		}
 		rango_amps[side] = NULL;
 	}
 }
