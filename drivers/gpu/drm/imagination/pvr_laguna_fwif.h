@@ -752,6 +752,27 @@ static_assert(offsetof(struct pvr_laguna_fwif_fwmemcontext, fbc_state_id_mask) =
 static_assert(offsetof(struct pvr_laguna_fwif_fwmemcontext, fw_mem_ctx_flags) == 0x28);
 static_assert(offsetof(struct pvr_laguna_fwif_fwmemcontext, pc_pm_dev_paddr) == 0x38);
 
+/* Suspend state for the single geometry core on Laguna. */
+struct pvr_laguna_fwif_geomctx_state {
+	u64 dce_cmd0;
+	u32 dce_cmd1;
+	u32 dce_write;
+	u64 dce_draw[2];
+	u64 enabled_units_mask;
+	u32 gta_so_prim[4];
+	u16 current_idx;
+} __aligned(8);
+static_assert(sizeof(struct pvr_laguna_fwif_geomctx_state) == 64);
+static_assert(offsetof(struct pvr_laguna_fwif_geomctx_state, current_idx) == 56);
+
+struct pvr_laguna_fwif_fragctx_state {
+	u32 flags;
+	/* One IPP resume register and two pipes per ISP, three ISPs on each of two SPUs. */
+	u64 isp_store[1 + 2 * 3 * 2];
+} __aligned(8);
+static_assert(offsetof(struct pvr_laguna_fwif_fragctx_state, isp_store) == 8);
+static_assert(sizeof(struct pvr_laguna_fwif_fragctx_state) == 112);
+
 /* Volcanic compute context state. */
 struct pvr_laguna_fwif_computectx_state {
 	u32 ctx_state_flags;
@@ -817,6 +838,19 @@ struct pvr_laguna_fwif_fwcommoncontext {
 	u32 unpause_dm;
 	union {
 		struct {
+			s32 oom_count;
+			u8 oom_disabled;
+			u64 dce_state_base;
+			u64 ta_state_base;
+		} geom;
+		struct {
+			s32 partial_render_count;
+			u8 ipp_needs_reset;
+			u8 secure_ipp_needs_reset;
+			u64 ipp_context_addr;
+			u64 secure_ipp_context_addr;
+		} frag;
+		struct {
 			struct pvr_laguna_fwif_cdm_regs_cswitch ctxswitch_regs;
 			u32 wgp_checksum[8];
 		} comp;
@@ -866,6 +900,11 @@ struct pvr_laguna_fwif_fwrendercontext {
 	struct pvr_laguna_fwif_fwcommoncontext geom_context;
 	struct pvr_laguna_fwif_fwcommoncontext frag_context;
 } __aligned(8);
+static_assert(offsetof(struct pvr_laguna_fwif_fwrendercontext,
+		       geom_context.dm_specific.geom.dce_state_base) == PVR_LAGUNA_CTX_OFFSET(232));
+static_assert(offsetof(struct pvr_laguna_fwif_fwrendercontext,
+		       frag_context.dm_specific.frag.ipp_context_addr) ==
+	      PVR_LAGUNA_FWCOMMONCONTEXT_SIZE + PVR_LAGUNA_CTX_OFFSET(232));
 static_assert(sizeof(struct pvr_laguna_fwif_fwrendercontext) ==
 	      2 * PVR_LAGUNA_FWCOMMONCONTEXT_SIZE);
 static_assert(offsetof(struct pvr_laguna_fwif_fwrendercontext, frag_context) ==
