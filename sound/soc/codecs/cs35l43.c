@@ -379,7 +379,7 @@ static int cs35l43_apply_cap(struct cs35l43_private *cs35l43)
 }
 
 /* The amplifier may power up only on DSP TX5 and within the ceiling */
-static bool cs35l43_within_cap(struct cs35l43_private *cs35l43)
+static bool cs35l43_within_cap(struct cs35l43_private *cs35l43, unsigned int index)
 {
 	unsigned int gain, src;
 	int pcm;
@@ -395,8 +395,8 @@ static bool cs35l43_within_cap(struct cs35l43_private *cs35l43)
 	if (gain > cs35l43_cap_gain() || pcm > (int)cs35l43_cap_pcm() ||
 	    src != CS35L43_INPUT_DSP_TX5) {
 		dev_err(cs35l43->dev,
-			"digital route gain=%u max=%u pcm=%d max=%d source=%#x expected=%#x\n",
-			gain, cs35l43_cap_gain(), pcm, (int)cs35l43_cap_pcm(),
+			"digital route[%u] gain=%u max=%u pcm=%d max=%d source=%#x expected=%#x\n",
+			index, gain, cs35l43_cap_gain(), pcm, (int)cs35l43_cap_pcm(),
 			src, CS35L43_INPUT_DSP_TX5);
 		return false;
 	}
@@ -1159,8 +1159,21 @@ static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 	    !peer->protection->reported &&
 	    ((amp->protection->active_count && amp->protection->active_state[0] != 2) ||
 	     (peer->protection->active_count && peer->protection->active_state[0] != 2)) &&
-	    !amp->protection->playing && !peer->protection->playing)
-		dev_info(amp->dev, "digital abort verified both off GLOBAL=0 AMP=0\n");
+	    !amp->protection->playing && !peer->protection->playing) {
+		/* Fresh, uncached checks on both sides, including an idle peer. */
+		for (int i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+			struct regmap *map = rango_amps[i]->regmap;
+
+			err = prot_expect(map, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0);
+			ret = ret ?: err;
+			err = prot_expect(map, CS35L43_IRQ1_EINT_3, 0x400c1, 0);
+			ret = ret ?: err;
+		}
+		if (!ret)
+			dev_info(amp->dev, "digital abort verified both off GLOBAL=0 AMP=0\n");
+		else
+			dev_err(amp->dev, "digital abort latch check failed: %d\n", ret);
+	}
 	prot_report(amp->protection);
 	if (peer)
 		prot_report(peer->protection);

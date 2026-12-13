@@ -43,7 +43,8 @@ struct cs35l43_protection {
 	u64 zero_deadline;
 	u32 play_state;
 	u32 status_state;
-	u32 active_state[5];
+	u32 active_state[5], active_last;
+	unsigned int route_count;
 	u32 route_reg, route_mask, route_expected, route_actual;
 	int route_rc, active_rc;
 	bool status_sampled;
@@ -733,7 +734,9 @@ static int prot_audio_sample(struct cs35l43_protection *p)
 		return ret;
 	}
 	if (p->active_count < ARRAY_SIZE(p->active_state))
-		p->active_state[p->active_count++] = state;
+		p->active_state[p->active_count] = state;
+	p->active_count++;
+	p->active_last = state;
 	return state == 2 ? 0 : -EIO;
 }
 
@@ -751,18 +754,22 @@ static void prot_report(struct cs35l43_protection *p)
 		dev_info(p->dsp.dev, "digital sample status AUDIO_STATE=%u expected=2\n",
 			 p->status_state);
 	if (p->active_rc)
-		dev_err(p->dsp.dev, "digital active AUDIO_STATE read failed: %d\n",
-			p->active_rc);
+		dev_err(p->dsp.dev, "digital active[%u] AUDIO_STATE read failed: %d\n",
+			p->active_count, p->active_rc);
 	if (p->route_rc)
-		dev_err(p->dsp.dev, "digital route reg=%#x read failed: %d\n",
-			p->route_reg, p->route_rc);
+		dev_err(p->dsp.dev, "digital route[%u] reg=%#x read failed: %d\n",
+			p->route_count - 1, p->route_reg, p->route_rc);
 	else if (p->route_reg)
 		dev_err(p->dsp.dev,
-			"digital route reg=%#x mask=%#x expected=%#x actual=%#x\n",
-			p->route_reg, p->route_mask, p->route_expected, p->route_actual);
-	for (i = 0; i < p->active_count; i++)
+			"digital route[%u] reg=%#x mask=%#x expected=%#x actual=%#x\n",
+			p->route_count - 1, p->route_reg, p->route_mask,
+			p->route_expected, p->route_actual);
+	for (i = 0; i < p->active_count && i < ARRAY_SIZE(p->active_state); i++)
 		dev_info(p->dsp.dev, "digital sample active[%u] AUDIO_STATE=%u expected=2\n",
 			 i, p->active_state[i]);
+	if (p->active_count > ARRAY_SIZE(p->active_state) && p->active_last != 2)
+		dev_info(p->dsp.dev, "digital sample active[%u] AUDIO_STATE=%u expected=2\n",
+			 p->active_count - 1, p->active_last);
 }
 
 static int prot_active(struct cs35l43_protection *p)
@@ -782,6 +789,7 @@ static int prot_active(struct cs35l43_protection *p)
 static int prot_route(struct cs35l43_private *amp)
 {
 	static const u32 inputs[] = { 8, 8, 0x29, 0x19, 0x18, 0x28 };
+	unsigned int index = amp->protection->route_count++;
 	int i, ret;
 
 	for (i = 0; i < ARRAY_SIZE(inputs); i++) {
@@ -790,7 +798,7 @@ static int prot_route(struct cs35l43_private *amp)
 		if (ret)
 			return ret;
 	}
-	if (!cs35l43_within_cap(amp))
+	if (!cs35l43_within_cap(amp, index))
 		return -EIO;
 
 	return prot_route_check(amp, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_MASK,
