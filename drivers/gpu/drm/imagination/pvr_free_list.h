@@ -51,6 +51,12 @@ struct pvr_free_list {
 	/** @pvr_dev: Pointer to device that owns this object. */
 	struct pvr_device *pvr_dev;
 
+	/** @owner: Creator's thread group for Laguna firmware reconstruction. */
+	struct pid *owner;
+
+	/** @worker_node: Reference held by the Laguna freelist worker until after reset_sem. */
+	struct list_head worker_node;
+
 	/** @obj: GEM object representing the free list. */
 	struct pvr_gem_object *obj;
 
@@ -202,6 +208,13 @@ void pvr_free_list_grow_for_fw(struct pvr_free_list *free_list,
 			       struct rogue_fwif_freelist_gs_data *resp);
 void pvr_free_list_process_grow_req(struct pvr_device *pvr_dev,
 				    struct rogue_fwif_fwccb_cmd_freelist_gs_data *req);
+
+struct pvr_laguna_fwif_fwccb_fl_reconstruct;
+struct pvr_laguna_kccb_cmd_fl_reconstruct;
+void pvr_free_list_laguna_reconstruct(struct pvr_device *dev,
+				      const struct pvr_laguna_fwif_fwccb_fl_reconstruct *req,
+				      struct pvr_laguna_kccb_cmd_fl_reconstruct *reply,
+				      struct list_head *worker_refs);
 
 void
 pvr_free_list_process_reconstruct_req(struct pvr_device *pvr_dev,
