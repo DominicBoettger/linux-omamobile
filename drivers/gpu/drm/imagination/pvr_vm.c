@@ -17,6 +17,8 @@
 #include <drm/drm_gpuvm.h>
 #include <drm/drm_print.h>
 
+#include <kunit/visibility.h>
+
 #include <linux/bug.h>
 #include <linux/container_of.h>
 #include <linux/err.h>
@@ -1440,6 +1442,7 @@ pvr_find_heap_containing(struct pvr_device *pvr_dev, u64 start, u64 size)
 
 	return NULL;
 }
+EXPORT_SYMBOL_IF_KUNIT(pvr_find_heap_containing);
 
 /**
  * pvr_vm_find_gem_object() - Look up a buffer object from a given

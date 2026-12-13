@@ -2,6 +2,9 @@
 /* Copyright (c) 2025 Imagination Technologies Ltd. */
 
 #include "pvr_device.h"
+#include "pvr_laguna.h"
+#include "pvr_rogue_heap_config.h"
+#include "pvr_vm.h"
 
 #include <linux/errno.h>
 #include <linux/stddef.h>
@@ -56,8 +59,54 @@ static void decode_gpuid_string(struct kunit *test)
 #undef GPUID_TEST_CASE
 }
 
+static void heap_range_limits(struct kunit *test)
+{
+	struct pvr_device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	const u64 start = ROGUE_GENERAL_HEAP_BASE;
+	const u64 size = ROGUE_GENERAL_HEAP_SIZE;
+
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	KUNIT_EXPECT_NOT_NULL(test, pvr_find_heap_containing(dev, start, size));
+	KUNIT_EXPECT_NULL(test, pvr_find_heap_containing(dev, start, 0));
+	KUNIT_EXPECT_NULL(test, pvr_find_heap_containing(dev, start + 1, size));
+	KUNIT_EXPECT_NULL(test, pvr_find_heap_containing(dev, start, U64_MAX));
+
+	KUNIT_EXPECT_NULL(test, pvr_find_heap_containing(dev, ROGUE_RGNHDR_HEAP_BASE, 1));
+	dev->quirks.has_brn63142 = true;
+	KUNIT_EXPECT_NOT_NULL(test, pvr_find_heap_containing(dev, ROGUE_RGNHDR_HEAP_BASE, 1));
+}
+
+static void laguna_heap_ranges(struct kunit *test)
+{
+	struct pvr_device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	const u64 texture = PVR_LAGUNA_TEXTURE_STATE_BASE;
+	const u64 pds = PVR_LAGUNA_PDS_INDIRECT_BASE;
+	const u64 dce = 0xeb00000000ULL;
+
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	KUNIT_EXPECT_NULL(test, pvr_find_heap_containing(dev, pds, SZ_16M));
+	KUNIT_EXPECT_NULL(test, pvr_find_heap_containing(dev, dce, SZ_4G));
+	KUNIT_EXPECT_NULL(test, pvr_find_heap_containing(dev, texture + SZ_64K, 1));
+
+	dev->laguna = kunit_kzalloc(test, sizeof(*dev->laguna), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev->laguna);
+	KUNIT_EXPECT_NOT_NULL(test, pvr_find_heap_containing(dev, pds, SZ_16M));
+	KUNIT_EXPECT_NULL(test, pvr_find_heap_containing(dev, pds, SZ_16M + 1));
+	KUNIT_EXPECT_NOT_NULL(test, pvr_find_heap_containing(dev, dce, SZ_4G));
+	KUNIT_EXPECT_NULL(test, pvr_find_heap_containing(dev, dce, SZ_4G + 1));
+
+	/* The first 64 KiB of the texture heap are reserved. */
+	KUNIT_EXPECT_NULL(test, pvr_find_heap_containing(dev, texture, SZ_64K));
+	KUNIT_EXPECT_NULL(test, pvr_find_heap_containing(dev, texture + SZ_64K - 1, 2));
+	KUNIT_EXPECT_NOT_NULL(test, pvr_find_heap_containing(dev, texture + SZ_64K,
+							     SZ_4G - SZ_64K));
+	KUNIT_EXPECT_NULL(test, pvr_find_heap_containing(dev, texture + SZ_4G - 1, 2));
+}
+
 static struct kunit_case pvr_tests_cases[] = {
 	KUNIT_CASE(decode_gpuid_string),
+	KUNIT_CASE(heap_range_limits),
+	KUNIT_CASE(laguna_heap_ranges),
 	{},
 };
 
