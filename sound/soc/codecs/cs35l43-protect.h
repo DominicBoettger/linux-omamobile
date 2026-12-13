@@ -36,7 +36,22 @@ static const struct cs35l43_image cs35l43_media[] = {
 	  "579f477fa8c3f652d0071f5249e2f6693859b955c2f70eed2dbd7d650e1172ae" },
 };
 
+/* Pinned CP4A algorithm 0x5f212, using its unpacked XM24 view. */
+struct prot_window {
+	u64 begin, end;
+	u32 clock, state, last;
+	int rc;
+};
+
+struct prot_trace {
+	struct prot_window pre, mailbox, active;
+	u64 begin, play, sent, enable_begin, enable_end, delta, verified;
+	u32 ref, sts, before, after;
+	int rc;
+};
+
 struct cs35l43_protection {
+	struct prot_trace trace;
 	struct cs_dsp dsp;
 	struct spi_device *spi;
 	struct delayed_work monitor;
@@ -723,12 +738,51 @@ static int prot_route_check(struct cs35l43_private *amp, u32 reg, u32 mask, u32 
  * verification and prot_live(). Subsequent checks include the pair
  * validation and monitor. Do not retry a transient or print before PAUSE.
  */
+static int prot_window_read(struct cs35l43_protection *p, struct prot_window *w)
+{
+	__be32 raw[3];
+
+	/* One uncached transfer, not a firmware latch. No intervening XM. */
+	w->begin = ktime_get_boottime_ns();
+	w->rc = regmap_raw_read(p->dsp.regmap, 0x02801058, raw, sizeof(raw));
+	w->end = ktime_get_boottime_ns();
+	if (w->rc)
+		return w->rc;
+
+	w->clock = be32_to_cpu(raw[0]);
+	w->state = be32_to_cpu(raw[1]);
+	w->last = be32_to_cpu(raw[2]);
+	if ((w->clock | w->state | w->last) & 0xff000000)
+		w->rc = -EIO;
+	return w->rc;
+}
+
+static int prot_before_play(struct cs35l43_private *amp)
+{
+	struct cs35l43_protection *p = amp->protection;
+	struct prot_trace *t = &p->trace;
+
+	t->begin = ktime_get_boottime_ns();
+	t->rc = regmap_read_bypassed(amp->regmap, CS35L43_REFCLK_INPUT, &t->ref) ?:
+		regmap_read_bypassed(amp->regmap, CS35L43_IRQ1_STS_2, &t->sts) ?:
+		regmap_read(p->dsp.regmap, 0x02801030, &t->before) ?:
+		prot_window_read(p, &t->pre);
+	if (t->before & 0xff000000)
+		t->rc = t->rc ?: -EIO;
+	return t->rc;
+}
+
 static int prot_audio_sample(struct cs35l43_protection *p)
 {
 	u32 state;
 	int ret;
 
-	ret = regmap_read_bypassed(p->dsp.regmap, 0x280105c, &state);
+	if (!p->active_count) {
+		ret = prot_window_read(p, &p->trace.active);
+		state = p->trace.active.state;
+	} else {
+		ret = regmap_read_bypassed(p->dsp.regmap, 0x280105c, &state);
+	}
 	if (ret) {
 		p->active_rc = ret;
 		return ret;
@@ -740,13 +794,50 @@ static int prot_audio_sample(struct cs35l43_protection *p)
 	return state == 2 ? 0 : -EIO;
 }
 
+static void prot_print_window(struct cs35l43_protection *p, const char *phase,
+			      const struct prot_window *w)
+{
+	if (!w->end)
+		return;
+	if (w->rc) {
+		dev_err(p->dsp.dev, "digital window %s failed: %d\n", phase, w->rc);
+		return;
+	}
+	dev_info(p->dsp.dev,
+		 "digital window %s ns=%llu-%llu CLOCK_OK=%06x AUDIO_STATE=%u LAST_CMD=%06x\n",
+		 phase, w->begin, w->end, w->clock, w->state, w->last);
+}
+
+static void prot_print_trace(struct cs35l43_protection *p)
+{
+	const struct prot_trace *t = &p->trace;
+
+	if (!t->begin)
+		return;
+	if (t->rc)
+		dev_err(p->dsp.dev, "digital snapshot failed: %d\n", t->rc);
+	else
+		dev_info(p->dsp.dev,
+			 "digital pre ns=%llu REF=%08x STS2=%08x AUDIO_EN_STATUS=%06x\n",
+			 t->begin, t->ref, t->sts, t->before);
+	prot_print_window(p, "pre", &t->pre);
+	prot_print_window(p, "mailbox", &t->mailbox);
+	if (!t->rc && t->enable_end)
+		dev_info(p->dsp.dev,
+			 "digital times PLAY=%llu-%llu EN=%llu-%llu AUDIO_EN_STATUS=%06x DELTA=%llu-%llu\n",
+			 t->play, t->sent, t->enable_begin, t->enable_end, t->after,
+			 t->delta, t->verified);
+	prot_print_window(p, "active", &t->active);
+}
+
 static void prot_report(struct cs35l43_protection *p)
 {
 	unsigned int i;
 
-	if (p->reported || (!p->play_sampled && !p->route_reg))
+	if (p->reported || (!p->trace.begin && !p->route_reg))
 		return;
 	p->reported = true;
+	prot_print_trace(p);
 	if (p->play_sampled)
 		dev_info(p->dsp.dev, "digital sample mailbox AUDIO_STATE=%u allowed=0xc6\n",
 			 p->play_state);
@@ -812,6 +903,7 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 {
 	struct cs35l43_protection *p = amp->protection;
 	struct regmap *map = p->dsp.regmap;
+	struct prot_trace *t = &p->trace;
 	const char *phase = "precondition";
 	u32 state, allowed = play ? 0xc6 : 0x45;
 	int ret;
@@ -827,6 +919,10 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 			ret = prot_expect(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0);
 		if (ret)
 			goto fail;
+		phase = "pre-PLAY snapshot";
+		ret = prot_before_play(amp);
+		if (ret)
+			goto fail;
 		/* Even a failed PLAY may have reached the device. */
 		p->zero_deadline = ktime_get_boottime_ns() + 5ULL * NSEC_PER_SEC;
 		p->playing = true;
@@ -836,13 +932,22 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 			return 0;
 	}
 	phase = "mailbox";
+	if (play)
+		t->play = ktime_get_boottime_ns();
 	ret = regmap_write(map, CS35L43_DSP_VIRTUAL1_MBOX_1,
 			   play ? CS35L43_MBOX_CMD_AUDIO_PLAY : CS35L43_MBOX_CMD_AUDIO_PAUSE);
+	if (play)
+		t->sent = ktime_get_boottime_ns();
 	if (ret)
 		goto fail;
 	usleep_range(2000, 2200);
 	phase = "audio state";
-	ret = regmap_read(map, 0x280105c, &state);
+	if (play) {
+		ret = prot_window_read(p, &t->mailbox);
+		state = t->mailbox.state;
+	} else {
+		ret = regmap_read(map, 0x280105c, &state);
+	}
 	if (ret)
 		goto fail;
 	if (play) {
@@ -872,12 +977,24 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 
 	/* A single fixed media profile per side, reset on each preload. */
 	if (!p->applied) {
+		/* Never span the unrelated words between EN and CLOCK_OK. */
+		phase = "pre-delta enable";
+		t->enable_begin = ktime_get_boottime_ns();
+		t->rc = regmap_read(map, 0x02801030, &t->after);
+		t->enable_end = ktime_get_boottime_ns();
+		if (t->after & 0xff000000)
+			t->rc = t->rc ?: -EIO;
+		ret = t->rc;
+		if (ret)
+			goto fail;
 		phase = "media delta";
+		t->delta = ktime_get_boottime_ns();
 		ret = prot_coeff(&p->dsp, p->delta, true, PROT_WRITE);
 		if (!ret)
 			ret = prot_coeff(&p->dsp, p->delta, true, PROT_VERIFY);
 		if (ret)
 			goto fail;
+		t->verified = ktime_get_boottime_ns();
 		p->applied = true;
 	}
 	phase = "post-delta active";
