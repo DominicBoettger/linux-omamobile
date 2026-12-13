@@ -2406,6 +2406,7 @@ static int cs_dsp_load_coeff(struct cs_dsp *dsp, const struct firmware *firmware
 				cs_dsp_err(dsp,
 					   "%s.%d: Failed to write to %x in %s: %d\n",
 					   file, blocks, reg, region_name, ret);
+				goto out_fw;
 			}
 		}
 
