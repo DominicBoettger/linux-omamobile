@@ -16,6 +16,8 @@
 #define   DC9X00_FE0_INTR_SW_RST_DONE		BIT(17)
 #define DC9X00_FE0_SW_RESET			0x000100
 #define   DC9X00_FE0_SW_RESET_RESET		BIT(0)
+#define DC9X00_FE_QOS(n)			(0x000104 + (n) * 0x40000)
+#define   DC9X00_FE_QOS_RAISED			0x03030303
 
 /* FE0 Layer 0 / Layer 1 (stride 0x4000) */
 #define DC9X00_LAYER_CONFIG(id)			(0x018000 + (id) * 0x4000)
