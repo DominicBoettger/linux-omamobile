@@ -105,6 +105,54 @@ struct dc9x00_pipe {
 	bool underrun_enabled;
 };
 
+/**
+ * struct dc9x00_variant - integration parameters of one DC9x00 variant
+ * @customer: value of the customer ID register
+ * @bw_peak_pct: margin of the peak read bandwidth over the frame rate
+ * @bw_rt_pct: margin of the real-time read bandwidth over the frame rate
+ * @bw_rt_min_mbps: lowest real-time read bandwidth an output votes
+ * @fe_qos_threshold_mbps: real-time bandwidth above which the fetch
+ *	engines raise their QoS level, 0 if they never do
+ * @sys_counter_pct: share of a line period the command mode system
+ *	counter covers
+ * @sys_delay_us: command mode system delay
+ */
+struct dc9x00_variant {
+	u32 customer;
+	u8 bw_peak_pct;
+	u8 bw_rt_pct;
+	u16 bw_rt_min_mbps;
+	u16 fe_qos_threshold_mbps;
+	u8 sys_counter_pct;
+	u16 sys_delay_us;
+};
+
+#define DC9X00_LAGUNA_CHIP_ID		0x9400
+#define DC9X00_LAGUNA_PRODUCT_ID	0x02094000
+
+/* The revision does not select the integration parameters. */
+static const struct dc9x00_variant dc9x00_variants[] = {
+	{
+		.customer = 0x316,
+		.fe_qos_threshold_mbps = 5401,
+		.sys_counter_pct = 90,
+		.sys_delay_us = 200,
+	}, {
+		.customer = 0x32a,
+		.bw_peak_pct = 22,
+		.fe_qos_threshold_mbps = 5401,
+		.sys_counter_pct = 90,
+		.sys_delay_us = 200,
+	}, {
+		.customer = 0x20000005,
+		.bw_peak_pct = 22,
+		.bw_rt_pct = 15,
+		.bw_rt_min_mbps = 4263,
+		.sys_counter_pct = 80,
+		.sys_delay_us = 0,
+	},
+};
+
 enum {
 	DC9X00_QOS_FABHBW = 0,
 	DC9X00_QOS_MEMSS,
@@ -118,6 +166,8 @@ struct dc9x00_drm {
 	void __iomem *base;
 	void __iomem *gpcsr;
 	struct dev_pm_domain_list *pd_list;
+	/* NULL if the controller is not a known variant. */
+	const struct dc9x00_variant *variant;
 	struct dc9x00_pipe pipes[DC9X00_MAX_PIPES];
 	unsigned int num_pipes;
 	struct dentry *debug_dir;
@@ -722,6 +772,8 @@ static void dc9x00_program_te_counters(struct dc9x00_pipe *pipe,
 {
 	struct dc9x00_drm *priv = pipe->priv;
 	u32 te_fps, te_usec, sys_us, active_us, line_cycles, sys_cycles;
+	u32 sys_pct = priv->variant ? priv->variant->sys_counter_pct : 90;
+	u32 sys_delay_us = priv->variant ? priv->variant->sys_delay_us : 200;
 	u32 h = mode->vdisplay;
 	u8 id = pipe->id;
 
@@ -733,10 +785,10 @@ static void dc9x00_program_te_counters(struct dc9x00_pipe *pipe,
 	       priv->base + DC9X00_SH_OUTPUT_SCANOUT_COUNTER(id));
 	writel(0, priv->base + DC9X00_OUTPUT_SCANOUT_DELAY_COUNTER(id));
 
-	sys_cycles = mult_frac(sys_us, 100 * 90, 100 * max_t(u32, 1, h));
+	sys_cycles = mult_frac(sys_us, 100 * sys_pct, 100 * max_t(u32, 1, h));
 	writel((sys_cycles & 0xffff) | ((h & 0xffff) << 16),
 	       priv->base + DC9X00_SH_OUTPUT_SYSTEM_COUNTER(id));
-	writel(200 * 100, priv->base + DC9X00_OUTPUT_SYS_DELAY_COUNTER(id));
+	writel(sys_delay_us * 100, priv->base + DC9X00_OUTPUT_SYS_DELAY_COUNTER(id));
 }
 
 /* Both before panel prepare and after a BE reset, release isolation
@@ -791,10 +843,7 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 	/* Keep one reference per running pipe after the commit reference drops. */
 	pm_runtime_get_noresume(priv->dev);
 
-	dev_info(priv->dev, "DC9x00 pipe%u ID=%#x Rev=%#x Prod=%#x (%ux%u)\n",
-		 id, readl(priv->base + DC9X00_CHIP_ID),
-		 readl(priv->base + DC9X00_CHIP_REV),
-		 readl(priv->base + DC9X00_PRODUCT_ID), w, h);
+	dev_dbg(priv->dev, "pipe%u enable %ux%u\n", id, w, h);
 
 	if (!priv->active_mask)
 		dc9x00_reset_outputs(priv);
@@ -1613,6 +1662,47 @@ static int dc9x00_init_pipe(struct dc9x00_drm *priv, unsigned int idx)
 	return 0;
 }
 
+/*
+ * The integration parameters of a DC9x00 depend on the variant, which the
+ * chip, product and customer ID registers identify. Read them once while
+ * the controller is powered.
+ */
+static int dc9x00_identify(struct dc9x00_drm *priv)
+{
+	u32 chip, rev, product, customer;
+	unsigned int i;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(priv->dev);
+	if (ret < 0)
+		return ret;
+
+	chip = readl(priv->base + DC9X00_CHIP_ID);
+	rev = readl(priv->base + DC9X00_CHIP_REV);
+	product = readl(priv->base + DC9X00_PRODUCT_ID);
+	customer = readl(priv->base + DC9X00_CHIP_CUSTOMER);
+	pm_runtime_put(priv->dev);
+
+	if (chip == DC9X00_LAGUNA_CHIP_ID && product == DC9X00_LAGUNA_PRODUCT_ID) {
+		for (i = 0; i < ARRAY_SIZE(dc9x00_variants); i++) {
+			if (dc9x00_variants[i].customer == customer) {
+				priv->variant = &dc9x00_variants[i];
+				break;
+			}
+		}
+	}
+
+	if (priv->variant)
+		dev_info(priv->dev,
+			 "DC9x00 ID %#x rev %#x product %#x customer %#x\n",
+			 chip, rev, product, customer);
+	else
+		dev_err(priv->dev,
+			"unknown DC9x00 ID %#x rev %#x product %#x customer %#x, bandwidth and clock votes disabled\n",
+			chip, rev, product, customer);
+	return 0;
+}
+
 static int dc9x00_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1690,6 +1780,10 @@ static int dc9x00_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to attach DPU power domains\n");
 
 	pm_runtime_enable(dev);
+
+	ret = dc9x00_identify(priv);
+	if (ret)
+		goto err_pm;
 
 	ret = dc9x00_setup_irqs(pdev, priv);
 	if (ret)
