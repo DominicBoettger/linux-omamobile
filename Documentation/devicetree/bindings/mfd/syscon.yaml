@@ -66,6 +66,9 @@ properties:
               - fsl,ls1088a-reset
               - fsl,vf610-anatop
               - fsl,vf610-mscm-cpucfg
+              - google,aoc-mba-global
+              - google,cpm-mba-global
+              - google,gsa-mba-global
               - hisilicon,dsa-subctrl
               - hisilicon,hi6220-sramctrl
               - hisilicon,hip04-ppe
