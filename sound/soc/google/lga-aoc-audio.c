@@ -612,6 +612,10 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 	ssize_t ret;
 	int i;
 	u8 seq;
+	bool off = !is_input && cmd_id == LGA_AOC_CMD_OUT_SOURCE &&
+		   cmd_len == sizeof(struct lga_aoc_cmd_out_source) &&
+		   !((struct lga_aoc_cmd_out_source *)cmd_buf)->on;
+	bool clean, exact_tx;
 
 	if (!lga_aoc_is_online(audio->aoc_dev))
 		return -ENODEV;
@@ -648,6 +652,7 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 				 (int)min_t(ssize_t, ret, 32), rx_buf);
 	}
 
+	clean = !i && ret == -EAGAIN;
 	seq = atomic_inc_return(&audio->cmd_seq) & 0xff;
 	if (!seq)
 		seq = atomic_inc_return(&audio->cmd_seq) & 0xff;
@@ -671,6 +676,7 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		goto out_unlock;
 	}
 
+	exact_tx = ret == cmd_len;
 	deadline = jiffies + msecs_to_jiffies(LGA_AOC_AUDIO_CMD_TIMEOUT_MS);
 	for (;;) {
 		struct lga_aoc_audio_hdr *rhdr;
@@ -689,7 +695,7 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 					       rx_buf, LGA_AOC_AUDIO_RSP_MAX,
 					       rem);
 		if (ret < 0) {
-			if (ret != -EINTR)
+			if (off || ret != -EINTR)
 				dev_warn(audio->dev,
 					 "cmd rx [%s] id=%u failed: %zd\n",
 					 ctrl->name, cmd_id, ret);
@@ -707,6 +713,7 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		}
 
 		if (ret < (ssize_t)sizeof(*rhdr)) {
+			clean = false;
 			if (debug_cmd)
 				dev_info(audio->dev,
 					 "cmd rx [%s] req_id=%u short len=%zd: %*ph\n",
@@ -743,6 +750,18 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		if (rsp_buf && rsp_len)
 			memcpy(rsp_buf, rx_buf,
 			       min_t(size_t, ret, rsp_len));
+
+		/*
+		 * Never infer SOURCE-off from a balanced queue. Record only
+		 * metadata from this transaction before releasing the lock.
+		 * Preserve the existing transport semantics for forwarded IDs.
+		 */
+		if (off)
+			dev_info(audio->dev,
+				 "digital SOURCE off ep=%u clean=%u tx=%u seq=%u rx_id=%u rx_seq=%u reply=%d rx_type=%u rx_len=%zd hdr_len=%u\n",
+				 ((struct lga_aoc_cmd_out_source *)cmd_buf)->source,
+				 clean, exact_tx, seq, rx_id, rhdr->cntr, reply,
+				 rhdr->type, ret, le16_to_cpu(rhdr->len));
 
 		ret = reply < 0 ? -EREMOTEIO : 0;
 		goto out_unlock;
@@ -873,11 +892,15 @@ static int lga_aoc_playback_teardown(struct lga_aoc_stream *st)
 			.mode = LGA_AOC_SINK_MODE_IDLE,
 			.timestamping = 0,
 		};
+		int idle;
 
-		lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_BIND2,
-				  &bind_cmd, sizeof(bind_cmd), NULL, 0);
-		lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SINK2,
-				  &sink_cmd, sizeof(sink_cmd), NULL, 0);
+		ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_BIND2,
+					&bind_cmd, sizeof(bind_cmd), NULL, 0);
+		idle = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SINK2,
+					 &sink_cmd, sizeof(sink_cmd), NULL, 0);
+		dev_info(audio->dev, "digital teardown ep=%u sink=%u unbind=%d idle=%d\n",
+			 st->ep_idx, sink, ret, idle);
+		return ret ?: idle;
 	}
 	return 0;
 }
