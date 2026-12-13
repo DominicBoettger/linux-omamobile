@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * cs35l43-tone.c -- one-shot watch for the single Rango test tone
+ * cs35l43-tone.c -- watch for the Rango test tone window
  *
  * The reset cutoff (cs35l43-cutoff.c) bounds the whole powered trial with
  * one absolute deadline. This watch adds the shorter obligations of the
@@ -25,9 +25,12 @@
  * therefore recognized within 100 us plus timer latency. This bounds
  * detection, not the physical reset edge.
  *
- * The watch is one-shot per module load and runs only while the cutoff is
- * armed: it starts right after a successful arm, before the first PUP, and
- * cs35l43_tone_close() stops it before the cutoff may be disarmed.
+ * The watch runs once per window and only while the cutoff is armed: it
+ * starts right after a successful arm, before the first PUP, and
+ * cs35l43_tone_close() stops it before the cutoff may be disarmed. The
+ * card's next run, once every stream of the last one is closed and its
+ * pump joined, makes it ready for the next window; a trip never resets,
+ * the cutoff has latched.
  */
 
 #include <linux/atomic.h>
@@ -96,6 +99,8 @@ static struct {
 	s64 lower, upper;
 	/* Microphone delivery. */
 	u64 captured, pdm_begin;
+	/* The card ends the capture at this BOOTTIME; 0 while none runs. */
+	u64 capture_end;
 } tone;
 
 static void tone_trip(const char *reason)
@@ -285,9 +290,15 @@ static int tone_pdm(u64 before, u64 frames)
 	return 0;
 }
 
-/* A new stream before the watch runs restarts the accounting. */
+/* A new card run restarts the accounting. */
 static void tone_reset(void)
 {
+	tone.done = false;
+	tone.phase = TONE_ARMED;
+	tone.arm = tone.t0 = tone.pair_due = 0;
+	tone.base = tone.marker = tone.tail = tone.off_due = tone.off = 0;
+	tone.lower = tone.upper = 0;
+	tone.pending_index = 0;
 	tone.rd = tone.read_begin = tone.read_at = tone.advanced = 0;
 	tone.wr = tone.wrote = 0;
 	tone.pending = tone.pending_tone = false;
@@ -316,6 +327,27 @@ int cs35l43_tone_event(enum cs35l43_tone_event event, u64 before, u64 frames)
 
 	raw_spin_lock_irqsave(&tone.lock, flags);
 	now = ktime_get_boottime_ns();
+	/*
+	 * Only a new run restarts the accounting: after a stop the capture
+	 * pump may still deliver until its stream is closed and joined.
+	 */
+	if (event == CS35L43_TONE_BEGIN) {
+		if (tone.live) {
+			ret = tone_fail();
+		} else {
+			if (!atomic_read(&tone.trip))
+				tone_reset();
+			tone.capture_end = 0;
+			ret = 0;
+		}
+		goto out;
+	}
+	if (event == CS35L43_TONE_CAPTURE) {
+		tone.capture_end = frames;
+		/* A capture ending inside an open window fails it. */
+		ret = !frames && tone.live && !tone.off ? tone_fail() : 0;
+		goto out;
+	}
 	/* A granted tone period is checked even after the watch ended. */
 	if (event == CS35L43_TONE_WRITE && frames) {
 		ret = tone_write_tone(now, frames);
@@ -353,7 +385,6 @@ int cs35l43_tone_event(enum cs35l43_tone_event event, u64 before, u64 frames)
 	case CS35L43_TONE_CLOSE:
 		/* A stream stop while the tone is pending ends it as a failure. */
 		if (!tone.live) {
-			tone_reset();
 			ret = 0;
 			goto out;
 		}
@@ -382,28 +413,35 @@ out:
 }
 EXPORT_SYMBOL_GPL(cs35l43_tone_event);
 
-/* Fresh microphone, EP1 read and EP1 write progress, nothing pending. */
-static bool tone_ready_locked(u64 now)
+/*
+ * Fresh microphone, EP1 read and EP1 write progress, nothing pending, and
+ * the capture runs past the latest end of a window starting at @start.
+ */
+static bool tone_ready_locked(u64 now, u64 start)
 {
 	return !tone.live && !tone.done && !tone.broken && !tone.pending &&
+	       !atomic_read(&tone.trip) &&
+	       tone.capture_end > max(start, now) + TONE_FINAL_NS &&
 	       tone.pdm_begin && now < tone.pdm_begin + TONE_PDM_NS &&
 	       tone.advanced && now < tone.advanced + TONE_EP1_NS &&
 	       tone.wrote && now < tone.wrote + TONE_EP1_NS;
 }
 
 /**
- * cs35l43_tone_ready() - whether the watch could start now
+ * cs35l43_tone_ready() - whether a window could start at @start
+ * @start: the latest BOOTTIME the window's cutoff would be armed
  *
- * Checked before the cutoff is armed, so that a missing card stream
- * refuses the trial instead of latching the reset line.
+ * Checked at the arm and again right before the cutoff is armed, so that
+ * a missing card stream or an ending capture refuses the window instead
+ * of latching the reset line.
  */
-int cs35l43_tone_ready(void)
+int cs35l43_tone_ready(u64 start)
 {
 	unsigned long flags;
 	bool ready;
 
 	raw_spin_lock_irqsave(&tone.lock, flags);
-	ready = tone_ready_locked(ktime_get_boottime_ns());
+	ready = tone_ready_locked(ktime_get_boottime_ns(), start);
 	raw_spin_unlock_irqrestore(&tone.lock, flags);
 	return ready ? 0 : -EAGAIN;
 }
@@ -422,7 +460,7 @@ int cs35l43_tone_start(u64 arm, atomic64_t *generation)
 	int ret = 0;
 
 	raw_spin_lock_irqsave(&tone.lock, flags);
-	if (!tone_ready_locked(ktime_get_boottime_ns())) {
+	if (!tone_ready_locked(ktime_get_boottime_ns(), arm)) {
 		ret = -EBUSY;
 		goto out;
 	}

@@ -130,6 +130,8 @@ struct cs35l43_private {
 	struct delayed_work clock_work;
 	bool amp_requested;
 	bool clock_ready;
+	/* BOOTTIME when the delayed clock work of this stream is due. */
+	u64 clock_due;
 	bool amp_powered;
 	struct cs35l43_protection *protection;
 	struct mutex hb_lock;
@@ -145,6 +147,8 @@ struct cs35l43_private {
 int cs35l43_probe(struct cs35l43_private *cs35l43,
 				struct cs35l43_platform_data *pdata);
 extern struct device_attribute dev_attr_protection;
+extern struct device_attribute dev_attr_window;
+void cs35l43_window_init(void);
 void cs35l43_shutdown(struct cs35l43_private *amp);
 int cs35l43_remove(struct cs35l43_private *cs35l43);
 

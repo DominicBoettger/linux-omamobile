@@ -130,6 +130,7 @@ static void cs35l43_spi_shutdown(struct spi_device *spi)
 
 static struct attribute *cs35l43_attrs[] = {
 	&dev_attr_protection.attr,
+	&dev_attr_window.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(cs35l43);
@@ -155,6 +156,7 @@ static int __init cs35l43_spi_init(void)
 	if (ret)
 		return ret;
 	cs35l43_tone_init();
+	cs35l43_window_init();
 	ret = spi_register_driver(&cs35l43_spi_driver);
 	if (ret)
 		cs35l43_cutoff_exit();

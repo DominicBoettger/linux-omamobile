@@ -24,6 +24,8 @@ enum cs35l43_tone_event {
 	CS35L43_TONE_COMMIT,	/* absolute EP1 frames published */
 	CS35L43_TONE_PDM,	/* absolute microphone frames delivered */
 	CS35L43_TONE_CLOSE,	/* the card stopped a stream */
+	CS35L43_TONE_CAPTURE,	/* frames = capture BOOTTIME deadline, 0 when it stopped */
+	CS35L43_TONE_BEGIN,	/* a new card run: every stream of the last one is joined */
 };
 
 #if IS_REACHABLE(CONFIG_SND_SOC_CS35L43)

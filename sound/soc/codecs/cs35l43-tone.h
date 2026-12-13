@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * cs35l43-tone.h -- one-shot watch for the single Rango test tone
+ * cs35l43-tone.h -- watch for the Rango test tone window
  */
 
 #ifndef __CS35L43_TONE_H__
@@ -20,7 +20,7 @@ enum cs35l43_tone_step {
 
 void cs35l43_tone_init(void);
 void cs35l43_tone_exit(void);
-int cs35l43_tone_ready(void);
+int cs35l43_tone_ready(u64 start);
 int cs35l43_tone_start(u64 arm, atomic64_t *generation);
 int cs35l43_tone_step(enum cs35l43_tone_step step, u64 begin);
 int cs35l43_tone_slot(u64 *start, u64 *end);
