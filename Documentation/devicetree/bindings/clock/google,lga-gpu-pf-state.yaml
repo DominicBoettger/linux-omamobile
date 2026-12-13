@@ -40,6 +40,7 @@ properties:
     maxItems: 1
 
   google,domain-name:
+    description: Power block identifier used for the CPM operating point query.
     $ref: /schemas/types.yaml#/definitions/string
     const: gpu
 
@@ -81,8 +82,8 @@ examples:
   - |
     clock-controller@34813000 {
         compatible = "google,lga-gpu-pf-state";
-        reg = <0x0 0x34813000 0x0 0xc>,
-              <0x0 0x05361500 0x0 0x44>;
+        reg = <0x34813000 0xc>,
+              <0x05361500 0x44>;
         reg-names = "pfsm-ns", "fabric_vote";
         #clock-cells = <0>;
         mboxes = <&goog_mba_cpm_iface>;
