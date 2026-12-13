@@ -893,6 +893,8 @@ static void prot_report(struct cs35l43_protection *p)
 	if (p->reported || (!p->trace.begin && !p->route_reg))
 		return;
 	p->reported = true;
+	if (p->pause_attempted && !p->playing)
+		dev_info(p->dsp.dev, "digital PAUSE verified, audio=0\n");
 	prot_print_trace(p);
 	if (p->play_sampled)
 		dev_info(p->dsp.dev, "digital sample mailbox AUDIO_STATE=%u expected=1\n",
@@ -1040,7 +1042,6 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 			goto fail;
 		}
 		p->playing = false;
-		dev_info(amp->dev, "digital PAUSE verified, audio=0\n");
 		return 0;
 	}
 

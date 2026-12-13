@@ -1223,14 +1223,30 @@ static int cs35l43_hibernate_dapm(struct snd_soc_dapm_widget *w,
 	return ret;
 }
 
-static int cs35l43_patch(struct cs35l43_private *a, bool up)
+static int cs35l43_trial_valid(u64 end);
+
+static int cs35l43_patch(struct cs35l43_private *a, bool up, u64 end)
 {
 	struct regmap *map = a->regmap;
 	int ret;
 
-	ret = regmap_multi_reg_write_bypassed(map, up ? cs35l43_pup_patch : cs35l43_pdn_patch,
-					     up ? ARRAY_SIZE(cs35l43_pup_patch) :
-						  ARRAY_SIZE(cs35l43_pdn_patch));
+	if (up) {
+		unsigned int i;
+
+		/* Do not follow a stalled key transfer with a power-up write. */
+		for (i = 0; i < ARRAY_SIZE(cs35l43_pup_patch); i++) {
+			ret = cs35l43_trial_valid(end);
+			if (ret)
+				break;
+			ret = regmap_multi_reg_write_bypassed(map, &cs35l43_pup_patch[i], 1);
+			if (ret)
+				break;
+		}
+	} else {
+		/* Shutdown and key relock must remain possible after cancellation. */
+		ret = regmap_multi_reg_write_bypassed(map, cs35l43_pdn_patch,
+						     ARRAY_SIZE(cs35l43_pdn_patch));
+	}
 	if (ret) {
 		/* Even a failed key transfer may have reached silicon. */
 		regmap_write(map, 0x40, 0xcc);
@@ -1277,7 +1293,7 @@ static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 		if (!side[i]->protection->pup_pending)
 			continue;
 		pdn = true;
-		err = cs35l43_patch(side[i], false);
+		err = cs35l43_patch(side[i], false, 0);
 		ret = ret ?: err;
 	}
 	if (pdn)
@@ -1317,7 +1333,6 @@ static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 			side[i]->amp_powered = false;
 			p->pup_pending = false;
 		}
-		prot_report(p);
 	}
 	if (ret)
 		dev_err(amp->dev, "stereo shutdown unverified: %d\n", ret);
@@ -1365,7 +1380,7 @@ struct cs35l43_trial {
 	bool armed;
 };
 
-static int cs35l43_trial_valid(u64 end)
+static int cs35l43_stream_valid(u64 end)
 {
 	u64 epoch = atomic64_read(&zero_generation);
 	int i;
@@ -1378,6 +1393,13 @@ static int cs35l43_trial_valid(u64 end)
 			return -ECANCELED;
 	}
 	return ktime_get_boottime_ns() >= end ? -ETIMEDOUT : 0;
+}
+
+/* Only the pre-arm PLAY path may check the stream alone. */
+static int cs35l43_trial_valid(u64 end)
+{
+	return cs35l43_stream_valid(end) ?:
+	       (cs35l43_cutoff_armed() ? 0 : -ECANCELED);
 }
 
 static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
@@ -1399,6 +1421,9 @@ static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
 		      regmap_read_bypassed(a->regmap, CS35L43_IRQ1_STS_2, &s->sts) ?:
 		      regmap_read_bypassed(a->protection->dsp.regmap, 0x02801030, &s->en) ?:
 		      prot_window_read(a->protection, w);
+		if (ret)
+			return ret;
+		ret = cs35l43_trial_valid(t->end);
 		if (ret)
 			return ret;
 		s->phase = phase;
@@ -1426,7 +1451,7 @@ static int cs35l43_stage_a(struct cs35l43_trial *t)
 	int i, ret;
 	u64 start;
 
-	ret = cs35l43_trial_valid(U64_MAX);
+	ret = cs35l43_stream_valid(U64_MAX);
 	if (ret)
 		return ret;
 	start = ktime_get_boottime_ns();
@@ -1444,7 +1469,7 @@ static int cs35l43_stage_a(struct cs35l43_trial *t)
 			return ret;
 		a = rango_amps[i];
 		a->protection->pup_pending = true;
-		ret = cs35l43_patch(a, true);
+		ret = cs35l43_patch(a, true, t->end);
 		if (ret)
 			return ret;
 	}
@@ -1484,10 +1509,19 @@ static bool cs35l43_trial_clean(void)
 
 		if (!a || a->amp_powered || a->protection->playing ||
 		    a->protection->pup_pending || a->protection->off_error ||
-		    a->protection->epoch != epoch)
+		    a->protection->error || a->protection->epoch != epoch)
 			return false;
 	}
 	return true;
+}
+
+static int cs35l43_trial_finish(int ret)
+{
+	if (!ret && cs35l43_trial_clean() && cs35l43_cutoff_armed())
+		return cs35l43_cutoff_disarm();
+
+	cs35l43_cutoff_fire("unverified trial");
+	return ret ?: -ECANCELED;
 }
 
 static int cs35l43_amp_sync(struct cs35l43_private *amp)
@@ -1529,7 +1563,7 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 			if (a->protection->applied)
 				return cs35l43_pair_off(amp, -EALREADY);
 			ret = prot_levels(rango_amps[0]) ?: prot_levels(rango_amps[1]) ?:
-			      cs35l43_trial_valid(U64_MAX) ?: prot_command(a, true);
+			      cs35l43_stream_valid(U64_MAX) ?: prot_command(a, true);
 			if (ret)
 				goto fail;
 			ret = prot_levels(rango_amps[0]) ?: prot_levels(rango_amps[1]);
@@ -1543,11 +1577,12 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 fail:
 	/* No dwell. Disclose the observations only after paired shutdown. */
 	ret = cs35l43_pair_off(amp, ret);
-	if (t.armed) {
-		if (!ret && cs35l43_trial_clean())
-			ret = cs35l43_cutoff_disarm();
-		else
-			cs35l43_cutoff_fire("unverified trial");
+	if (t.armed)
+		ret = cs35l43_trial_finish(ret);
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		if (ret)
+			prot_error(rango_amps[i]->protection, ret);
+		prot_report(rango_amps[i]->protection);
 	}
 	for (i = 0; i < t.count; i++) {
 		for (j = 0; j < 2; j++) {
