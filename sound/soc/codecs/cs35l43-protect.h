@@ -899,6 +899,8 @@ static ssize_t protection_show(struct device *dev, struct device_attribute *attr
 	int len;
 
 	guard(mutex)(&rango_lock);
+	if (!p->ready && !p->playing && !amp->amp_powered)
+		return p->error ?: -ESHUTDOWN;
 	if (prot_preloaded(p) || p->playing != amp->amp_powered ||
 	    (p->playing && (prot_active(p) || prot_power(amp) || prot_route(amp)))) {
 		cs35l43_pair_off(amp, -EIO);

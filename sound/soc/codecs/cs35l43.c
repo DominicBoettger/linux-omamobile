@@ -1341,6 +1341,8 @@ static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
 	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
 
 	guard(mutex)(&rango_lock);
+	if (event == SND_SOC_DAPM_POST_PMU && !cs35l43->protection->ready)
+		return cs35l43_pair_off(cs35l43, 0) ?: -ESHUTDOWN;
 	cs35l43->amp_requested = event == SND_SOC_DAPM_POST_PMU;
 	return cs35l43_amp_sync(cs35l43);
 }
@@ -1352,6 +1354,11 @@ static void cs35l43_clock_work(struct work_struct *work)
 	int ret;
 
 	guard(mutex)(&rango_lock);
+	/* The peer may have departed since this work was queued. */
+	if (!cs35l43->protection->ready) {
+		cs35l43_pair_off(cs35l43, 0);
+		return;
+	}
 	cs35l43->clock_ready = true;
 	ret = cs35l43_amp_sync(cs35l43);
 	if (ret)
@@ -1371,6 +1378,8 @@ int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running)
 		cs35l43->clock_ready = false;
 		return cs35l43_pair_off(cs35l43, 0);
 	}
+	if (!cs35l43->protection->ready)
+		return cs35l43_pair_off(cs35l43, 0) ?: -ESHUTDOWN;
 	if (!cs35l43->protection->initialized || cs35l43->protection->error ||
 	    !cs35l43->component || cs35l43->amp_powered || cs35l43->clock_ready)
 		return cs35l43_pair_off(cs35l43, -EBUSY);
@@ -2206,6 +2215,8 @@ static int cs35l43_bind_limits(struct cs35l43_private *amp)
 	int ret;
 
 	guard(mutex)(&rango_lock);
+	if (!amp->protection->ready)
+		return cs35l43_pair_off(amp, 0) ?: -ESHUTDOWN;
 	ret = prot_preloaded(amp->protection) ?:
 	      cs35l43_set_pdata(amp) ?:
 	      prot_peak_check(amp) ?:
@@ -2463,9 +2474,11 @@ static void cs35l43_pair_leave(struct cs35l43_private *amp)
 		cs35l43_pair_off(amp, 0);
 		/* A detached preload is stale even when shutdown succeeded. */
 		amp->clock_ready = false;
+		amp->amp_requested = false;
 		amp->protection->ready = false;
 		if (peer) {
 			peer->clock_ready = false;
+			peer->amp_requested = false;
 			peer->protection->ready = false;
 		}
 		rango_amps[side] = NULL;
