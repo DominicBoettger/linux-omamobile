@@ -9,6 +9,7 @@ config SND_SOC_CHV3_I2S
 config SND_SOC_GOOGLE_LGA_AOC
 	tristate "Google Tensor G5 (Laguna) AoC audio driver"
 	depends on GOOGLE_LGA_AOC
+	depends on GOOGLE_MODEMCTL || !GOOGLE_MODEMCTL
 	help
 	  Enable clean-room ALSA ASoC PCM playback, capture, and mixer
 	  controls backed by the Google Tensor G5 (Laguna) Always-on
