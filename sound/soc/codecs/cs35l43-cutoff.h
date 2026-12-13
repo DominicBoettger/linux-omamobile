@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * cs35l43-cutoff.h -- independent reset cutoff for the Rango amplifier pair
+ */
+
+#ifndef __CS35L43_CUTOFF_H__
+#define __CS35L43_CUTOFF_H__
+
+#include <linux/types.h>
+
+struct gpio_desc;
+
+int cs35l43_cutoff_init(void);
+void cs35l43_cutoff_exit(void);
+int cs35l43_cutoff_arm(struct gpio_desc *reset, u64 deadline_ns);
+int cs35l43_cutoff_disarm(void);
+void cs35l43_cutoff_fire(const char *reason);
+bool cs35l43_cutoff_holds(const struct gpio_desc *reset);
+bool cs35l43_cutoff_latched(void);
+
+#endif /* __CS35L43_CUTOFF_H__ */

@@ -45,6 +45,7 @@
 
 #include "wm_adsp.h"
 #include "cs35l43.h"
+#include "cs35l43-cutoff.h"
 #include <sound/cs35l43.h>
 #include <sound/cs35l43-amp.h>
 
@@ -1340,11 +1341,15 @@ static int cs35l43_tdm_check(struct cs35l43_private *amp, unsigned int side)
 	       cs35l43_tdm_expect(amp, phase, CS35L43_ASP_FRAME_CONTROL5, GENMASK(5, 0), side);
 }
 
-/* No independent shutdown has been qualified. No runtime override. */
-static int cs35l43_arm_fallback(void)
-{
-	return -EOPNOTSUPP;
-}
+/*
+ * The reset cutoff covers the whole trial from before PUP through the
+ * verified paired shutdown: the 10 ms transition budget plus the shutdown.
+ * It is fixed when armed and never extended.
+ */
+#define CS35L43_TRIAL_NS	(10 * NSEC_PER_MSEC)
+#define CS35L43_CUTOFF_NS	(20 * NSEC_PER_MSEC)
+
+static int cs35l43_reset_arm(u64 deadline);
 
 struct cs35l43_observation {
 	struct prot_window window;
@@ -1357,6 +1362,7 @@ struct cs35l43_trial {
 	bool locked[2], running[2];
 	unsigned int count;
 	u64 end;
+	bool armed;
 };
 
 static int cs35l43_trial_valid(u64 end)
@@ -1418,11 +1424,17 @@ static int cs35l43_stage_a(struct cs35l43_trial *t)
 {
 	struct cs35l43_private *a;
 	int i, ret;
+	u64 start;
 
-	ret = cs35l43_trial_valid(U64_MAX) ?: cs35l43_arm_fallback();
+	ret = cs35l43_trial_valid(U64_MAX);
 	if (ret)
 		return ret;
-	t->end = ktime_get_boottime_ns() + 10 * NSEC_PER_MSEC;
+	start = ktime_get_boottime_ns();
+	ret = cs35l43_reset_arm(start + CS35L43_CUTOFF_NS);
+	if (ret)
+		return ret;
+	t->armed = true;
+	t->end = start + CS35L43_TRIAL_NS;
 	for (i = 0; i < 2; i++)
 		t->end = min(t->end, rango_amps[i]->protection->zero_deadline);
 
@@ -1459,6 +1471,23 @@ static int cs35l43_stage_a(struct cs35l43_trial *t)
 			return ret;
 	}
 	return cs35l43_pair_sample(t, "confirm");
+}
+
+/* Both sides present, verified off and paused, in the trial's generation. */
+static bool cs35l43_trial_clean(void)
+{
+	u64 epoch = atomic64_read(&zero_generation);
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		struct cs35l43_private *a = rango_amps[i];
+
+		if (!a || a->amp_powered || a->protection->playing ||
+		    a->protection->pup_pending || a->protection->off_error ||
+		    a->protection->epoch != epoch)
+			return false;
+	}
+	return true;
 }
 
 static int cs35l43_amp_sync(struct cs35l43_private *amp)
@@ -1514,6 +1543,12 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 fail:
 	/* No dwell. Disclose the observations only after paired shutdown. */
 	ret = cs35l43_pair_off(amp, ret);
+	if (t.armed) {
+		if (!ret && cs35l43_trial_clean())
+			ret = cs35l43_cutoff_disarm();
+		else
+			cs35l43_cutoff_fire("unverified trial");
+	}
 	for (i = 0; i < t.count; i++) {
 		for (j = 0; j < 2; j++) {
 			struct cs35l43_observation *s = &t.samples[i][j];
@@ -1564,6 +1599,7 @@ int cs35l43_zero_tdm_clock(struct snd_soc_component *component, bool running)
 	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
 
 	if (!running) {
+		cs35l43_cutoff_fire("clock stop");
 		atomic64_inc(&zero_generation);
 		cancel_delayed_work_sync(&cs35l43->clock_work);
 	}
@@ -2597,6 +2633,8 @@ static void cs35l43_pair_leave(struct cs35l43_private *amp)
 {
 	unsigned int side = spi_get_chipselect(amp->protection->spi, 0);
 
+	/* Never wait for rango_lock with the cutoff armed. */
+	cs35l43_cutoff_fire("remove");
 	atomic64_inc(&zero_generation);
 	guard(mutex)(&rango_lock);
 	if (rango_amps[side] == amp) {
@@ -2736,7 +2774,11 @@ static void cs35l43_reset_put(void *data)
 	guard(mutex)(&rango_reset_lock);
 	rango_reset.members &= ~BIT(spi_get_chipselect(spi, 0));
 	if (!rango_reset.members) {
-		gpiod_put(rango_reset.gpio);
+		/* An armed or latched cutoff keeps the descriptor until reboot. */
+		if (cs35l43_cutoff_holds(rango_reset.gpio))
+			dev_crit(&spi->dev, "reset line left to the latched cutoff\n");
+		else
+			gpiod_put(rango_reset.gpio);
 		of_node_put(rango_reset.spec.np);
 		memset(&rango_reset, 0, sizeof(rango_reset));
 	}
@@ -2749,6 +2791,9 @@ static int cs35l43_reset_join(struct spi_device *spi, struct of_phandle_args *sp
 	int ret;
 
 	guard(mutex)(&rango_reset_lock);
+	/* A latched cutoff holds the line low until the next boot. */
+	if (cs35l43_cutoff_latched())
+		return -EIO;
 	if (rango_reset.members) {
 		if (rango_reset.bus != spi->controller ||
 		    !of_phandle_args_equal(&rango_reset.spec, spec))
@@ -2775,6 +2820,22 @@ static int cs35l43_reset_join(struct spi_device *spi, struct of_phandle_args *sp
 	rango_reset.members |= BIT(side);
 
 	return 0;
+}
+
+/* Hand the pair's verified-high reset line to the cutoff before PUP. */
+static int cs35l43_reset_arm(u64 deadline)
+{
+	int ret;
+
+	lockdep_assert_held(&rango_lock);
+	guard(mutex)(&rango_reset_lock);
+	if (rango_reset.members != (BIT(0) | BIT(1)))
+		return -ENODEV;
+	ret = cs35l43_reset_sample(rango_reset.gpio, 1);
+	if (ret)
+		return ret;
+
+	return cs35l43_cutoff_arm(rango_reset.gpio, deadline);
 }
 
 static int cs35l43_reset_get(struct device *dev)
