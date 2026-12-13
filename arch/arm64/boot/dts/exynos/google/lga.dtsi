@@ -2815,6 +2815,15 @@
 						  "output0_te_rising_edge";
 				power-domains = <&dpu_dsi0_pd>, <&dpu_fe0_pd>;
 				power-domain-names = "dpu_dsi0_pd", "dpu_fe0_pd";
+				clocks = <&dpu_core_clk>;
+				clock-names = "core";
+				interconnects =
+					<&irm_dpu LGA_IRM_MASTER_READ LGA_IRM_TAG_DEFAULT
+					 &irm_dpu LGA_IRM_SLAVE_MEMORY LGA_IRM_TAG_DEFAULT>,
+					<&irm_dpu LGA_IRM_MASTER_READ LGA_IRM_TAG_REAL_TIME
+					 &irm_dpu LGA_IRM_SLAVE_MEMORY LGA_IRM_TAG_REAL_TIME>;
+				interconnect-names = "read", "read-rt";
+				google,fabrt-freq = <&fabrt_freq>;
 				status = "disabled";
 
 				ports {
