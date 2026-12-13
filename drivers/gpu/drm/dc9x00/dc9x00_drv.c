@@ -41,8 +41,10 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
@@ -114,6 +116,8 @@ struct dc9x00_pipe {
 	/* Requirements of the current mode, valid while active. */
 	struct dc9x00_bw bw;
 	unsigned long core_min_hz;
+	/* Started by a commit that has not triggered it yet (hw_lock). */
+	bool boost;
 	bool active;
 	bool frame_pending;
 	bool underrun_enabled;
@@ -191,10 +195,17 @@ struct dc9x00_drm {
 	bool bw_valid;
 	/* The device tree describes the interconnects and clocks to vote on. */
 	bool votes;
+	struct device *fabrt_dev;
+	struct dev_pm_qos_request fabrt_req;
+	bool fabrt_boosted;
 	/* Protects BE_INTR_ENABLE, POST_PROCESS_OUT, CLK_ISO, and pipe flags */
 	spinlock_t intr_lock;
 	u32 active_mask;
 };
+
+/* While an output starts, the real-time fabric and the core run boosted. */
+#define DC9X00_BOOST_FABRT_KHZ		533000
+#define DC9X00_BOOST_CORE_HZ		(666 * HZ_PER_MHZ)
 
 /*
  * Without per-plane bandwidth hints an output needs its frame at 120 Hz in
@@ -253,6 +264,7 @@ static void dc9x00_update_votes(struct dc9x00_drm *priv)
 {
 	struct dc9x00_bw want = { }, step;
 	unsigned long core_hz = 0;
+	bool boost = false;
 	unsigned int i;
 	int ret;
 
@@ -269,6 +281,18 @@ static void dc9x00_update_votes(struct dc9x00_drm *priv)
 		want.peak += pipe->bw.peak;
 		want.rt += pipe->bw.rt;
 		core_hz = max(core_hz, pipe->core_min_hz);
+		boost |= pipe->boost;
+	}
+
+	if (boost != priv->fabrt_boosted) {
+		ret = dev_pm_qos_update_request(&priv->fabrt_req,
+						boost ? DC9X00_BOOST_FABRT_KHZ :
+							PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE);
+		if (ret < 0)
+			dev_warn_ratelimited(priv->dev,
+					     "fabric boost vote failed: %d\n", ret);
+		else
+			priv->fabrt_boosted = boost;
 	}
 
 	step.avg = max(want.avg, priv->bw_voted.avg);
@@ -283,6 +307,8 @@ static void dc9x00_update_votes(struct dc9x00_drm *priv)
 	if (ret)
 		dev_warn_ratelimited(priv->dev, "bandwidth vote failed: %d\n", ret);
 
+	if (boost)
+		core_hz = max(core_hz, DC9X00_BOOST_CORE_HZ);
 	/* The clock framework does not report a failed rate change. */
 	clk_set_rate(priv->core_clk, core_hz);
 	if (clk_get_rate(priv->core_clk) < core_hz)
@@ -959,6 +985,9 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 	WRITE_ONCE(pipe->active, true);
 	WRITE_ONCE(priv->active_mask, priv->active_mask | BIT(id));
 
+	/* An output that starts runs boosted until its commit triggers it. */
+	if (!drm_atomic_get_old_crtc_state(state, crtc)->active)
+		pipe->boost = true;
 	/* Votes must hold before the output starts fetching. */
 	dc9x00_update_votes(priv);
 
@@ -1024,6 +1053,7 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 	writel(0, priv->base + DC9X00_OUTPUT_START(id));
 
 	WRITE_ONCE(priv->active_mask, priv->active_mask & ~BIT(id));
+	pipe->boost = false;
 	if (!priv->active_mask) {
 		unsigned int i;
 
@@ -1177,6 +1207,23 @@ static struct dc9x00_modeset_pipes dc9x00_modeset_pipes(struct drm_atomic_commit
 			masks.enabling |= BIT(pipe_from_crtc(crtc)->id);
 	}
 	return masks;
+}
+
+static void dc9x00_end_boost(struct dc9x00_drm *priv, u32 pipes)
+{
+	bool changed = false;
+	unsigned int i;
+
+	mutex_lock(&priv->hw_lock);
+	for (i = 0; i < priv->num_pipes; i++) {
+		if ((pipes & BIT(i)) && priv->pipes[i].boost) {
+			priv->pipes[i].boost = false;
+			changed = true;
+		}
+	}
+	if (changed)
+		dc9x00_update_votes(priv);
+	mutex_unlock(&priv->hw_lock);
 }
 
 static void dc9x00_prepare_active_pipe_clocks(struct dc9x00_drm *priv, u32 enabling)
@@ -1401,6 +1448,10 @@ static void dc9x00_atomic_commit_tail(struct drm_atomic_commit *state)
 		pm_runtime_put(priv->dev);
 
 	drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
+
+	/* This commit's started outputs have been triggered: end their boost. */
+	if (masks.enabling)
+		dc9x00_end_boost(priv, masks.enabling);
 
 	drm_atomic_helper_fake_vblank(state);
 	drm_atomic_helper_commit_hw_done(state);
@@ -1740,10 +1791,22 @@ static int dc9x00_identify(struct dc9x00_drm *priv)
 	return 0;
 }
 
+static void dc9x00_put_fabrt(void *data)
+{
+	struct dc9x00_drm *priv = data;
+
+	if (dev_pm_qos_request_active(&priv->fabrt_req))
+		dev_pm_qos_remove_request(&priv->fabrt_req);
+	put_device(priv->fabrt_dev);
+}
+
 static int dc9x00_get_votes(struct dc9x00_drm *priv)
 {
 	struct device *dev = priv->dev;
+	struct platform_device *fabrt;
+	struct device_node *np;
 	unsigned int present;
+	int ret;
 
 	priv->icc_read = devm_of_icc_get(dev, "read");
 	if (IS_ERR(priv->icc_read))
@@ -1757,19 +1820,38 @@ static int dc9x00_get_votes(struct dc9x00_drm *priv)
 	if (IS_ERR(priv->core_clk))
 		return dev_err_probe(dev, PTR_ERR(priv->core_clk),
 				     "failed to get core clock\n");
+	np = of_parse_phandle(dev->of_node, "google,fabrt-freq", 0);
 
 	/*
 	 * Older device trees describe none of these. The display then runs
 	 * without votes; a partial description is an error.
 	 */
-	present = !!priv->icc_read + !!priv->icc_read_rt + !!priv->core_clk;
+	present = !!priv->icc_read + !!priv->icc_read_rt + !!priv->core_clk + !!np;
 	if (!present) {
-		dev_warn(dev, "no interconnects or core clock described, bandwidth votes disabled\n");
+		dev_warn(dev, "no interconnects, core clock or real-time fabric described, bandwidth votes disabled\n");
 		return 0;
 	}
-	if (present != 3)
+	if (present != 4) {
+		of_node_put(np);
 		return dev_err_probe(dev, -EINVAL,
-				     "incomplete interconnect or core clock description\n");
+				     "incomplete interconnect, core clock or fabric description\n");
+	}
+
+	fabrt = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!fabrt)
+		return dev_err_probe(dev, -EPROBE_DEFER,
+				     "waiting for the real-time fabric\n");
+	priv->fabrt_dev = &fabrt->dev;
+	ret = devm_add_action_or_reset(dev, dc9x00_put_fabrt, priv);
+	if (ret)
+		return ret;
+
+	ret = dev_pm_qos_add_request(priv->fabrt_dev, &priv->fabrt_req,
+				     DEV_PM_QOS_MIN_FREQUENCY,
+				     PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "failed to add fabric request\n");
 
 	priv->votes = true;
 	return 0;
