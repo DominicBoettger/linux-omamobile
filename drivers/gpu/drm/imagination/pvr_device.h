@@ -539,6 +539,7 @@ packed_bvnc_to_pvr_gpu_id(u64 bvnc, struct pvr_gpu_id *gpu_id)
 }
 
 int pvr_device_init(struct pvr_device *pvr_dev);
+void pvr_device_abort_laguna_bind(struct pvr_device *pvr_dev);
 void pvr_device_fini(struct pvr_device *pvr_dev);
 void pvr_device_reset(struct pvr_device *pvr_dev);
 
