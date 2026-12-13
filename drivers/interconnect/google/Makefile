@@ -1,0 +1,1 @@
+obj-$(CONFIG_INTERCONNECT_GOOGLE_LGA_IRM)	+= lga-irm.o
