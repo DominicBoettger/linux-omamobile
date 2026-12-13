@@ -182,7 +182,7 @@ MODULE_PARM_DESC(capture_service,
 		 "AoC capture IPC ring service name (default audio_capture0)");
 
 static bool ep_setup2 = true;
-module_param(ep_setup2, bool, 0644);
+module_param(ep_setup2, bool, 0444);
 MODULE_PARM_DESC(ep_setup2,
 		 "Send extended buffer/period setup commands (default true)");
 
@@ -697,6 +697,12 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		return -EINVAL;
 
 	mutex_lock(lock);
+	if (is_input && cmd_id != LGA_AOC_CMD_IN_AP_STOP &&
+	    cmd_id != LGA_AOC_CMD_IN_MIC_PWR_OFF &&
+	    ktime_get_boottime_ns() >= audio->cap.zero_deadline) {
+		ret = -ETIMEDOUT;
+		goto out_unlock;
+	}
 
 	/* Drain any stale queued responses before issuing a new command. */
 	for (i = 0; i < LGA_AOC_AUDIO_DRAIN_LIMIT; i++) {
@@ -736,6 +742,10 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 	}
 
 	exact_tx = ret == cmd_len;
+	if (is_input && (!exact_tx || !clean)) {
+		ret = -EPROTO;
+		goto out_unlock;
+	}
 	deadline = jiffies + msecs_to_jiffies(LGA_AOC_AUDIO_CMD_TIMEOUT_MS);
 	for (;;) {
 		struct lga_aoc_audio_hdr *rhdr;
@@ -771,6 +781,10 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 			goto out_unlock;
 		}
 
+		if (is_input && ret < (ssize_t)sizeof(*rhdr)) {
+			ret = -EPROTO;
+			goto out_unlock;
+		}
 		if (ret < (ssize_t)sizeof(*rhdr)) {
 			clean = false;
 			if (debug_cmd)
@@ -995,6 +1009,9 @@ static int lga_aoc_capture_teardown(struct lga_aoc_stream *st)
 	int ret;
 	struct lga_aoc_audio *audio = st->audio;
 
+	if (st->zero_started && ktime_get_boottime_ns() >= st->zero_deadline &&
+	    !st->stop_error)
+		st->stop_error = -ETIMEDOUT;
 	if (st->active_in_aoc) {
 		struct lga_aoc_audio_hdr stop_cmd = { };
 
@@ -1027,7 +1044,8 @@ static void duplex_expire(struct work_struct *work)
 
 	guard(mutex)(&st->cap_lock);
 	atomic_set(&st->running, 0);
-	st->stop_error = -ETIMEDOUT;
+	if (!st->stop_error)
+		st->stop_error = -ETIMEDOUT;
 	lga_aoc_capture_teardown(st);
 	wake_up(&st->pump_wq);
 }
@@ -1291,7 +1309,8 @@ static int lga_aoc_update_playback(struct lga_aoc_stream *st, u32 rd, u64 before
 	if (!atomic_read(&st->running))
 		return 0;
 	/* The position pump polls even when the writer and mailbox fall silent. */
-	if (ktime_get_boottime_ns() >= st->zero_deadline)
+	if (!atomic_read(&st->audio->cap.running) ||
+	    ktime_get_boottime_ns() >= st->zero_deadline)
 		return -ETIMEDOUT;
 
 	/*
@@ -1597,14 +1616,12 @@ static int lga_aoc_pcm_hw_free(struct snd_soc_component *component,
 	wake_up(&st->pump_wq);
 	wait_event(st->idle_wq, !atomic_read_acquire(&st->in_pump));
 
-	/*
-	 * Capture keeps its AoC state until close or the next prepare, as
-	 * in the vendor driver (IN_AP_STOP at close).
-	 */
+
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		return lga_aoc_playback_teardown(st);
 
-	return 0;
+	guard(mutex)(&st->cap_lock);
+	return lga_aoc_capture_teardown(st);
 }
 
 static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
@@ -1623,7 +1640,11 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 	st->period_accum = 0;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		int ret = lga_aoc_playback_teardown(st);
+		int ret;
+
+		if (st->zero_started)
+			return -EPERM;
+		ret = lga_aoc_playback_teardown(st);
 
 		if (ret)
 			return ret;
@@ -1666,6 +1687,7 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 	schedule_delayed_work(&st->expire, msecs_to_jiffies(5000));
 	st->stop_error = lga_aoc_capture_setup(st, substream->runtime);
 	if (!st->stop_error && ktime_get_boottime_ns() >= st->zero_deadline)
+		if (!st->stop_error)
 		st->stop_error = -ETIMEDOUT;
 	if (st->stop_error)
 		return lga_aoc_capture_teardown(st);
@@ -1683,7 +1705,8 @@ static int lga_aoc_publish(struct lga_aoc_stream *st, size_t pos, size_t bytes)
 	if (!bytes)
 		return 0;
 	/* One diagnostic window of at most eight seconds, including prefill. */
-	if (!st->zero_started || ktime_get_boottime_ns() >= st->zero_deadline ||
+	if (!st->zero_started || !atomic_read(&audio->cap.running) ||
+	    ktime_get_boottime_ns() >= st->zero_deadline ||
 	    bytes > 8 * 48000 * 4 - st->zero_bytes)
 		return -EPIPE;
 	if (pos >= sizeof(silence) || bytes > sizeof(silence) - pos ||
@@ -1804,8 +1827,9 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 		}
 
 		atomic_set(&st->running, 0);
-		guard(mutex)(&st->cap_lock);
-		return lga_aoc_capture_teardown(st);
+		scoped_guard(mutex, &st->cap_lock)
+			return lga_aoc_capture_teardown(st);
+		return -EIO;
 
 	default:
 		return -EINVAL;
