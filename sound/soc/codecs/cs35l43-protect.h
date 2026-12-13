@@ -763,7 +763,12 @@ static int prot_before_play(struct cs35l43_private *amp)
 	struct prot_trace *t = &p->trace;
 
 	t->begin = ktime_get_boottime_ns();
-	t->rc = regmap_read_bypassed(amp->regmap, CS35L43_REFCLK_INPUT, &t->ref) ?:
+	t->rc = regmap_read_bypassed(amp->regmap, CS35L43_REFCLK_INPUT, &t->ref);
+	if (!t->rc && t->ref != CS35L43_TDM0_REF)
+		t->rc = -EIO;
+	if (t->rc)
+		return t->rc;
+	t->rc = prot_expect(amp->regmap, CS35L43_FS_MON_0, U32_MAX, CS35L43_TDM0_MON) ?:
 		regmap_read_bypassed(amp->regmap, CS35L43_IRQ1_STS_2, &t->sts) ?:
 		regmap_read(p->dsp.regmap, 0x02801030, &t->before) ?:
 		prot_window_read(p, &t->pre);

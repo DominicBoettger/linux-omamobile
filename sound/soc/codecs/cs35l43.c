@@ -797,6 +797,10 @@ static DEFINE_MUTEX(rango_lock);
 static struct cs35l43_private *rango_amps[2];
 static int cs35l43_pair_off(struct cs35l43_private *amp, int fault);
 
+/* Rango TDM0, BCLK = 48 kHz x 4 slots x 32 bits. */
+#define CS35L43_TDM0_REF	0x00000510
+#define CS35L43_TDM0_MON	0x00021012
+
 #include "cs35l43-protect.h"
 
 static void cs35l43_inhibit(struct cs35l43_private *amp)
@@ -1240,6 +1244,16 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 			return cs35l43_pair_off(amp, -EIO);
 	}
 	if (!amp->protection->playing) {
+		/* Reject drift on either side before the first PLAY. */
+		for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+			a = rango_amps[i];
+			ret = prot_expect(a->regmap, CS35L43_REFCLK_INPUT, U32_MAX,
+					  CS35L43_TDM0_REF) ?:
+			      prot_expect(a->regmap, CS35L43_FS_MON_0, U32_MAX,
+					  CS35L43_TDM0_MON);
+			if (ret)
+				goto fail;
+		}
 		for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 			a = rango_amps[i];
 			if (a->protection->applied)
