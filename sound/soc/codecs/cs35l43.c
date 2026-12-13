@@ -815,6 +815,7 @@ static int cs35l43_pair_off(struct cs35l43_private *amp, int fault);
 #define CS35L43_TDM0_REF	0x00000510
 #define CS35L43_TDM0_MON	0x00021012
 
+static int cs35l43_trial_valid(u64 end);
 #include "cs35l43-protect.h"
 
 static void cs35l43_inhibit(struct cs35l43_private *amp)
@@ -1236,8 +1237,6 @@ static int cs35l43_hibernate_dapm(struct snd_soc_dapm_widget *w,
 	return ret;
 }
 
-static int cs35l43_trial_valid(u64 end);
-
 /*
  * K2 regmap calls writeable_reg from _regmap_write for each element
  * (can_multi_write=false). Check again under the map lock. Only the
@@ -1465,10 +1464,13 @@ static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
 		bool lock;
 
 		a = rango_amps[i];
-		ret = cs35l43_trial_valid(t->end) ?: prot_blocks(a, t->enabled[i]) ?:
-		      prot_live(a->protection) ?:
+		ret = cs35l43_trial_valid(t->end) ?: prot_blocks(a, t->enabled[i], t->end) ?:
+		      prot_live_until(a->protection, t->end) ?:
+		      cs35l43_trial_valid(t->end) ?:
 		      regmap_read_bypassed(a->regmap, CS35L43_IRQ1_STS_2, &s->sts) ?:
+		      cs35l43_trial_valid(t->end) ?:
 		      regmap_read_bypassed(a->protection->dsp.regmap, 0x02801030, &s->en) ?:
+		      cs35l43_trial_valid(t->end) ?:
 		      prot_window_read(a->protection, w);
 		if (ret)
 			return ret;
@@ -1536,6 +1538,7 @@ static int cs35l43_probe_b(struct cs35l43_trial *t)
 		ret = cs35l43_trial_valid(t->end) ?:
 		      prot_expect(a->regmap, CS35L43_AMP_GAIN, CS35L43_AMP_GAIN_PCM_MASK,
 				  1 << CS35L43_AMP_GAIN_PCM_SHIFT) ?:
+		      cs35l43_trial_valid(t->end) ?:
 		      prot_expect(a->regmap, CS35L43_AMP_CTRL, CS35L43_AMP_VOL_PCM_MASK, 0);
 		if (ret)
 			return ret;
@@ -1555,6 +1558,7 @@ static int cs35l43_probe_b(struct cs35l43_trial *t)
 		WRITE_ONCE(rango_writer, current);
 		ret = regmap_multi_reg_write_bypassed(rango_amps[i]->regmap, &on, 1);
 		WRITE_ONCE(rango_writer, NULL);
+		ret = ret ?: cs35l43_trial_valid(t->end);
 		if (ret)
 			break;
 		t->enabled[i] = true;
