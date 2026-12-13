@@ -1049,6 +1049,10 @@ static int prot_init(struct cs35l43_private *amp)
 		phase = "calibration persistence";
 		ret = prot_cal_word(dsp, in.resistance, false);
 	}
+	if (!ret) {
+		phase = "boost peak";
+		ret = prot_peak_check(amp);
+	}
 	memzero_explicit(&in, sizeof(in));
 	if (!ret)
 		ret = p->error;

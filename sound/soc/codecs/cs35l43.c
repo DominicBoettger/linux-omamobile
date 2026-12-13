@@ -2199,6 +2199,19 @@ static int cs35l43_handle_of_data(struct device *dev,
 	return 0;
 }
 
+/* Component removal alone must not undo a failed limit check. */
+static int cs35l43_bind_limits(struct cs35l43_private *amp)
+{
+	int ret;
+
+	guard(mutex)(&rango_lock);
+	ret = prot_preloaded(amp->protection) ?:
+	      cs35l43_set_pdata(amp) ?:
+	      prot_peak_check(amp) ?:
+	      cs35l43_apply_cap(amp);
+
+	return ret ? cs35l43_pair_off(amp, ret) : 0;
+}
 
 static int cs35l43_component_probe(struct snd_soc_component *component)
 {
@@ -2206,9 +2219,7 @@ static int cs35l43_component_probe(struct snd_soc_component *component)
 	struct cs35l43_private *cs35l43 =
 		snd_soc_component_get_drvdata(component);
 
-	ret = cs35l43_set_pdata(cs35l43) ?:
-	      prot_peak_check(cs35l43) ?:
-	      cs35l43_apply_cap(cs35l43);
+	ret = cs35l43_bind_limits(cs35l43);
 	if (ret)
 		return ret;
 
