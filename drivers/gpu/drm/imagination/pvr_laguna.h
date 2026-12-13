@@ -254,6 +254,7 @@ struct pvr_laguna_data {
 	atomic_long_t last_freelist_id;
 	struct delayed_work freelist_work;
 	struct work_struct restart_work;
+	struct work_struct unplug_work;
 	spinlock_t restart_lock; /* protects restart burst tracking */
 	unsigned long restart_window_jiffies;
 	u32 restart_burst_count;

@@ -39,10 +39,17 @@
 void
 pvr_device_lost(struct pvr_device *pvr_dev)
 {
-	if (!pvr_dev->lost) {
-		pvr_dev->lost = true;
-		drm_dev_unplug(from_pvr_device(pvr_dev));
+	if (xchg(&pvr_dev->lost, true))
+		return;
+
+	if (pvr_dev->laguna) {
+		/* A flush or reset may still hold drm_dev_enter()'s SRCU read lock. */
+		if (READ_ONCE(pvr_dev->laguna->bind_admitted))
+			queue_work(system_unbound_wq, &pvr_dev->laguna->unplug_work);
+		return;
 	}
+
+	drm_dev_unplug(from_pvr_device(pvr_dev));
 }
 
 static int
