@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/google/google,mba-cpm-iface.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Laguna central power manager (CPM) mailbox interface
+
+maintainers:
+  - dob <dominic.boettger@inspirationlabs.com>
+
+description:
+  The CPM interface multiplexes requests from application processor
+  clients over a pair of MailBox Array queues. Each hardware slot
+  carries a header and three data words. Consumers reference this
+  interface without selecting an individual queue slot.
+
+properties:
+  compatible:
+    const: google,mba-cpm-iface
+
+  "#mbox-cells":
+    const: 0
+
+  mboxes:
+    description:
+      Eight request slots followed by four response slots, each queue
+      in ascending hardware slot order.
+    maxItems: 12
+
+  req-mboxes-idx:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Indices of the request slots in mboxes, in queue order.
+    items:
+      - const: 0
+      - const: 1
+      - const: 2
+      - const: 3
+      - const: 4
+      - const: 5
+      - const: 6
+      - const: 7
+
+  resp-mboxes-idx:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Indices of the response slots in mboxes, in queue order.
+    items:
+      - const: 8
+      - const: 9
+      - const: 10
+      - const: 11
+
+  payload-size:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Message size in 32-bit words, including the header.
+    const: 4
+
+required:
+  - compatible
+  - "#mbox-cells"
+  - mboxes
+  - req-mboxes-idx
+  - resp-mboxes-idx
+  - payload-size
+
+additionalProperties: false
+
+examples:
+  - |
+    cpm-iface {
+        compatible = "google,mba-cpm-iface";
+        #mbox-cells = <0>;
+        mboxes = <&req 0>, <&req 1>, <&req 2>, <&req 3>,
+                 <&req 4>, <&req 5>, <&req 6>, <&req 7>,
+                 <&resp 0>, <&resp 1>, <&resp 2>, <&resp 3>;
+        req-mboxes-idx = <0 1 2 3 4 5 6 7>;
+        resp-mboxes-idx = <8 9 10 11>;
+        payload-size = <4>;
+    };
+...
