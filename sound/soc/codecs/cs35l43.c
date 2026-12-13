@@ -795,6 +795,19 @@ static const struct cs_dsp_region cs35l43_dsp1_regions[] = {
  * stream lock, DAPM locks or synchronously drain work under this mutex.
  */
 static DEFINE_MUTEX(rango_lock);
+/* Order: rango_lock -> IRQ sampling -> codec map. Never nest in reverse.
+ * Neither timer nor reset worker takes any of these locks.
+ */
+static DEFINE_MUTEX(rango_irq_lock);
+static atomic_t rango_irq_error = ATOMIC_INIT(0);
+static bool rango_watch_unlock;
+
+static void cs35l43_irq_trip(int err)
+{
+	atomic_cmpxchg(&rango_irq_error, 0, err);
+	cs35l43_cutoff_fire("codec fault");
+}
+
 static struct cs35l43_private *rango_amps[2];
 static int cs35l43_pair_off(struct cs35l43_private *amp, int fault);
 
@@ -1225,28 +1238,39 @@ static int cs35l43_hibernate_dapm(struct snd_soc_dapm_widget *w,
 
 static int cs35l43_trial_valid(u64 end);
 
+/*
+ * K2 regmap calls writeable_reg from _regmap_write for each element
+ * (can_multi_write=false). Check again under the map lock. Only the
+ * issuing task can use this guard; never suppress PDN or key relock.
+ */
+static struct task_struct *rango_writer;
+static u64 rango_write_end;
+
+bool cs35l43_trial_writeable(struct device *dev, unsigned int reg)
+{
+	if (READ_ONCE(rango_writer) != current)
+		return true;
+	return !cs35l43_trial_valid(rango_write_end);
+}
+
 static int cs35l43_patch(struct cs35l43_private *a, bool up, u64 end)
 {
 	struct regmap *map = a->regmap;
 	int ret;
 
+	lockdep_assert_held(&rango_lock);
 	if (up) {
-		unsigned int i;
-
-		/* Do not follow a stalled key transfer with a power-up write. */
-		for (i = 0; i < ARRAY_SIZE(cs35l43_pup_patch); i++) {
-			ret = cs35l43_trial_valid(end);
-			if (ret)
-				break;
-			ret = regmap_multi_reg_write_bypassed(map, &cs35l43_pup_patch[i], 1);
-			if (ret)
-				break;
-		}
-	} else {
-		/* Shutdown and key relock must remain possible after cancellation. */
-		ret = regmap_multi_reg_write_bypassed(map, cs35l43_pdn_patch,
-						     ARRAY_SIZE(cs35l43_pdn_patch));
+		ret = cs35l43_trial_valid(end);
+		if (ret)
+			return ret;
+		rango_write_end = end;
+		WRITE_ONCE(rango_writer, current);
 	}
+	ret = regmap_multi_reg_write_bypassed(map, up ? cs35l43_pup_patch : cs35l43_pdn_patch,
+					     up ? ARRAY_SIZE(cs35l43_pup_patch) :
+						  ARRAY_SIZE(cs35l43_pdn_patch));
+	if (up)
+		WRITE_ONCE(rango_writer, NULL);
 	if (ret) {
 		/* Even a failed key transfer may have reached silicon. */
 		regmap_write(map, 0x40, 0xcc);
@@ -1263,6 +1287,8 @@ static int cs35l43_verify_off(struct regmap *map)
 	err = prot_expect(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0);
 	return ret ?: err;
 }
+
+static int cs35l43_end_watch(void);
 
 static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 {
@@ -1289,6 +1315,8 @@ static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 					  CS35L43_AMP_EN_MASK, 0);
 		}
 	}
+	err = cs35l43_end_watch();
+	ret = ret ?: err;
 	for (i = 0; i < n; i++) {
 		if (!side[i]->protection->pup_pending)
 			continue;
@@ -1392,7 +1420,8 @@ static int cs35l43_stream_valid(u64 end)
 		    a->protection->epoch != epoch)
 			return -ECANCELED;
 	}
-	return ktime_get_boottime_ns() >= end ? -ETIMEDOUT : 0;
+	return atomic_read(&rango_irq_error) ?:
+	       (ktime_get_boottime_ns() >= end ? -ETIMEDOUT : 0);
 }
 
 /* Only the pre-arm PLAY path may check the stream alone. */
@@ -1459,6 +1488,8 @@ static int cs35l43_stage_a(struct cs35l43_trial *t)
 	if (ret)
 		return ret;
 	t->armed = true;
+	scoped_guard(mutex, &rango_irq_lock)
+		rango_watch_unlock = true;
 	t->end = start + CS35L43_TRIAL_NS;
 	for (i = 0; i < 2; i++)
 		t->end = min(t->end, rango_amps[i]->protection->zero_deadline);
@@ -1482,7 +1513,10 @@ static int cs35l43_stage_a(struct cs35l43_trial *t)
 		if (ret)
 			return ret;
 		a->amp_powered = true;
+		rango_write_end = t->end;
+		WRITE_ONCE(rango_writer, current);
 		ret = regmap_write(a->regmap, CS35L43_GLOBAL_ENABLES, 1);
+		WRITE_ONCE(rango_writer, NULL);
 		if (ret)
 			return ret;
 		ret = cs35l43_pair_sample(t, i ? "global-both" : "global-left");
@@ -1496,6 +1530,26 @@ static int cs35l43_stage_a(struct cs35l43_trial *t)
 			return ret;
 	}
 	return cs35l43_pair_sample(t, "confirm");
+}
+
+/* The last live EINT2 sample precedes the intentional PDN edge. */
+static int cs35l43_end_watch(void)
+{
+	int i, ret;
+
+	guard(mutex)(&rango_irq_lock);
+	if (!rango_watch_unlock)
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		ret = prot_expect(rango_amps[i]->regmap, CS35L43_IRQ1_EINT_2,
+				  CS35L43_PLL_UNLOCK_FLAG_RISE_EINT1_MASK, 0);
+		if (ret) {
+			cs35l43_irq_trip(ret);
+			break;
+		}
+	}
+	rango_watch_unlock = false;
+	return atomic_read(&rango_irq_error);
 }
 
 /* Both sides present, verified off and paused, in the trial's generation. */
@@ -1517,6 +1571,8 @@ static bool cs35l43_trial_clean(void)
 
 static int cs35l43_trial_finish(int ret)
 {
+	guard(mutex)(&rango_irq_lock);
+	ret = ret ?: atomic_read(&rango_irq_error);
 	if (!ret && cs35l43_trial_clean() && cs35l43_cutoff_armed())
 		return cs35l43_cutoff_disarm();
 
@@ -1839,26 +1895,56 @@ static const struct snd_soc_dapm_route cs35l43_audio_map[] = {
 };
 
 
+/* Called with rango_irq_lock only. Record faults before waiting for
+ * rango_lock, before any W1C and before logging or further bus reads.
+ */
+static int cs35l43_irq_sample(struct cs35l43_private *amp, u32 *status, u32 *masks)
+{
+	int i, ret;
+
+	for (i = 0; i < 3; i++) {
+		ret = regmap_read(amp->regmap, CS35L43_IRQ1_EINT_1 + 4 * i, &status[i]);
+		if (ret)
+			goto fault;
+		if ((!i && (status[i] & GENMASK(29, 18))) ||
+		    (i == 2 && (status[i] & 0x400c1)))
+			cs35l43_irq_trip(-EIO);
+		if (i == 1 && rango_watch_unlock &&
+		    (status[i] & CS35L43_PLL_UNLOCK_FLAG_RISE_EINT1_MASK))
+			cs35l43_irq_trip(-ENOLINK);
+
+		ret = regmap_read(amp->regmap, CS35L43_IRQ1_MASK_1 + 4 * i, &masks[i]);
+		if (ret)
+			goto fault;
+		if (!i && (status[i] & ~masks[i] & CS35L43_DSP_VIRTUAL2_MBOX_WR_EINT1_MASK))
+			cs35l43_irq_trip(-EIO);
+	}
+	return 0;
+fault:
+	cs35l43_irq_trip(ret);
+	return ret;
+}
+
 static irqreturn_t cs35l43_irq(int irq, void *data)
 {
 	struct cs35l43_private *cs35l43 = data;
 	unsigned int status[3], masks[3];
-	int ret = IRQ_NONE, i;
+	int ret = IRQ_NONE, err;
+	bool inhibit;
 
 	pm_runtime_get_sync(cs35l43->dev);
 
-	for (i = 0; i < ARRAY_SIZE(status); i++) {
-		if (regmap_read(cs35l43->regmap, CS35L43_IRQ1_EINT_1 + 4 * i, &status[i]) ||
-		    regmap_read(cs35l43->regmap, CS35L43_IRQ1_MASK_1 + 4 * i, &masks[i])) {
-			cs35l43_inhibit(cs35l43);
-			goto done;
-		}
+	scoped_guard(mutex, &rango_irq_lock) {
+		err = cs35l43_irq_sample(cs35l43, status, masks);
+		inhibit = atomic_read(&rango_irq_error);
 	}
+	if (inhibit)
+		cs35l43_inhibit(cs35l43);
+	if (err)
+		goto done;
 	if (status[2] & 0x400c1)
 		dev_err_ratelimited(cs35l43->dev, "protection fault EINT3=%#x\n",
 				    status[2] & 0x400c1);
-	if ((status[0] & GENMASK(29, 18)) || (status[2] & 0x400c1))
-		cs35l43_inhibit(cs35l43);
 
 	/* Check to see if unmasked bits are active */
 	if (!(status[0] & ~masks[0]) &&
@@ -1893,11 +1979,6 @@ static irqreturn_t cs35l43_irq(int irq, void *data)
 	}
 
 	if (status[1] & CS35L43_PLL_UNLOCK_FLAG_RISE_EINT1_MASK) {
-		/* Normal unlock after both PMDs needs no recovery. */
-		scoped_guard(mutex, &rango_lock) {
-			if (cs35l43->amp_powered)
-				cs35l43_pair_off(cs35l43, -ENOLINK);
-		}
 		dev_info(cs35l43->dev, "PLL Unlock INT\n");
 		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_2,
 				CS35L43_PLL_UNLOCK_FLAG_RISE_EINT1_MASK);
