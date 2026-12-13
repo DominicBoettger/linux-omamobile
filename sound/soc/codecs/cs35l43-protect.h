@@ -603,7 +603,7 @@ static int prot_set_mask(struct regmap *map, u32 reg, u32 value)
  * particular a verified PAUSE can complete teardown after failed PLAY.
  * prot_preloaded() still rejects any further start on the same boot.
  */
-static int prot_live(struct cs35l43_protection *p)
+static int prot_live_until(struct cs35l43_protection *p, u64 end)
 {
 	static const u32 regs[] = {
 		0x2800fa8, 0x2801070, CS35L43_DSP1_SCRATCH1, CS35L43_DSP1_SCRATCH2,
@@ -614,7 +614,14 @@ static int prot_live(struct cs35l43_protection *p)
 	int ret;
 
 	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		if (end) {
+			ret = cs35l43_trial_valid(end);
+			if (ret)
+				return ret;
+		}
 		ret = regmap_read(p->dsp.regmap, regs[i], &value);
+		if (end && (ret || value != (i ? 0 : 2)))
+			return ret ?: -EIO;
 		if (ret) {
 			dev_err(p->dsp.dev, "protection read %#x failed: %d\n", regs[i], ret);
 			return prot_error(p, ret);
@@ -625,6 +632,11 @@ static int prot_live(struct cs35l43_protection *p)
 		}
 	}
 	return 0;
+}
+
+static int prot_live(struct cs35l43_protection *p)
+{
+	return prot_live_until(p, 0);
 }
 
 /* Select by chip select at input validation. Keep the two checks under
@@ -1133,14 +1145,24 @@ fail:
 }
 
 /* GLOBAL is allowed only inside the paired zero-stream observation. */
-static int prot_levels(struct cs35l43_private *amp)
+static int prot_blocks(struct cs35l43_private *amp, bool enabled, u64 end)
 {
 	return prot_peak_check(amp) ?:
+	       (end ? cs35l43_trial_valid(end) : 0) ?:
 	       prot_expect(amp->regmap, CS35L43_REFCLK_INPUT, U32_MAX, CS35L43_TDM0_REF) ?:
+	       (end ? cs35l43_trial_valid(end) : 0) ?:
 	       prot_expect(amp->regmap, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ?:
+	       (end ? cs35l43_trial_valid(end) : 0) ?:
 	       prot_expect(amp->regmap, CS35L43_IRQ1_EINT_3, 0x400c1, 0) ?:
+	       (end ? cs35l43_trial_valid(end) : 0) ?:
 	       prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, amp->amp_powered) ?:
-	       prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x3720);
+	       (end ? cs35l43_trial_valid(end) : 0) ?:
+	       prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x3720 | enabled);
+}
+
+static int prot_levels(struct cs35l43_private *amp)
+{
+	return prot_blocks(amp, false, 0);
 }
 
 static int prot_power(struct cs35l43_private *amp)
