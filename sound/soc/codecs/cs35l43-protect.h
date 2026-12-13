@@ -41,6 +41,15 @@ struct cs35l43_protection {
 	struct spi_device *spi;
 	struct delayed_work monitor;
 	u64 zero_deadline;
+	u32 play_state;
+	u32 status_state;
+	u32 active_state[5];
+	u32 route_reg, route_mask, route_expected, route_actual;
+	int route_rc, active_rc;
+	bool status_sampled;
+	unsigned int active_count;
+	bool play_sampled;
+	bool reported;
 	const struct firmware *delta;
 	const struct firmware *loading_model;
 	size_t model_pos;
@@ -687,6 +696,75 @@ static int prot_preloaded(struct cs35l43_protection *p)
 	return p->error;
 }
 
+/* Trace only the fixed media controls. Never print calibration data. */
+static int prot_route_check(struct cs35l43_private *amp, u32 reg, u32 mask, u32 expected)
+{
+	struct cs35l43_protection *p = amp->protection;
+	u32 v;
+	int ret;
+
+	ret = regmap_read_bypassed(amp->regmap, reg, &v);
+	if (!ret && (v & mask) == expected)
+		return 0;
+	if (!p->route_reg) {
+		p->route_reg = reg;
+		p->route_mask = mask;
+		p->route_expected = expected;
+		p->route_actual = ret ? 0 : v & mask;
+		p->route_rc = ret;
+	}
+
+	return ret ?: -EIO;
+}
+
+/*
+ * Keep the original read order. The first active check follows delta
+ * verification and prot_live(). Subsequent checks include the pair
+ * validation and monitor. Do not retry a transient or print before PAUSE.
+ */
+static int prot_audio_sample(struct cs35l43_protection *p)
+{
+	u32 state;
+	int ret;
+
+	ret = regmap_read_bypassed(p->dsp.regmap, 0x280105c, &state);
+	if (ret) {
+		p->active_rc = ret;
+		return ret;
+	}
+	if (p->active_count < ARRAY_SIZE(p->active_state))
+		p->active_state[p->active_count++] = state;
+	return state == 2 ? 0 : -EIO;
+}
+
+static void prot_report(struct cs35l43_protection *p)
+{
+	unsigned int i;
+
+	if (p->reported || (!p->play_sampled && !p->route_reg))
+		return;
+	p->reported = true;
+	if (p->play_sampled)
+		dev_info(p->dsp.dev, "digital sample mailbox AUDIO_STATE=%u allowed=0xc6\n",
+			 p->play_state);
+	if (p->status_sampled)
+		dev_info(p->dsp.dev, "digital sample status AUDIO_STATE=%u expected=2\n",
+			 p->status_state);
+	if (p->active_rc)
+		dev_err(p->dsp.dev, "digital active AUDIO_STATE read failed: %d\n",
+			p->active_rc);
+	if (p->route_rc)
+		dev_err(p->dsp.dev, "digital route reg=%#x read failed: %d\n",
+			p->route_reg, p->route_rc);
+	else if (p->route_reg)
+		dev_err(p->dsp.dev,
+			"digital route reg=%#x mask=%#x expected=%#x actual=%#x\n",
+			p->route_reg, p->route_mask, p->route_expected, p->route_actual);
+	for (i = 0; i < p->active_count; i++)
+		dev_info(p->dsp.dev, "digital sample active[%u] AUDIO_STATE=%u expected=2\n",
+			 i, p->active_state[i]);
+}
+
 static int prot_active(struct cs35l43_protection *p)
 {
 	int ret;
@@ -697,27 +775,29 @@ static int prot_active(struct cs35l43_protection *p)
 	if (!ret)
 		ret = prot_live(p);
 	if (!ret)
-		ret = prot_expect(p->dsp.regmap, 0x280105c, U32_MAX, 2);
+		ret = prot_audio_sample(p);
 	return prot_error(p, ret);
 }
 
 static int prot_route(struct cs35l43_private *amp)
 {
 	static const u32 inputs[] = { 8, 8, 0x29, 0x19, 0x18, 0x28 };
-	struct regmap *map = amp->regmap;
-	int i;
+	int i, ret;
 
-	for (i = 0; i < ARRAY_SIZE(inputs); i++)
-		if (prot_expect(map, CS35L43_DSP1RX1_INPUT + 4 * i,
-				CS35L43_INPUT_MASK, inputs[i]))
-			return -EIO;
-	if (!cs35l43_within_cap(amp) ||
-	    prot_expect(map, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_MASK, CS35L43_INPUT_DSP_TX5) ||
-	    prot_expect(map, CS35L43_BLOCK_ENABLES, 0x3700, 0x3700) ||
-	    prot_expect(map, CS35L43_ASP_ENABLES1, CS35L43_ASP_RX1_EN_MASK,
-			CS35L43_ASP_RX1_EN_MASK))
+	for (i = 0; i < ARRAY_SIZE(inputs); i++) {
+		ret = prot_route_check(amp, CS35L43_DSP1RX1_INPUT + 4 * i,
+				       CS35L43_INPUT_MASK, inputs[i]);
+		if (ret)
+			return ret;
+	}
+	if (!cs35l43_within_cap(amp))
 		return -EIO;
-	return 0;
+
+	return prot_route_check(amp, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_MASK,
+				CS35L43_INPUT_DSP_TX5) ?:
+	       prot_route_check(amp, CS35L43_BLOCK_ENABLES, 0x3700, 0x3700) ?:
+	       prot_route_check(amp, CS35L43_ASP_ENABLES1, CS35L43_ASP_RX1_EN_MASK,
+				CS35L43_ASP_RX1_EN_MASK);
 }
 
 static int prot_command(struct cs35l43_private *amp, bool play)
@@ -757,6 +837,10 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 	ret = regmap_read(map, 0x280105c, &state);
 	if (ret)
 		goto fail;
+	if (play) {
+		p->play_state = state;
+		p->play_sampled = true;
+	}
 	/* CP4A accepts transient states at this first sample only. */
 	if (state > 7 || !(allowed & BIT(state))) {
 		dev_err(amp->dev, "protection unexpected audio state %u\n", state);
@@ -788,10 +872,12 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 			goto fail;
 		p->applied = true;
 	}
-	phase = "pre-enable";
+	phase = "post-delta active";
 	ret = prot_active(p);
-	if (!ret)
-		ret = prot_route(amp);
+	if (ret)
+		goto fail;
+	phase = "route";
+	ret = prot_route(amp);
 	if (ret)
 		goto fail;
 	return 0;

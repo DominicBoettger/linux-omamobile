@@ -325,13 +325,17 @@ static int cs35l43_read_levels(struct cs35l43_private *cs35l43,
 	int ret;
 
 	ret = regmap_read_bypassed(cs35l43->regmap, CS35L43_AMP_GAIN, &v);
-	if (ret)
+	if (ret) {
+		dev_err(cs35l43->dev, "digital amp gain read failed: %d\n", ret);
 		return ret;
+	}
 	*gain = (v & CS35L43_AMP_GAIN_PCM_MASK) >> CS35L43_AMP_GAIN_PCM_SHIFT;
 
 	ret = regmap_read_bypassed(cs35l43->regmap, CS35L43_AMP_CTRL, &v);
-	if (ret)
+	if (ret) {
+		dev_err(cs35l43->dev, "digital PCM volume read failed: %d\n", ret);
 		return ret;
+	}
 	/* 11-bit two's complement in 0.25 dB steps, 0 = 0 dB = control 817 */
 	*pcm = sign_extend32((v & CS35L43_AMP_VOL_PCM_MASK) >>
 			     CS35L43_AMP_VOL_PCM_SHIFT, 10) + CS35L43_PCM_VOL_0DB;
@@ -380,9 +384,10 @@ static bool cs35l43_within_cap(struct cs35l43_private *cs35l43)
 	unsigned int gain, src;
 	int pcm;
 
-	if (cs35l43_read_levels(cs35l43, &gain, &pcm) ||
-	    regmap_read_bypassed(cs35l43->regmap, CS35L43_DACPCM1_INPUT, &src)) {
-		dev_err(cs35l43->dev, "amplifier level or source readback failed\n");
+	if (cs35l43_read_levels(cs35l43, &gain, &pcm))
+		return false;
+	if (regmap_read_bypassed(cs35l43->regmap, CS35L43_DACPCM1_INPUT, &src)) {
+		dev_err(cs35l43->dev, "digital PCM source read failed\n");
 		return false;
 	}
 
@@ -390,8 +395,9 @@ static bool cs35l43_within_cap(struct cs35l43_private *cs35l43)
 	if (gain > cs35l43_cap_gain() || pcm > (int)cs35l43_cap_pcm() ||
 	    src != CS35L43_INPUT_DSP_TX5) {
 		dev_err(cs35l43->dev,
-			"amplifier not enabled: Amp Gain %u, Digital PCM Volume %d, PCM Source 0x%02x outside the ceiling\n",
-			gain, pcm, src);
+			"digital route gain=%u max=%u pcm=%d max=%d source=%#x expected=%#x\n",
+			gain, cs35l43_cap_gain(), pcm, (int)cs35l43_cap_pcm(),
+			src, CS35L43_INPUT_DSP_TX5);
 		return false;
 	}
 
@@ -861,8 +867,11 @@ static int cs35l43_log_status(struct cs35l43_private *amp)
 	u32 pm, audio, input, gain, ctrl, irq;
 
 	if (regmap_read(map, 0x2800370, &pm) ||
-	    regmap_read(map, 0x280105c, &audio) || audio != 2 ||
-	    regmap_read(map, CS35L43_DACPCM1_INPUT, &input) ||
+	    regmap_read(map, 0x280105c, &audio))
+		return prot_error(amp->protection, -EIO);
+	amp->protection->status_state = audio;
+	amp->protection->status_sampled = true;
+	if (audio != 2 || regmap_read(map, CS35L43_DACPCM1_INPUT, &input) ||
 	    regmap_read(map, CS35L43_AMP_GAIN, &gain) ||
 	    regmap_read(map, CS35L43_AMP_CTRL, &ctrl) ||
 	    regmap_read(map, CS35L43_IRQ1_EINT_1, &irq) ||
@@ -1141,6 +1150,20 @@ static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 			prot_error(peer->protection, ret);
 		dev_err(amp->dev, "stereo shutdown unverified: %d\n", ret);
 	}
+	/*
+	 * Neither the mailbox nor the host may infer a safe drain from
+	 * EIO. Only a mismatch at the first post-delta sample qualifies,
+	 * once. Both off checks and every necessary PAUSE must pass.
+	 */
+	if (peer && fault && !ret && !amp->protection->reported &&
+	    !peer->protection->reported &&
+	    ((amp->protection->active_count && amp->protection->active_state[0] != 2) ||
+	     (peer->protection->active_count && peer->protection->active_state[0] != 2)) &&
+	    !amp->protection->playing && !peer->protection->playing)
+		dev_info(amp->dev, "digital abort verified both off GLOBAL=0 AMP=0\n");
+	prot_report(amp->protection);
+	if (peer)
+		prot_report(peer->protection);
 	return fault ?: ret;
 }
 
