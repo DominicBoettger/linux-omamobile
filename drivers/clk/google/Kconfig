@@ -17,3 +17,13 @@ config GOOGLE_LGA_GPU_PF_STATE
 	  vote provider backed by CPM power-block OPP discovery.
 	  This driver registers a common clock provider for the GPU PF-state
 	  controller and exports dynamic OPP population for GPU devfreq.
+
+config GOOGLE_LGA_PF_STATE_CLK
+	tristate "Google Laguna CPM PF-state clock"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on GOOGLE_MBA_CPM_INTERFACE
+	help
+	  Enables clocks for Google Tensor G5 (Laguna) domains whose
+	  performance level is set by the Central Power Manager (CPM), such
+	  as the display controller core. Operating points are discovered
+	  through the CPM power-block service.
