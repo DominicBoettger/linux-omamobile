@@ -337,6 +337,8 @@ struct lga_aoc_stream {
 	bool idle_pending;
 	u8 pending_sink;
 	atomic64_t progress;
+	atomic_t failed;
+	u64 first_deadline;
 	int stop_error;
 	struct mutex cap_lock;
 	struct delayed_work expire;
@@ -450,7 +452,7 @@ static ssize_t duplex_read(struct file *file, struct kobject *kobj,
 		return -EPERM;
 	if (!smp_load_acquire(&a->pb.closed) || !smp_load_acquire(&a->cap.closed))
 		return -EBUSY;
-	if (a->overflow || a->pb.overflow_error || a->pb.stop_error || a->cap.stop_error)
+	if (a->overflow || atomic_read(&a->cap.failed) || a->pb.overflow_error || a->pb.stop_error || a->cap.stop_error)
 		return -EIO;
 	return memory_read_from_buffer(buf, n, &off, a->events,
 				       a->count * sizeof(*a->events));
@@ -680,6 +682,13 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		   cmd_len == sizeof(struct lga_aoc_cmd_out_source) &&
 		   !((struct lga_aoc_cmd_out_source *)cmd_buf)->on;
 	bool clean, exact_tx;
+	bool stopping = is_input && (cmd_id == LGA_AOC_CMD_IN_AP_STOP ||
+				     cmd_id == LGA_AOC_CMD_IN_MIC_PWR_OFF);
+	bool strict = stopping || (!is_input &&
+			((cmd_id == LGA_AOC_CMD_OUT_BIND2 &&
+			  !((struct lga_aoc_cmd_out_bind2 *)cmd_buf)->bind) ||
+			 (cmd_id == LGA_AOC_CMD_OUT_SINK2 &&
+			  ((struct lga_aoc_cmd_out_sink2 *)cmd_buf)->mode == LGA_AOC_SINK_MODE_IDLE)));
 
 	if (!lga_aoc_is_online(audio->aoc_dev))
 		return -ENODEV;
@@ -715,7 +724,7 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 				       rx_buf, LGA_AOC_AUDIO_RSP_MAX);
 		if (ret <= 0)
 			break;
-		if (debug_cmd)
+		if (debug_cmd && !is_input)
 			dev_info(audio->dev,
 				 "cmd drain [%s] stale len=%zd: %*ph\n",
 				 ctrl->name, ret,
@@ -723,6 +732,11 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 	}
 
 	clean = !i && ret == -EAGAIN;
+	if (is_input && !stopping && (!clean || atomic_read(&audio->cap.failed) ||
+	    ktime_get_boottime_ns() >= audio->cap.zero_deadline)) {
+		ret = -EPROTO;
+		goto out_unlock;
+	}
 	seq = atomic_inc_return(&audio->cmd_seq) & 0xff;
 	if (!seq)
 		seq = atomic_inc_return(&audio->cmd_seq) & 0xff;
@@ -733,13 +747,13 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 	hdr->id = cpu_to_le16(cmd_id);
 	hdr->reply = 0;
 
-	if (debug_cmd)
+	if (debug_cmd && !is_input)
 		dev_info(audio->dev, "cmd tx [%s] id=%u seq=%u len=%zu\n",
 			 ctrl->name, cmd_id, seq, cmd_len);
 
 	ret = lga_aoc_ipc_write_timeout(audio->aoc_dev, ctrl->index,
 					cmd_buf, cmd_len,
-					msecs_to_jiffies(LGA_AOC_AUDIO_TX_TIMEOUT_MS));
+					msecs_to_jiffies(is_input ? 20 : LGA_AOC_AUDIO_TX_TIMEOUT_MS));
 	if (ret < 0) {
 		dev_warn(audio->dev, "cmd tx [%s] id=%u failed: %zd\n",
 			 ctrl->name, cmd_id, ret);
@@ -747,11 +761,11 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 	}
 
 	exact_tx = ret == cmd_len;
-	if (is_input && (!exact_tx || !clean)) {
+	if ((is_input || strict) && !exact_tx) {
 		ret = -EPROTO;
 		goto out_unlock;
 	}
-	deadline = jiffies + msecs_to_jiffies(LGA_AOC_AUDIO_CMD_TIMEOUT_MS);
+	deadline = jiffies + msecs_to_jiffies(is_input ? 50 : LGA_AOC_AUDIO_CMD_TIMEOUT_MS);
 	for (;;) {
 		struct lga_aoc_audio_hdr *rhdr;
 		long rem = deadline - jiffies;
@@ -792,7 +806,7 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		}
 		if (ret < (ssize_t)sizeof(*rhdr)) {
 			clean = false;
-			if (debug_cmd)
+			if (debug_cmd && !is_input)
 				dev_info(audio->dev,
 					 "cmd rx [%s] req_id=%u short len=%zd: %*ph\n",
 					 ctrl->name, cmd_id, ret,
@@ -810,8 +824,13 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		 */
 		rhdr = (struct lga_aoc_audio_hdr *)rx_buf;
 		rx_id = le16_to_cpu(rhdr->id);
+		if (strict && (rx_id != cmd_id || rhdr->cntr != seq ||
+			       le16_to_cpu(rhdr->len) != ret || ret != cmd_len)) {
+			ret = -EPROTO;
+			goto out_unlock;
+		}
 		reply = (s16)le16_to_cpu(rhdr->reply);
-		if (debug_cmd) {
+		if (debug_cmd && !is_input) {
 			if (rx_id != cmd_id || reply < 0)
 				dev_info(audio->dev,
 					 "cmd rx [%s] req_id=%u rx_id=%u seq=%u rx_seq=%u reply=%d len=%zd: %*ph\n",
@@ -885,8 +904,14 @@ static int lga_aoc_set_mic_power(struct lga_aoc_audio *audio, u8 mic_mask,
 			continue;
 
 		cmd.mic_index = i;
+		if (on)
+			audio->cap.powered_mics |= BIT(i);
 		rc = lga_aoc_audio_cmd(audio, true, cmd_id, &cmd, sizeof(cmd),
 				       NULL, 0);
+		if (rc && on)
+			return rc;
+		if (!rc && !on)
+			audio->cap.powered_mics &= ~BIT(i);
 		if (rc < 0 && !ret)
 			ret = rc;
 	}
@@ -987,9 +1012,8 @@ static int lga_aoc_capture_teardown(struct lga_aoc_stream *st)
 	int ret;
 	struct lga_aoc_audio *audio = st->audio;
 
-	if (st->zero_started && ktime_get_boottime_ns() >= st->zero_deadline &&
-	    !st->stop_error)
-		st->stop_error = -ETIMEDOUT;
+	if (atomic_read(&st->failed))
+		duplex_error(st, -EIO);
 	if (st->active_in_aoc) {
 		struct lga_aoc_audio_hdr stop_cmd = { };
 
@@ -1008,6 +1032,15 @@ static int lga_aoc_capture_teardown(struct lga_aoc_stream *st)
 		else if (!st->stop_error)
 			st->stop_error = ret;
 	}
+	if (st->configured || st->stop_error) {
+		u64 now = ktime_get_boottime_ns();
+
+		if (now >= st->zero_deadline + 500 * NSEC_PER_MSEC)
+			duplex_error(st, -ETIMEDOUT);
+		dev_info(audio->dev, "duplex stop at=%llu limit=%llu pending=%u mics=%u rc=%d\n",
+			 now, st->zero_deadline + 500 * NSEC_PER_MSEC,
+			 st->active_in_aoc, st->powered_mics, st->stop_error);
+	}
 	st->configured = false;
 	if (st->stop_error)
 		dev_err(audio->dev, "duplex capture failed rc=%d pending=%u mics=%u\n",
@@ -1022,6 +1055,7 @@ static void duplex_expire(struct work_struct *work)
 
 	bool xrun;
 
+	atomic_set(&st->failed, 1);
 	scoped_guard(mutex, &st->cap_lock) {
 		xrun = atomic_xchg(&st->running, 0);
 		duplex_error(st, -ETIMEDOUT);
@@ -1038,8 +1072,21 @@ static bool duplex_fresh(struct lga_aoc_stream *cap)
 	u64 last = atomic64_read(&cap->progress);
 	u64 now = ktime_get_boottime_ns();
 
-	return atomic_read(&cap->running) && last && now >= last &&
+	return !atomic_read(&cap->failed) && atomic_read(&cap->running) && last && now >= last &&
 	       now - last < 25 * NSEC_PER_MSEC && now < cap->zero_deadline;
+}
+
+static bool duplex_progress(struct lga_aoc_stream *st, u64 now, bool data)
+{
+	u64 last = atomic64_read(&st->progress);
+
+	if (atomic_read(&st->failed) || now >= st->zero_deadline ||
+	    (!last && now >= st->first_deadline) ||
+	    (last && (now < last || now - last >= 25 * NSEC_PER_MSEC)))
+		return false;
+	if (data)
+		atomic64_set(&st->progress, now);
+	return true;
 }
 
 static int lga_aoc_playback_setup(struct lga_aoc_stream *st,
@@ -1198,7 +1245,6 @@ static int lga_aoc_capture_setup(struct lga_aoc_stream *st,
 
 	if (cap_src || mic_mask != 7 || !ep_setup2)
 		return -EINVAL;
-	st->powered_mics = mic_mask;
 	ret = lga_aoc_set_mic_power(audio, mic_mask, true);
 	if (ret)
 		goto err_mics;
@@ -1419,7 +1465,7 @@ static int lga_aoc_capture_pump(void *data)
 					 kthread_should_stop() ||
 					 atomic_read(&st->running));
 
-		while (!kthread_should_stop() && atomic_read(&st->running)) {
+		while (!kthread_should_stop() && atomic_read_acquire(&st->running)) {
 			struct snd_pcm_substream *sub = st->substream;
 			struct snd_pcm_runtime *rt;
 			size_t buf_bytes, period_bytes, pos, chunk;
@@ -1457,11 +1503,10 @@ static int lga_aoc_capture_pump(void *data)
 							 poll);
 			memzero_explicit(st->scratch, LGA_AOC_AUDIO_PUMP_CHUNK_MAX);
 			if (nread > 0 && nread <= chunk && !(nread % 4) &&
-			    ktime_get_boottime_ns() < st->zero_deadline) {
+			    duplex_progress(st, ktime_get_boottime_ns(), true)) {
 				memset(rt->dma_area + pos, 0, nread);
 				st->zero_bytes += nread;
 				duplex_log(st, 3, before, st->zero_bytes);
-				atomic64_set(&st->progress, ktime_get_boottime_ns());
 				pos = (pos + nread) % buf_bytes;
 				atomic_set(&st->xfer_pos, pos);
 				st->period_accum += nread;
@@ -1471,7 +1516,9 @@ static int lga_aoc_capture_pump(void *data)
 						snd_pcm_period_elapsed(sub);
 				}
 			} else if (((nread != -ETIMEDOUT && nread != -EAGAIN) ||
-				    !duplex_fresh(st)) && atomic_read(&st->running)) {
+				    !duplex_progress(st, ktime_get_boottime_ns(), false)) &&
+				   atomic_read(&st->running)) {
+				atomic_set(&st->failed, 1);
 				mod_delayed_work(system_wq, &st->expire, 0);
 			}
 
@@ -1677,8 +1724,8 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 	if (st->zero_started || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
 	st->zero_started = true;
-	st->zero_deadline = ktime_get_boottime_ns() + 5ULL * NSEC_PER_SEC;
-	schedule_delayed_work(&st->expire, msecs_to_jiffies(5000));
+	st->zero_deadline = ktime_get_boottime_ns() + 4500 * NSEC_PER_MSEC;
+	schedule_delayed_work(&st->expire, msecs_to_jiffies(4500));
 	st->stop_error = lga_aoc_capture_setup(st, substream->runtime);
 	if (!st->stop_error && ktime_get_boottime_ns() >= st->zero_deadline)
 		st->stop_error = -ETIMEDOUT;
@@ -1802,7 +1849,8 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 				st->stop_error = ret ?: -ETIMEDOUT;
 				return lga_aoc_capture_teardown(st);
 			}
-			atomic_set(&st->running, 1);
+			st->first_deadline = ktime_get_boottime_ns() + 100 * NSEC_PER_MSEC;
+			atomic_set_release(&st->running, 1);
 			wake_up(&st->pump_wq);
 			return 0;
 		}
