@@ -877,6 +877,13 @@
 		google,lpcm-id = <0x8>;
 	};
 
+	fabrt_freq: fabrt-freq {
+		compatible = "google,lga-mem-fabric";
+		mboxes = <&goog_mba_cpm_iface>;
+		google,domain-name = "fabrt";
+		google,lpcm-id = <0xb>;
+	};
+
 	da9188mfd: pmic {
 		compatible = "google,da9188mfd";
 
