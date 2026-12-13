@@ -76,7 +76,7 @@ struct pvr_free_list {
 	struct mutex lock;
 
 	/** @fw_id: Firmware ID for this object. */
-	u32 fw_id;
+	unsigned long fw_id;
 
 	/** @current_pages: Current number of pages in free list. */
 	u32 current_pages;
@@ -167,9 +167,12 @@ pvr_free_list_lookup(struct pvr_file *pvr_file, u32 handle)
  *  * %NULL on failure (object does not exist in list, or is not a free list)
  */
 static __always_inline struct pvr_free_list *
-pvr_free_list_lookup_id(struct pvr_device *pvr_dev, u32 id)
+pvr_free_list_lookup_id(struct pvr_device *pvr_dev, u64 id)
 {
 	struct pvr_free_list *free_list;
+
+	if (id > ULONG_MAX)
+		return NULL;
 
 	xa_lock(&pvr_dev->free_list_ids);
 
