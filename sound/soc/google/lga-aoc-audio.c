@@ -33,6 +33,8 @@
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 
+#include <soc/google/modem_notifier.h>
+
 #define LGA_AOC_AUDIO_DRV_NAME		"lga-aoc-audio"
 #define LGA_AOC_AUDIO_DAI_NAME		"lga-aoc-pcm-dai"
 
@@ -86,8 +88,12 @@
 #define LGA_AOC_CMD_OUT_GET_DSP_STATE	233
 #define LGA_AOC_CMD_OUT_GET_SINK_STATE	234
 #define LGA_AOC_CMD_OUT_GET_SINK_BITMAPS	245
+#define LGA_AOC_CMD_OUT_MODEM_START	256
+#define LGA_AOC_CMD_OUT_MODEM_STOP	257
 #define LGA_AOC_CMD_OUT_SINK2		270
 #define LGA_AOC_CMD_OUT_BIND2		271
+#define LGA_AOC_CMD_OUT_DSP_MODE_SET	277
+#define LGA_AOC_CMD_OUT_DSP_MODE_GET	278
 #define LGA_AOC_CMD_OUT_EP_SETUP2	298
 
 /* AoC audio_input_control command IDs */
@@ -95,10 +101,12 @@
 #define LGA_AOC_CMD_IN_MIC_PWR_OFF	204
 #define LGA_AOC_CMD_IN_AP_START		208
 #define LGA_AOC_CMD_IN_AP_STOP		209
+#define LGA_AOC_CMD_IN_MODEM_STOP	211
 #define LGA_AOC_CMD_IN_MIC_SET_PARAMS	224
 #define LGA_AOC_CMD_IN_MIC_START_DATA	293
 #define LGA_AOC_CMD_IN_SET_PARAM	233
 #define LGA_AOC_CMD_IN_GET_PARAM	235
+#define LGA_AOC_CMD_IN_MODEM_START2	324
 #define LGA_AOC_CMD_IN_MIC_SET_PARAMS2	359
 
 /* AoC audio output sink identifiers */
@@ -141,7 +149,17 @@
 #define LGA_AOC_UC_AUDIO_RECORD		8	/* IN_MIC_SET_PARAMS2 channel */
 #define LGA_AOC_IN_BLOCK_MIC		139
 #define LGA_AOC_IN_KEY_PDM_LIST		0	/* val: the 4 interleaving bytes */
+#define LGA_AOC_IN_KEY_VOICE_PDM_LIST	1	/* the same, for the modem uplink */
 #define LGA_AOC_IN_KEY_MIC_HEALTH	16	/* read at each stop, diagnosis */
+
+/*
+ * Cellular voice: the modem downlink is bind source 8, the AoC DSP runs in
+ * Telephony mode (2) during a call, and MODEM_INPUT_START_2 index 0 is the
+ * built-in microphones.
+ */
+#define LGA_AOC_VOICE_SRC		8
+#define LGA_AOC_DSP_MODE_TELEPHONY	2
+#define LGA_AOC_MODEM_IN_BUILTIN	0
 
 /* AoC channel metadata format encodings */
 #define LGA_AOC_FMT_FIXED_POINT		1
@@ -290,6 +308,17 @@ struct lga_aoc_cmd_out_sink_bitmaps {
 	__le16 bitmap[LGA_AOC_SINK_BITMAPS];
 } __packed;
 
+struct lga_aoc_cmd_out_dsp_mode {
+	struct lga_aoc_audio_hdr hdr;
+	u8 mode;
+} __packed;
+
+struct lga_aoc_cmd_in_modem_start2 {
+	struct lga_aoc_audio_hdr hdr;
+	u8 mic_input_source;
+	u8 ref_input_source;
+} __packed;
+
 struct lga_aoc_cmd_in_mic_pwr {
 	struct lga_aoc_audio_hdr hdr;
 	u8 mic_index;
@@ -368,6 +397,38 @@ struct lga_aoc_stream {
 	u8 ep_idx;
 	u8 bound_sink;
 	u8 powered_mics;
+	/*
+	 * Playback: a sink whose unbind or idle the AoC has not confirmed.
+	 * It keeps its TDM0 claim until a later settle confirms both.
+	 */
+	u8 pending_sink;
+	bool unbind_pending;
+	bool idle_pending;
+};
+
+/* Who owns TDM0, the speaker sink's wire to the amplifiers */
+enum lga_aoc_tdm0_user {
+	LGA_AOC_TDM0_FREE,
+	LGA_AOC_TDM0_MEDIA,
+	LGA_AOC_TDM0_VOICE,
+};
+
+/*
+ * Cellular call state. A flag is set before its command is sent and
+ * cleared only after the command that undoes it succeeded, or when the
+ * AoC refused the command itself: a timed-out command may have been
+ * applied.
+ */
+struct lga_aoc_voice {
+	struct mutex lock;	/* Serializes call start and stop */
+	bool active;
+	bool faulted;
+	bool mode_saved;
+	bool mic_started;
+	bool bound;
+	bool notified;
+	bool modem_started;
+	u8 mode_before;
 };
 
 struct lga_aoc_audio {
@@ -392,6 +453,9 @@ struct lga_aoc_audio {
 	bool pb_unmuted;
 	u32 pb_volume;
 	u8 mic_mask;
+	enum lga_aoc_tdm0_user tdm0_user;
+
+	struct lga_aoc_voice voice;
 
 	struct lga_aoc_stream pb;
 	struct lga_aoc_stream cap;
@@ -811,6 +875,13 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 				  rsp_buf, rsp_len, false);
 }
 
+static int lga_aoc_audio_strict(struct lga_aoc_audio *audio, bool is_input,
+				u16 cmd_id, void *cmd_buf, size_t cmd_len)
+{
+	return lga_aoc_audio_xfer(audio, is_input, cmd_id, cmd_buf, cmd_len,
+				  NULL, 0, true);
+}
+
 /* A strict exchange; the whole reply replaces the command in cmd_buf. */
 static int lga_aoc_audio_query(struct lga_aoc_audio *audio, bool is_input,
 			       u16 cmd_id, void *cmd_buf, size_t cmd_len)
@@ -860,14 +931,46 @@ static int lga_aoc_set_mic_power(struct lga_aoc_audio *audio, u8 mic_mask,
 	return ret;
 }
 
-static int lga_aoc_amp_clock(struct lga_aoc_stream *st, bool running)
+static const char *const lga_aoc_tdm0_user_names[] = {
+	[LGA_AOC_TDM0_FREE] = "free",
+	[LGA_AOC_TDM0_MEDIA] = "media",
+	[LGA_AOC_TDM0_VOICE] = "voice",
+};
+
+/* Owner changes and refusals are logged, so the journal shows who held TDM0. */
+static int lga_aoc_tdm0_claim(struct lga_aoc_audio *audio,
+			      enum lga_aoc_tdm0_user user)
 {
-	struct lga_aoc_audio *audio = st->audio;
+	guard(mutex)(&audio->mixer_lock);
+	if (audio->tdm0_user != LGA_AOC_TDM0_FREE && audio->tdm0_user != user) {
+		dev_info_ratelimited(audio->dev, "TDM0 busy: %s owns it, %s refused\n",
+				     lga_aoc_tdm0_user_names[audio->tdm0_user],
+				     lga_aoc_tdm0_user_names[user]);
+		return -EBUSY;
+	}
+	if (audio->tdm0_user != user)
+		dev_info(audio->dev, "TDM0 owner: %s\n",
+			 lga_aoc_tdm0_user_names[user]);
+	audio->tdm0_user = user;
+	return 0;
+}
+
+static void lga_aoc_tdm0_release(struct lga_aoc_audio *audio,
+				 enum lga_aoc_tdm0_user user)
+{
+	guard(mutex)(&audio->mixer_lock);
+	if (audio->tdm0_user == user) {
+		audio->tdm0_user = LGA_AOC_TDM0_FREE;
+		dev_info(audio->dev, "TDM0 owner: free (was %s)\n",
+			 lga_aoc_tdm0_user_names[user]);
+	}
+}
+
+static int lga_aoc_tdm0_clock(struct lga_aoc_audio *audio, bool running)
+{
 	struct snd_soc_dai *dai;
 	int i, ret = 0;
 
-	if (!audio->use_dpcm || st->bound_sink != LGA_AOC_SINK_SPEAKER)
-		return 0;
 	if (!audio->tdm0)
 		return -ENODEV;
 
@@ -882,6 +985,15 @@ static int lga_aoc_amp_clock(struct lga_aoc_stream *st, bool running)
 		}
 	}
 	return ret;
+}
+
+static int lga_aoc_amp_clock(struct lga_aoc_stream *st, bool running)
+{
+	struct lga_aoc_audio *audio = st->audio;
+
+	if (!audio->use_dpcm || st->bound_sink != LGA_AOC_SINK_SPEAKER)
+		return 0;
+	return lga_aoc_tdm0_clock(audio, running);
 }
 
 static int lga_aoc_playback_stop(struct lga_aoc_stream *st)
@@ -907,6 +1019,63 @@ static int lga_aoc_playback_stop(struct lga_aoc_stream *st)
 	return ret;
 }
 
+/*
+ * Confirm the unbind and the idle sink left by an earlier teardown or
+ * failed setup, in strict exchanges. Only then is the sink free, and
+ * with it TDM0 for the speaker sink. A failure keeps both and is returned,
+ * so that no new setup starts on top of an unconfirmed binding.
+ */
+static int lga_aoc_playback_settle(struct lga_aoc_stream *st)
+{
+	struct lga_aoc_audio *audio = st->audio;
+	u8 sink = st->pending_sink;
+	int ret;
+
+	if (sink >= LGA_AOC_SINK_NONE)
+		return 0;
+
+	if (st->unbind_pending) {
+		struct lga_aoc_cmd_out_bind2 bind_cmd = {
+			.src = st->ep_idx,
+			.dst = sink,
+			.bind = 0,
+		};
+
+		ret = lga_aoc_audio_strict(audio, false, LGA_AOC_CMD_OUT_BIND2,
+					   &bind_cmd, sizeof(bind_cmd));
+		if (ret)
+			return ret;
+		st->unbind_pending = false;
+	}
+
+	if (st->idle_pending) {
+		struct lga_aoc_cmd_out_sink2 sink_cmd = {
+			.sink = sink,
+			.mode = LGA_AOC_SINK_MODE_IDLE,
+			.timestamping = 0,
+		};
+
+		ret = lga_aoc_audio_strict(audio, false, LGA_AOC_CMD_OUT_SINK2,
+					   &sink_cmd, sizeof(sink_cmd));
+		if (ret)
+			return ret;
+		st->idle_pending = false;
+	}
+
+	st->pending_sink = LGA_AOC_SINK_NONE;
+	if (sink == LGA_AOC_SINK_SPEAKER)
+		lga_aoc_tdm0_release(audio, LGA_AOC_TDM0_MEDIA);
+	return 0;
+}
+
+static void lga_aoc_playback_pend(struct lga_aoc_stream *st, u8 sink,
+				  bool unbind)
+{
+	st->pending_sink = sink;
+	st->unbind_pending = unbind;
+	st->idle_pending = true;
+}
+
 static int lga_aoc_playback_teardown(struct lga_aoc_stream *st)
 {
 	struct lga_aoc_audio *audio = st->audio;
@@ -925,27 +1094,9 @@ static int lga_aoc_playback_teardown(struct lga_aoc_stream *st)
 	st->configured = false;
 	mutex_unlock(&audio->mixer_lock);
 
-	if (!was_configured)
-		return 0;
-
-	if (sink < LGA_AOC_SINK_NONE) {
-		struct lga_aoc_cmd_out_bind2 bind_cmd = {
-			.src = st->ep_idx,
-			.dst = sink,
-			.bind = 0,
-		};
-		struct lga_aoc_cmd_out_sink2 sink_cmd = {
-			.sink = sink,
-			.mode = LGA_AOC_SINK_MODE_IDLE,
-			.timestamping = 0,
-		};
-
-		lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_BIND2,
-				  &bind_cmd, sizeof(bind_cmd), NULL, 0);
-		lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SINK2,
-				  &sink_cmd, sizeof(sink_cmd), NULL, 0);
-	}
-	return 0;
+	if (was_configured && sink < LGA_AOC_SINK_NONE)
+		lga_aoc_playback_pend(st, sink, true);
+	return lga_aoc_playback_settle(st);
 }
 
 static void lga_aoc_capture_health(struct lga_aoc_audio *audio)
@@ -1012,6 +1163,18 @@ static int lga_aoc_playback_setup(struct lga_aoc_stream *st,
 	vol = audio->pb_unmuted ? audio->pb_volume : 0;
 	mutex_unlock(&audio->mixer_lock);
 
+	/* Nothing new starts on top of an unconfirmed binding. */
+	ret = lga_aoc_playback_settle(st);
+	if (ret)
+		return ret;
+
+	/* A cellular call owns TDM0 until it ends. */
+	if (sink == LGA_AOC_SINK_SPEAKER) {
+		ret = lga_aoc_tdm0_claim(audio, LGA_AOC_TDM0_MEDIA);
+		if (ret)
+			return ret;
+	}
+
 	ep_cmd.address = 0;
 	ep_cmd.watermark = cpu_to_le32(LGA_AOC_EP_DEFAULT_WATERMARK);
 	ep_cmd.length = 0;
@@ -1027,7 +1190,7 @@ static int lga_aoc_playback_setup(struct lga_aoc_stream *st,
 	ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_EP_SETUP,
 				&ep_cmd, sizeof(ep_cmd), NULL, 0);
 	if (ret < 0)
-		return ret;
+		goto err_release;
 
 	if (ep_setup2) {
 		struct lga_aoc_cmd_out_ep_setup2 ep2_cmd = {
@@ -1058,18 +1221,24 @@ static int lga_aoc_playback_setup(struct lga_aoc_stream *st,
 			.bind = 1,
 		};
 
-		ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SINK2,
-					&sink_cmd, sizeof(sink_cmd), NULL, 0);
-		if (ret < 0)
-			return ret;
-
-		ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_BIND2,
-					&bind_cmd, sizeof(bind_cmd), NULL, 0);
+		/*
+		 * Keep the sink pending unless the AoC refused a step in an
+		 * attributed reply; settle frees it once confirmed.
+		 */
+		ret = lga_aoc_audio_strict(audio, false, LGA_AOC_CMD_OUT_SINK2,
+					   &sink_cmd, sizeof(sink_cmd));
+		if (ret == -EREMOTEIO)
+			goto err_release;
 		if (ret < 0) {
-			sink_cmd.mode = LGA_AOC_SINK_MODE_IDLE;
-			lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SINK2,
-					  &sink_cmd, sizeof(sink_cmd), NULL, 0);
-			return ret;
+			lga_aoc_playback_pend(st, sink, false);
+			goto err_settle;
+		}
+
+		ret = lga_aoc_audio_strict(audio, false, LGA_AOC_CMD_OUT_BIND2,
+					   &bind_cmd, sizeof(bind_cmd));
+		if (ret < 0) {
+			lga_aoc_playback_pend(st, sink, ret != -EREMOTEIO);
+			goto err_settle;
 		}
 
 		lga_aoc_set_volume_hw(audio, st->ep_idx, sink, vol);
@@ -1080,6 +1249,16 @@ static int lga_aoc_playback_setup(struct lga_aoc_stream *st,
 	st->configured = true;
 	mutex_unlock(&audio->mixer_lock);
 	return 0;
+
+err_settle:
+	lga_aoc_playback_settle(st);
+	return ret;
+
+err_release:
+	/* Nothing reached the sink, and nothing was pending before. */
+	if (sink == LGA_AOC_SINK_SPEAKER)
+		lga_aoc_tdm0_release(audio, LGA_AOC_TDM0_MEDIA);
+	return ret;
 }
 
 static void lga_aoc_capture_cfg(struct lga_aoc_stream *st,
@@ -1826,6 +2005,264 @@ static int lga_aoc_pcm_ack(struct snd_soc_component *component,
 	return lga_aoc_publish(st, st->write_pos, st->write_bytes);
 }
 
+/*
+ * Cellular call audio stays inside the AoC, as on the stock kernel: the
+ * modem downlink (source 8) is bound to the speaker sink, which drives
+ * TDM0, and the built-in microphones feed the modem uplink. The AP moves no
+ * samples. Commands and order follow the stock driver
+ * (aoc_telephony_mic_open, aoc_telephony_sink_open, prepare_phonecall):
+ * DSP mode Telephony, the voice microphone list, MODEM_INPUT_START_2, bind,
+ * the CPIF voice call notification, then MODEM_START. Teardown runs in
+ * reverse, and the previous DSP mode is restored.
+ *
+ * The call owns TDM0. Media on the speaker sink gets -EBUSY meanwhile, and
+ * the other way round. Neither the bind nor MODEM_START shows that the AoC
+ * clocks TDM0, so the call never starts the amplifiers' TDM clock: both
+ * CS35L43 stay powered down, and they are shut down again before the
+ * downlink stops.
+ */
+static int lga_aoc_voice_stop_locked(struct lga_aoc_audio *audio)
+{
+	struct lga_aoc_voice *voice = &audio->voice;
+	int ret;
+
+	lockdep_assert_held(&voice->lock);
+	voice->active = false;
+
+	/* No downlink change while an amplifier may still be powered. */
+	if (audio->tdm0) {
+		ret = lga_aoc_tdm0_clock(audio, false);
+		if (ret)
+			goto fault;
+	}
+
+	if (voice->modem_started) {
+		struct lga_aoc_audio_hdr stop = { };
+
+		ret = lga_aoc_audio_strict(audio, false, LGA_AOC_CMD_OUT_MODEM_STOP,
+					   &stop, sizeof(stop));
+		if (ret < 0)
+			goto fault;
+		voice->modem_started = false;
+	}
+
+	if (voice->notified) {
+		modem_voice_call_notify_event(MODEM_VOICE_CALL_OFF, NULL);
+		voice->notified = false;
+	}
+
+	if (voice->bound) {
+		struct lga_aoc_cmd_out_bind2 bind = {
+			.src = LGA_AOC_VOICE_SRC,
+			.dst = LGA_AOC_SINK_SPEAKER,
+			.bind = 0,
+		};
+
+		ret = lga_aoc_audio_strict(audio, false, LGA_AOC_CMD_OUT_BIND2,
+					   &bind, sizeof(bind));
+		if (ret < 0)
+			goto fault;
+		voice->bound = false;
+	}
+
+	if (voice->mic_started) {
+		struct lga_aoc_audio_hdr stop = { };
+
+		ret = lga_aoc_audio_strict(audio, true, LGA_AOC_CMD_IN_MODEM_STOP,
+					   &stop, sizeof(stop));
+		if (ret < 0)
+			goto fault;
+		voice->mic_started = false;
+	}
+
+	if (voice->mode_saved) {
+		struct lga_aoc_cmd_out_dsp_mode mode = {
+			.mode = voice->mode_before,
+		};
+
+		ret = lga_aoc_audio_strict(audio, false,
+					   LGA_AOC_CMD_OUT_DSP_MODE_SET,
+					   &mode, sizeof(mode));
+		if (ret < 0)
+			goto fault;
+		voice->mode_saved = false;
+	}
+
+	voice->faulted = false;
+	lga_aoc_tdm0_release(audio, LGA_AOC_TDM0_VOICE);
+	return 0;
+
+fault:
+	/* Keep TDM0 and every unconfirmed step for a retry. */
+	voice->faulted = true;
+	dev_err(audio->dev, "voice call teardown failed: %d\n", ret);
+	return ret;
+}
+
+/* Only an attributed refusal shows a step was not applied. */
+static int lga_aoc_voice_step(struct lga_aoc_audio *audio, bool *step,
+			      bool is_input, u16 cmd_id, void *cmd, size_t len)
+{
+	int ret;
+
+	*step = true;
+	ret = lga_aoc_audio_strict(audio, is_input, cmd_id, cmd, len);
+	if (ret == -EREMOTEIO)
+		*step = false;
+	return ret;
+}
+
+static int lga_aoc_voice_start_locked(struct lga_aoc_audio *audio)
+{
+	struct lga_aoc_voice *voice = &audio->voice;
+	struct lga_aoc_cmd_out_dsp_mode mode = { };
+	struct lga_aoc_cmd_in_param list = {
+		.block = LGA_AOC_IN_BLOCK_MIC,
+		.component = 0,
+		.key = cpu_to_le32(LGA_AOC_IN_KEY_VOICE_PDM_LIST),
+	};
+	struct lga_aoc_cmd_in_modem_start2 mic = {
+		/* The handset takes the built-in mics as echo reference too. */
+		.mic_input_source = LGA_AOC_MODEM_IN_BUILTIN,
+		.ref_input_source = LGA_AOC_MODEM_IN_BUILTIN,
+	};
+	struct lga_aoc_cmd_out_bind2 bind = {
+		.src = LGA_AOC_VOICE_SRC,
+		.dst = LGA_AOC_SINK_SPEAKER,
+		.bind = 1,
+	};
+	struct lga_aoc_audio_hdr start = { };
+	u8 pdm[LGA_AOC_PDM_SLOTS];
+	u8 i, slot = 0, mic_mask;
+	int ret, err;
+
+	lockdep_assert_held(&voice->lock);
+
+	mutex_lock(&audio->mixer_lock);
+	mic_mask = audio->mic_mask;
+	mutex_unlock(&audio->mixer_lock);
+	if (!mic_mask)
+		return -EINVAL;
+
+	memset(pdm, LGA_AOC_PDM_SLOT_UNUSED, sizeof(pdm));
+	for (i = 0; i < LGA_AOC_PDM_MAX_MICS && slot < LGA_AOC_PDM_SLOTS; i++) {
+		if (mic_mask & BIT(i))
+			pdm[slot++] = i;
+	}
+	static_assert(sizeof(list.val) == sizeof(pdm));
+	memcpy(&list.val, pdm, sizeof(list.val));
+
+	ret = lga_aoc_tdm0_claim(audio, LGA_AOC_TDM0_VOICE);
+	if (ret)
+		return ret;
+
+	ret = lga_aoc_audio_query(audio, false, LGA_AOC_CMD_OUT_DSP_MODE_GET,
+				  &mode, sizeof(mode));
+	if (ret < 0)
+		goto unwind;
+	voice->mode_before = mode.mode;
+	mode.mode = LGA_AOC_DSP_MODE_TELEPHONY;
+	ret = lga_aoc_voice_step(audio, &voice->mode_saved, false,
+				 LGA_AOC_CMD_OUT_DSP_MODE_SET, &mode, sizeof(mode));
+	if (ret < 0)
+		goto unwind;
+
+	ret = lga_aoc_audio_strict(audio, true, LGA_AOC_CMD_IN_SET_PARAM,
+				   &list, sizeof(list));
+	if (ret < 0)
+		goto unwind;
+
+	/* The AoC DSP needs the uplink running before the downlink is bound. */
+	ret = lga_aoc_voice_step(audio, &voice->mic_started, true,
+				 LGA_AOC_CMD_IN_MODEM_START2, &mic, sizeof(mic));
+	if (ret < 0)
+		goto unwind;
+
+	ret = lga_aoc_voice_step(audio, &voice->bound, false,
+				 LGA_AOC_CMD_OUT_BIND2, &bind, sizeof(bind));
+	if (ret < 0)
+		goto unwind;
+
+	/* The modem link stays awake for the call from here. */
+	voice->notified = true;
+	modem_voice_call_notify_event(MODEM_VOICE_CALL_ON, NULL);
+
+	ret = lga_aoc_voice_step(audio, &voice->modem_started, false,
+				 LGA_AOC_CMD_OUT_MODEM_START, &start, sizeof(start));
+	if (ret < 0)
+		goto unwind;
+
+	voice->active = true;
+	return 0;
+
+unwind:
+	err = lga_aoc_voice_stop_locked(audio);
+	return err ?: ret;
+}
+
+static int lga_aoc_voice_get(struct snd_kcontrol *kcontrol,
+			     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
+
+	guard(mutex)(&audio->voice.lock);
+	ucontrol->value.integer.value[0] = audio->voice.active;
+	return 0;
+}
+
+/* The AoC DSP mode (278), to check that a call restored it. */
+static int lga_aoc_dsp_mode_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
+	struct lga_aoc_cmd_out_dsp_mode cmd = { };
+	int ret;
+
+	ret = lga_aoc_audio_query(audio, false, LGA_AOC_CMD_OUT_DSP_MODE_GET,
+				  &cmd, sizeof(cmd));
+	if (ret < 0)
+		return ret;
+
+	ucontrol->value.integer.value[0] = cmd.mode;
+	return 0;
+}
+
+/* Writing 0 also retries a failed teardown. */
+static int lga_aoc_voice_put(struct snd_kcontrol *kcontrol,
+			     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
+	struct lga_aoc_voice *voice = &audio->voice;
+	bool on = ucontrol->value.integer.value[0];
+	int ret;
+
+	guard(mutex)(&voice->lock);
+	if (voice->faulted && on)
+		return -EIO;
+	if (voice->active == on && !voice->faulted)
+		return 0;
+
+	ret = on ? lga_aoc_voice_start_locked(audio) :
+		   lga_aoc_voice_stop_locked(audio);
+	return ret ?: 1;
+}
+
+/* Never leave CPIF holding the modem link for a call that is gone. */
+static void lga_aoc_voice_shutdown(void *data)
+{
+	struct lga_aoc_audio *audio = data;
+	struct lga_aoc_voice *voice = &audio->voice;
+
+	guard(mutex)(&voice->lock);
+	if (lga_aoc_voice_stop_locked(audio) && voice->notified) {
+		modem_voice_call_notify_event(MODEM_VOICE_CALL_OFF, NULL);
+		voice->notified = false;
+	}
+}
+
 /* Mixer kcontrols */
 static int lga_aoc_pb_route_get(struct snd_kcontrol *kcontrol,
 				struct snd_ctl_elem_value *ucontrol)
@@ -2084,6 +2521,18 @@ static const struct snd_kcontrol_new lga_aoc_controls[] = {
 		       lga_aoc_pb_vol_get, lga_aoc_pb_vol_put),
 	SOC_SINGLE_EXT("Mic Mask", 0, 0, GENMASK(LGA_AOC_PDM_MAX_MICS - 1, 0),
 		       0, lga_aoc_mic_mask_get, lga_aoc_mic_mask_put),
+	SOC_SINGLE_BOOL_EXT("Voice Call Active", 0,
+			    lga_aoc_voice_get, lga_aoc_voice_put),
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "AoC DSP Mode",
+		.access = SNDRV_CTL_ELEM_ACCESS_READ |
+			  SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+		.info = snd_soc_info_volsw,
+		.get = lga_aoc_dsp_mode_get,
+		.private_value = SOC_SINGLE_VALUE(SND_SOC_NOPM, 0, 0, U8_MAX,
+						  0, 0),
+	},
 	{
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 		.name = "AoC DSP State",
@@ -2442,6 +2891,7 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 	mutex_init(&audio->out_cmd_lock);
 	mutex_init(&audio->in_cmd_lock);
 	mutex_init(&audio->mixer_lock);
+	mutex_init(&audio->voice.lock);
 	atomic_set(&audio->cmd_seq, 0);
 
 	/* Default mixer policy: Speaker route, Internal Mic, unmuted, full scale */
@@ -2453,6 +2903,7 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 
 	audio->pb.audio = audio;
 	audio->pb.bound_sink = LGA_AOC_SINK_NONE;
+	audio->pb.pending_sink = LGA_AOC_SINK_NONE;
 	init_waitqueue_head(&audio->pb.pump_wq);
 	init_waitqueue_head(&audio->pb.idle_wq);
 
@@ -2496,6 +2947,12 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 			playback_service, capture_service);
 		return -ENODEV;
 	}
+
+	/* Runs after the card is gone, as devm releases in reverse order. */
+	ret = devm_add_action_or_reset(&pdev->dev, lga_aoc_voice_shutdown,
+				       audio);
+	if (ret)
+		return ret;
 
 	ret = devm_snd_soc_register_component(&pdev->dev,
 					      &lga_aoc_component_drv,
