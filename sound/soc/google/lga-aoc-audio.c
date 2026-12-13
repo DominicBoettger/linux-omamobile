@@ -2452,16 +2452,14 @@ static int lga_aoc_dsp_state_get(struct snd_kcontrol *kcontrol,
 	struct lga_aoc_cmd_out_dsp_state cmd = { };
 	int ret;
 
-	ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_GET_DSP_STATE,
-				&cmd, sizeof(cmd), &cmd, sizeof(cmd));
+	ret = lga_aoc_audio_query(audio, false, LGA_AOC_CMD_OUT_GET_DSP_STATE,
+				  &cmd, sizeof(cmd));
 	if (ret < 0)
 		return ret;
-
 	if (cmd.mode >= ARRAY_SIZE(lga_aoc_dsp_state_texts))
-		ucontrol->value.enumerated.item[0] = 0;
-	else
-		ucontrol->value.enumerated.item[0] = cmd.mode;
+		return -EPROTO;
 
+	ucontrol->value.enumerated.item[0] = cmd.mode;
 	return 0;
 }
 
