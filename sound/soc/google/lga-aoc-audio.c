@@ -11,6 +11,7 @@
 #include <linux/capability.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/devm-helpers.h>
 #include <linux/jiffies.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
@@ -323,7 +324,17 @@ struct lga_aoc_cap_cfg {
 	u8 mic_mask;
 };
 
+/* Diagnostic ABI: four LE64 fields, no PCM payload. */
+#define DUPLEX_RECORDS 8192
+struct duplex_record {
+	__le64 kind, before, commit, bytes;
+};
+
 struct lga_aoc_stream {
+	bool closed;
+	int stop_error;
+	struct mutex cap_lock;
+	struct delayed_work expire;
 	struct lga_aoc_audio *audio;
 	struct snd_pcm_substream *substream;
 	struct lga_aoc_service_info svc;
@@ -360,6 +371,10 @@ struct lga_aoc_stream {
 };
 
 struct lga_aoc_audio {
+	struct duplex_record *events;
+	spinlock_t event_lock;
+	unsigned int count;
+	bool overflow;
 	struct device *dev;
 	struct device *aoc_dev;
 
@@ -401,6 +416,50 @@ struct lga_aoc_audio {
 	struct snd_soc_dai_link dai_links[3];
 	struct snd_soc_card card;
 };
+
+/* Called under the playback stream lock, or by the single capture pump. */
+static void duplex_log(struct lga_aoc_stream *st, unsigned int kind, u64 before, u64 bytes)
+{
+	struct lga_aoc_audio *a = st->audio;
+	struct duplex_record *r;
+
+	guard(spinlock)(&a->event_lock);
+	if (a->count >= DUPLEX_RECORDS) {
+		a->overflow = true;
+		return;
+	}
+	r = &a->events[a->count++];
+	r->kind = cpu_to_le64(kind);
+	r->before = cpu_to_le64(before);
+	r->commit = cpu_to_le64(ktime_get_boottime_ns());
+	r->bytes = cpu_to_le64(bytes);
+}
+
+static ssize_t duplex_read(struct file *file, struct kobject *kobj,
+			   const struct bin_attribute *attr, char *buf, loff_t off, size_t n)
+{
+	struct snd_soc_card *card = dev_get_drvdata(kobj_to_dev(kobj));
+	struct lga_aoc_audio *a = snd_soc_card_get_drvdata(card);
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!smp_load_acquire(&a->pb.closed) || !smp_load_acquire(&a->cap.closed))
+		return -EBUSY;
+	if (a->overflow || a->pb.stop_error || a->cap.stop_error)
+		return -EIO;
+	return memory_read_from_buffer(buf, n, &off, a->events,
+				       a->count * sizeof(*a->events));
+}
+
+static const struct bin_attribute duplex_attr = __BIN_ATTR(duplex, 0400, duplex_read, NULL,
+						DUPLEX_RECORDS * sizeof(struct duplex_record));
+static const struct bin_attribute *const duplex_attrs[] = { &duplex_attr, NULL };
+static const struct attribute_group duplex_group = { .bin_attrs = duplex_attrs };
+
+static void duplex_free(void *events)
+{
+	kvfree(events);
+}
 
 /* Global notifier binding state */
 static DEFINE_MUTEX(lga_aoc_audio_bind_lock);
@@ -908,7 +967,7 @@ static int lga_aoc_playback_teardown(struct lga_aoc_stream *st)
 	return 0;
 }
 
-static void lga_aoc_capture_health(struct lga_aoc_audio *audio)
+static void __maybe_unused lga_aoc_capture_health(struct lga_aoc_audio *audio)
 {
 	struct lga_aoc_cmd_in_param get_cmd = {
 		.block = LGA_AOC_IN_BLOCK_MIC,
@@ -928,27 +987,49 @@ static void lga_aoc_capture_health(struct lga_aoc_audio *audio)
 		dev_info(audio->dev, "mic health %#x\n", le32_to_cpu(rsp.val));
 }
 
-static void lga_aoc_capture_teardown(struct lga_aoc_stream *st)
+/* cap_lock serializes setup, START, expiry and close. Keep failed
+ * shutdown obligations pending. The diagnostic remains failed on retry.
+ */
+static int lga_aoc_capture_teardown(struct lga_aoc_stream *st)
 {
+	int ret;
 	struct lga_aoc_audio *audio = st->audio;
 
 	if (st->active_in_aoc) {
 		struct lga_aoc_audio_hdr stop_cmd = { };
 
-		lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_AP_STOP,
-				  &stop_cmd, sizeof(stop_cmd), NULL, 0);
-		st->active_in_aoc = false;
+		ret = lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_AP_STOP,
+					&stop_cmd, sizeof(stop_cmd), NULL, 0);
+		if (!ret)
+			st->active_in_aoc = false;
+		else if (!st->stop_error)
+			st->stop_error = ret;
 	}
-
-	if (!st->configured)
-		return;
 
 	if (st->powered_mics) {
-		lga_aoc_set_mic_power(audio, st->powered_mics, false);
-		st->powered_mics = 0;
+		ret = lga_aoc_set_mic_power(audio, st->powered_mics, false);
+		if (!ret)
+			st->powered_mics = 0;
+		else if (!st->stop_error)
+			st->stop_error = ret;
 	}
-
 	st->configured = false;
+	if (st->stop_error)
+		dev_err(audio->dev, "duplex capture failed rc=%d pending=%u mics=%u\n",
+			st->stop_error, st->active_in_aoc, st->powered_mics);
+	return st->stop_error;
+}
+
+static void duplex_expire(struct work_struct *work)
+{
+	struct lga_aoc_stream *st = container_of(to_delayed_work(work),
+						 struct lga_aoc_stream, expire);
+
+	guard(mutex)(&st->cap_lock);
+	atomic_set(&st->running, 0);
+	st->stop_error = -ETIMEDOUT;
+	lga_aoc_capture_teardown(st);
+	wake_up(&st->pump_wq);
 }
 
 static int lga_aoc_playback_setup(struct lga_aoc_stream *st,
@@ -1071,6 +1152,7 @@ static int lga_aoc_capture_flush(struct lga_aoc_stream *st)
 		nread = lga_aoc_ipc_read(audio->aoc_dev, st->svc.index,
 					 st->scratch,
 					 LGA_AOC_AUDIO_PUMP_CHUNK_MAX);
+		memzero_explicit(st->scratch, LGA_AOC_AUDIO_PUMP_CHUNK_MAX);
 		if (nread == -EAGAIN || !nread)	/* empty */
 			break;
 		if (nread < 0) {
@@ -1079,7 +1161,7 @@ static int lga_aoc_capture_flush(struct lga_aoc_stream *st)
 			return nread;
 		}
 	}
-	return 0;
+	return i == LGA_AOC_CAPTURE_FLUSH_LIMIT ? -EOVERFLOW : 0;
 }
 
 static int lga_aoc_capture_setup(struct lga_aoc_stream *st,
@@ -1104,12 +1186,12 @@ static int lga_aoc_capture_setup(struct lga_aoc_stream *st,
 	mic_mask = audio->mic_mask;
 	mutex_unlock(&audio->mixer_lock);
 
-	if (cap_src == 0 && mic_mask) {
-		ret = lga_aoc_set_mic_power(audio, mic_mask, true);
-		if (ret < 0)
-			return ret;
-		st->powered_mics = mic_mask;
-	}
+	if (cap_src || mic_mask != 7 || !ep_setup2)
+		return -EINVAL;
+	st->powered_mics = mic_mask;
+	ret = lga_aoc_set_mic_power(audio, mic_mask, true);
+	if (ret)
+		goto err_mics;
 
 	params_cmd.meta.chan = runtime->channels;
 	params_cmd.meta.bits = bits_code;
@@ -1171,12 +1253,12 @@ static int lga_aoc_capture_setup(struct lga_aoc_stream *st,
 			goto err_mics;
 	}
 
+	st->active_in_aoc = true; /* TX may take effect even if RX fails. */
 	start_cmd.mic_input_source = lga_aoc_cap_src_to_fw(cap_src);
 	ret = lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_AP_START,
 				&start_cmd, sizeof(start_cmd), NULL, 0);
 	if (ret < 0)
 		goto err_mics;
-	st->active_in_aoc = true;
 	st->cap_builtin_mic = cap_src == 0;
 	lga_aoc_capture_cfg(st, runtime, &st->cap_cfg);
 	st->cap_cfg.cap_src = cap_src;
@@ -1186,10 +1268,6 @@ static int lga_aoc_capture_setup(struct lga_aoc_stream *st,
 	return lga_aoc_capture_flush(st);
 
 err_mics:
-	if (st->powered_mics) {
-		lga_aoc_set_mic_power(audio, st->powered_mics, false);
-		st->powered_mics = 0;
-	}
 	return ret;
 }
 
@@ -1198,7 +1276,7 @@ err_mics:
  * observations would alias to no progress at all. Do not invent period
  * interrupts to reconstruct the missing positions.
  */
-static int lga_aoc_update_playback(struct lga_aoc_stream *st, u32 rd)
+static int lga_aoc_update_playback(struct lga_aoc_stream *st, u32 rd, u64 before)
 {
 	struct snd_pcm_substream *sub = st->substream;
 	struct snd_pcm_runtime *runtime = sub->runtime;
@@ -1228,7 +1306,10 @@ static int lga_aoc_update_playback(struct lga_aoc_stream *st, u32 rd)
 	if (delta >= buffer - unseen)
 		return -EPIPE;
 
+	if (delta % 4 || st->consumed + delta > st->zero_bytes)
+		return -EIO;
 	st->consumed += delta;
+	duplex_log(st, 1, before, st->consumed);
 	st->rd_last = rd;
 	div_u64_rem(st->consumed, buffer, &pos);
 	atomic_set(&st->xfer_pos, pos);
@@ -1267,6 +1348,7 @@ static int lga_aoc_playback_pos(void *data)
 
 		while (!kthread_should_stop() && atomic_read(&st->running)) {
 			struct snd_pcm_substream *sub = st->substream;
+			u64 before;
 			u32 rd;
 			int ret;
 
@@ -1288,13 +1370,14 @@ static int lga_aoc_playback_pos(void *data)
 				break;
 			}
 
+			before = ktime_get_boottime_ns();
 			if (ret >= 0)
 				ret = lga_aoc_ipc_ring_read_count(audio->aoc_dev,
 								  st->svc.index,
 								  LGA_AOC_DIR_DOWN,
 								  &rd);
 			if (!ret)
-				ret = lga_aoc_update_playback(st, rd);
+				ret = lga_aoc_update_playback(st, rd, before);
 			if (ret < 0 && atomic_read(&st->running)) {
 				dev_err_ratelimited(audio->dev,
 						    "lost playback position: %d\n", ret);
@@ -1328,6 +1411,7 @@ static int lga_aoc_capture_pump(void *data)
 			struct snd_pcm_substream *sub = st->substream;
 			struct snd_pcm_runtime *rt;
 			size_t buf_bytes, period_bytes, pos, chunk;
+			u64 before;
 			ssize_t nread;
 
 			atomic_set(&st->in_pump, 1);
@@ -1354,12 +1438,17 @@ static int lga_aoc_capture_pump(void *data)
 			chunk = min_t(size_t, chunk,
 				      period_bytes - (st->period_accum % period_bytes));
 
+			before = ktime_get_boottime_ns();
 			nread = lga_aoc_ipc_read_timeout(audio->aoc_dev,
 							 st->svc.index,
 							 st->scratch, chunk,
 							 poll);
-			if (nread > 0) {
-				memcpy(rt->dma_area + pos, st->scratch, nread);
+			memzero_explicit(st->scratch, LGA_AOC_AUDIO_PUMP_CHUNK_MAX);
+			if (nread > 0 && nread <= chunk && !(nread % 4) &&
+			    ktime_get_boottime_ns() < st->zero_deadline) {
+				memset(rt->dma_area + pos, 0, nread);
+				st->zero_bytes += nread;
+				duplex_log(st, 3, before, st->zero_bytes);
 				pos = (pos + nread) % buf_bytes;
 				atomic_set(&st->xfer_pos, pos);
 				st->period_accum += nread;
@@ -1368,8 +1457,9 @@ static int lga_aoc_capture_pump(void *data)
 					if (atomic_read(&st->running))
 						snd_pcm_period_elapsed(sub);
 				}
-			} else if (nread == -ENODEV) {
+			} else if (nread != -ETIMEDOUT && nread != -EAGAIN) {
 				atomic_set(&st->running, 0);
+				mod_delayed_work(system_wq, &st->expire, 0);
 			}
 
 			atomic_set_release(&st->in_pump, 0);
@@ -1413,8 +1503,8 @@ static int lga_aoc_pcm_open(struct snd_soc_component *component,
 	int (*pump_fn)(void *data);
 	const char *tname;
 
-	if (!capable(CAP_SYS_ADMIN) || st != &audio->pb || !audio->use_dpcm ||
-	    st->ep_idx != 1 || st->zero_started)
+	if (!capable(CAP_SYS_ADMIN) || !audio->use_dpcm || st->zero_started ||
+	    (st == &audio->pb && st->ep_idx != 1))
 		return -EPERM;
 
 	if (!st->available || !lga_aoc_is_online(audio->aoc_dev))
@@ -1438,7 +1528,8 @@ static int lga_aoc_pcm_open(struct snd_soc_component *component,
 		pump_fn = lga_aoc_playback_pos;
 		tname = "lga-aoc-pb";
 	} else {
-		hw.channels_max = 4;
+		hw = lga_aoc_pb_hw;
+		hw.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER;
 		pump_fn = lga_aoc_capture_pump;
 		tname = "lga-aoc-cap";
 	}
@@ -1478,10 +1569,17 @@ static int lga_aoc_pcm_close(struct snd_soc_component *component,
 		st->pump_task = NULL;
 	}
 
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		ret = lga_aoc_playback_teardown(st);
-	else
-		lga_aoc_capture_teardown(st);
+		st->stop_error = ret;
+	} else {
+		cancel_delayed_work_sync(&st->expire);
+		scoped_guard(mutex, &st->cap_lock)
+			ret = lga_aoc_capture_teardown(st);
+		memzero_explicit(st->scratch, LGA_AOC_AUDIO_PUMP_CHUNK_MAX);
+	}
+	if (st->zero_started)
+		smp_store_release(&st->closed, true);
 
 	st->substream = NULL;
 	return ret;
@@ -1560,22 +1658,18 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 		return 0;
 	}
 
-	/*
-	 * A second prepare with the capture already started in the AoC only
-	 * flushes the uplink ring, as the vendor driver does. A changed
-	 * configuration restarts it (IN_AP_STOP, then the full sequence);
-	 * the vendor driver has no such case.
-	 */
-	if (st->active_in_aoc) {
-		struct lga_aoc_cap_cfg cfg;
-
-		lga_aoc_capture_cfg(st, substream->runtime, &cfg);
-		if (!memcmp(&cfg, &st->cap_cfg, sizeof(cfg)))
-			return lga_aoc_capture_flush(st);
-	}
-
-	lga_aoc_capture_teardown(st);
-	return lga_aoc_capture_setup(st, substream->runtime);
+	guard(mutex)(&st->cap_lock);
+	if (st->zero_started || !capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	st->zero_started = true;
+	st->zero_deadline = ktime_get_boottime_ns() + 5ULL * NSEC_PER_SEC;
+	schedule_delayed_work(&st->expire, msecs_to_jiffies(5000));
+	st->stop_error = lga_aoc_capture_setup(st, substream->runtime);
+	if (!st->stop_error && ktime_get_boottime_ns() >= st->zero_deadline)
+		st->stop_error = -ETIMEDOUT;
+	if (st->stop_error)
+		return lga_aoc_capture_teardown(st);
+	return 0;
 }
 
 /* A DOWN ring write publishes the entire span or fails. */
@@ -1583,6 +1677,7 @@ static int lga_aoc_publish(struct lga_aoc_stream *st, size_t pos, size_t bytes)
 {
 	struct lga_aoc_audio *audio = st->audio;
 	static const u8 silence[15360];
+	u64 before;
 	ssize_t written;
 
 	if (!bytes)
@@ -1595,9 +1690,11 @@ static int lga_aoc_publish(struct lga_aoc_stream *st, size_t pos, size_t bytes)
 	    st->ep_idx != 1 || st->bound_sink != LGA_AOC_SINK_SPEAKER)
 		return -EINVAL;
 
+	before = ktime_get_boottime_ns();
 	written = lga_aoc_ipc_write(audio->aoc_dev, st->svc.index, silence, bytes);
 	if (written == bytes) {
 		st->zero_bytes += bytes;
+		duplex_log(st, 2, before, st->zero_bytes);
 		return 0;
 	}
 
@@ -1632,7 +1729,8 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 			 * A linked START may roll back to PREPARED after
 			 * publication. Never send that prefix twice.
 			 */
-			if (st->zero_started || !capable(CAP_SYS_ADMIN) ||
+			if (st->zero_started || !atomic_read(&audio->cap.running) ||
+			    !capable(CAP_SYS_ADMIN) ||
 			    st->bound_sink != LGA_AOC_SINK_SPEAKER ||
 			    !queued || runtime->buffer_size != 3840 ||
 			    runtime->period_size != 480)
@@ -1671,24 +1769,21 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 		} else {
 			struct lga_aoc_audio_hdr data_cmd = { };
 
-			/* IN_AP_START was sent by prepare. */
-			if (!st->active_in_aoc)
-				return -EINVAL;
-			/* The AoC kept writing during a pause or suspend. */
-			if (cmd != SNDRV_PCM_TRIGGER_START) {
-				ret = lga_aoc_capture_flush(st);
-				if (ret < 0)
-					return ret;
+			guard(mutex)(&st->cap_lock);
+			if (cmd != SNDRV_PCM_TRIGGER_START || !capable(CAP_SYS_ADMIN) ||
+			    !st->active_in_aoc || st->stop_error || st->prefill_sent ||
+			    ktime_get_boottime_ns() >= st->zero_deadline)
+				return -EPERM;
+			st->prefill_sent = true;
+			ret = lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_MIC_START_DATA,
+						&data_cmd, sizeof(data_cmd), NULL, 0);
+			if (ret || ktime_get_boottime_ns() >= st->zero_deadline) {
+				st->stop_error = ret ?: -ETIMEDOUT;
+				return lga_aoc_capture_teardown(st);
 			}
-			if (st->cap_builtin_mic) {
-				ret = lga_aoc_audio_cmd(audio, true,
-							LGA_AOC_CMD_IN_MIC_START_DATA,
-							&data_cmd,
-							sizeof(data_cmd),
-							NULL, 0);
-				if (ret < 0)
-					return ret;
-			}
+			atomic_set(&st->running, 1);
+			wake_up(&st->pump_wq);
+			return 0;
 		}
 
 		atomic_set(&st->running, 1);
@@ -1708,15 +1803,9 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 			return lga_aoc_playback_stop(st);
 		}
 
-		/*
-		 * Capture: the vendor driver sends no stop command here (its
-		 * IN_AP_STOP comes at close); it reads the microphones'
-		 * health parameter after each running built-in mic stream,
-		 * for diagnosis only.
-		 */
-		if (atomic_xchg(&st->running, 0) && st->cap_builtin_mic)
-			lga_aoc_capture_health(audio);
-		return 0;
+		atomic_set(&st->running, 0);
+		guard(mutex)(&st->cap_lock);
+		return lga_aoc_capture_teardown(st);
 
 	default:
 		return -EINVAL;
@@ -1750,7 +1839,7 @@ static int lga_aoc_pcm_copy(struct snd_soc_component *component,
 	snd_pcm_uframes_t appl;
 
 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
-		return copy_to_iter(frames, bytes, iter) == bytes ? 0 : -EFAULT;
+		return iov_iter_zero(bytes, iter) == bytes ? 0 : -EFAULT;
 
 	scoped_guard(pcm_stream_lock, substream) {
 		if (st->writer)
@@ -1867,7 +1956,7 @@ static int lga_aoc_cap_src_put(struct snd_kcontrol *kcontrol,
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
 	unsigned int val = ucontrol->value.enumerated.item[0];
 
-	if (val >= ARRAY_SIZE(lga_aoc_cap_src_texts))
+	if (val != 0)
 		return -EINVAL;
 
 	mutex_lock(&audio->mixer_lock);
@@ -1976,7 +2065,7 @@ static int lga_aoc_mic_mask_put(struct snd_kcontrol *kcontrol,
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
 	long val = ucontrol->value.integer.value[0];
 
-	if (val < 0 || val > GENMASK(LGA_AOC_PDM_MAX_MICS - 1, 0))
+	if (val != 7)
 		return -EINVAL;
 
 	mutex_lock(&audio->mixer_lock);
@@ -2404,8 +2493,23 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 		audio->pb.available = true;
 	}
 
-	if (!audio->pb.available)
+	if (!audio->pb.available || !audio->have_in_ctrl ||
+	    strcmp(capture_service, "audio_capture0") ||
+	    lga_aoc_find_service(aoc_dev, capture_service, &audio->cap.svc) ||
+	    audio->cap.svc.type != LGA_AOC_SVC_RING || !audio->cap.svc.up_size)
 		return -ENODEV;
+	audio->cap.available = true;
+	spin_lock_init(&audio->event_lock);
+	mutex_init(&audio->cap.cap_lock);
+	audio->events = kvcalloc(DUPLEX_RECORDS, sizeof(*audio->events), GFP_KERNEL);
+	if (!audio->events)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(&pdev->dev, duplex_free, audio->events);
+	if (ret)
+		return ret;
+	ret = devm_delayed_work_autocancel(&pdev->dev, &audio->cap.expire, duplex_expire);
+	if (ret)
+		return ret;
 
 	ret = devm_snd_soc_register_component(&pdev->dev,
 					      &lga_aoc_component_drv,
@@ -2462,6 +2566,9 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret,
 				     "failed to register ASoC card\n");
 
+	ret = devm_device_add_group(&pdev->dev, &duplex_group);
+	if (ret)
+		return ret;
 	dev_info(&pdev->dev,
 		 "registered AoC ALSA card (%s; playback=%s[%u] ep=%u, capture=%s[%u])\n",
 		 audio->use_dpcm ? "DPCM: TDM0 L/R CS35L43, PDM" : "single link",
