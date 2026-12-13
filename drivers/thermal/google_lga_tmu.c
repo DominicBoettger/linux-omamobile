@@ -19,6 +19,7 @@
 #include <soc/google/goog_mba_cpm_iface.h>
 
 /* Sensor IDs: 0=BIG, 1=BIG_MID, 2=MID, 3=LITTLE, 4=GPU, 5=TPU, 6=AUR, 7=ISP, 8=MEM, 9=AOC */
+#define LGA_TMU_SENSOR_TPU		5
 #define LGA_TMU_MAX_SENSORS		10
 #define LGA_TMU_MBOX_TIMEOUT_MS		3000
 
@@ -70,8 +71,22 @@ static int lga_tmu_get_temp(struct thermal_zone_device *tz, int *temp)
 	if (ret)
 		return ret;
 
-	/* Signed 8-bit CPM firmware status in bits [31:24]; -ENODATA if rail gated */
+	/* This byte is a firmware status, not a Linux errno. */
 	status = (s8)FIELD_GET(LGA_TMU_RESP_STATUS_MASK, resp_msg.payload[0]);
+
+	/*
+	 * On Laguna repeated status -3 from the TPU at boot can disable
+	 * its thermal zone. Keep polling until a valid sample arrives.
+	 * Do not reinterpret a transport error or use the temperature byte
+	 * from a failed response.
+	 */
+	if (sensor->id == LGA_TMU_SENSOR_TPU && status == -3) {
+		dev_info_once(thermal_zone_device(tz),
+			      "TPU temperature unavailable (CPM status %d), continuing to poll\n",
+			      status);
+		status = -ENODATA;
+	}
+
 	if (status == -ENODATA) {
 		*temp = THERMAL_TEMP_INVALID;
 		return 0;
