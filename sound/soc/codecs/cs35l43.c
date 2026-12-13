@@ -46,6 +46,7 @@
 #include "wm_adsp.h"
 #include "cs35l43.h"
 #include "cs35l43-cutoff.h"
+#include "cs35l43-tone.h"
 #include <sound/cs35l43.h>
 #include <sound/cs35l43-amp.h>
 
@@ -1388,13 +1389,14 @@ static int cs35l43_tdm_check(struct cs35l43_private *amp, unsigned int side)
 /*
  * The reset cutoff covers the whole trial from before PUP through the
  * verified paired shutdown. Eight pairs at the v20 per-side maxima take
- * 19.83 ms without route reads. Allow 30 ms for transition, 10 ms for B and
- * 15 ms for PDN, both PAUSEs and final checks. Writes and scheduling
- * under load are estimates. This is not a hardware latency guarantee.
- * It is fixed when armed and never extended.
+ * 19.83 ms without route reads; the transition keeps its 30 ms. The single
+ * test tone plays for 400 ms after a 70 ms lead; the tone watch enforces
+ * its shorter obligations and ends the regular sequence by 690 ms. The
+ * cutoff's own 700 ms is fixed when armed and never extended. Writes and
+ * scheduling under load are estimates, not a hardware latency guarantee.
  */
 #define CS35L43_TRIAL_NS	(30 * NSEC_PER_MSEC)
-#define CS35L43_CUTOFF_NS	(55 * NSEC_PER_MSEC)
+#define CS35L43_CUTOFF_NS	(700 * NSEC_PER_MSEC)
 
 static int cs35l43_reset_arm(u64 deadline);
 
@@ -1424,7 +1426,8 @@ struct cs35l43_trial {
 	bool locked[2], running[2];
 	unsigned int count;
 	u64 end;
-	bool armed;
+	bool armed, tone;
+	unsigned int slots;
 };
 
 static int cs35l43_stream_valid(u64 end)
@@ -1450,31 +1453,34 @@ static int cs35l43_trial_valid(u64 end)
 	       (cs35l43_cutoff_armed() ? 0 : -ECANCELED);
 }
 
-static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
+/* 1 once the tone's tail has been consumed: switch off, no further step. */
+static int cs35l43_sample_valid(struct cs35l43_trial *t)
 {
-	struct cs35l43_observation *s;
+	return cs35l43_trial_valid(t->end) ?: (t->tone ? cs35l43_tone_check() : 0);
+}
+
+static int cs35l43_pair_observe(struct cs35l43_trial *t, struct cs35l43_observation *s,
+				const char *phase)
+{
 	struct cs35l43_private *a;
 	int i, ret;
 
-	if (t->count >= (t->attempt ? ARRAY_SIZE(t->samples) : 8))
-		return -ETIMEDOUT;
-	s = t->samples[t->count++];
 	for (i = 0; i < 2; i++, s++) {
 		struct prot_window *w = &s->window;
 		bool lock;
 
 		a = rango_amps[i];
-		ret = cs35l43_trial_valid(t->end) ?: prot_blocks(a, t->enabled[i], t->end) ?:
+		ret = cs35l43_sample_valid(t) ?: prot_blocks(a, t->enabled[i], t->end) ?:
 		      prot_live_until(a->protection, t->end) ?:
-		      cs35l43_trial_valid(t->end) ?:
+		      cs35l43_sample_valid(t) ?:
 		      regmap_read_bypassed(a->regmap, CS35L43_IRQ1_STS_2, &s->sts) ?:
-		      cs35l43_trial_valid(t->end) ?:
+		      cs35l43_sample_valid(t) ?:
 		      regmap_read_bypassed(a->protection->dsp.regmap, 0x02801030, &s->en) ?:
-		      cs35l43_trial_valid(t->end) ?:
+		      cs35l43_sample_valid(t) ?:
 		      prot_window_read(a->protection, w);
 		if (ret)
 			return ret;
-		ret = cs35l43_trial_valid(t->end);
+		ret = cs35l43_sample_valid(t);
 		if (ret)
 			return ret;
 		s->phase = phase;
@@ -1496,7 +1502,14 @@ static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
 		t->locked[i] = lock;
 		t->running[i] = w->state == 2;
 	}
-	return cs35l43_trial_valid(t->end);
+	return cs35l43_sample_valid(t);
+}
+
+static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
+{
+	if (t->count >= (t->attempt ? ARRAY_SIZE(t->samples) : 8))
+		return -ETIMEDOUT;
+	return cs35l43_pair_observe(t, t->samples[t->count++], phase);
 }
 
 /* Only the three named 5f210 words. No inferred units or freshness. */
@@ -1522,55 +1535,88 @@ static int cs35l43_probe_data(struct cs35l43_trial *t, int index, u64 end)
 	return index == 1 ? cs35l43_trial_valid(end) : cs35l43_stream_valid(end);
 }
 
-/* Never publish AMP_EN to the control cache, even on a failed transfer.
- * The off writes are unconditional, independent of epoch, time and IRQ.
+/*
+ * The single test tone: left then right AMP within the B bounds, then one
+ * complete fresh pair per fixed 5 ms slot until the watch reports the
+ * consumed tail. The watch holds every deadline and fires the cutoff on its
+ * own; this only performs the sequence and commits each completed step.
+ * Never publish AMP_EN to the control cache, even on a failed transfer.
+ * The off writes are unconditional, independent of epoch, time, IRQ and
+ * the watch. Only the consumed tail ends the tone regularly.
  */
-static int cs35l43_probe_b(struct cs35l43_trial *t)
+static int cs35l43_tone_amp(struct cs35l43_trial *t)
 {
 	const struct reg_sequence on = { CS35L43_BLOCK_ENABLES, 0x3721 };
 	const struct reg_sequence off = { CS35L43_BLOCK_ENABLES, 0x3720 };
-	u64 stop;
+	struct cs35l43_observation slot[2];
+	u64 start, end;
 	int i, ret, err;
+	bool tail;
 
 	for (i = 0; i < 2; i++) {
 		struct cs35l43_private *a = rango_amps[i];
 
-		ret = cs35l43_trial_valid(t->end) ?:
+		ret = cs35l43_sample_valid(t) ?:
 		      prot_expect(a->regmap, CS35L43_AMP_GAIN, CS35L43_AMP_GAIN_PCM_MASK,
 				  1 << CS35L43_AMP_GAIN_PCM_SHIFT) ?:
-		      cs35l43_trial_valid(t->end) ?:
+		      cs35l43_sample_valid(t) ?:
 		      prot_expect(a->regmap, CS35L43_AMP_CTRL, CS35L43_AMP_VOL_PCM_MASK, 0);
 		if (ret)
-			return ret;
+			goto off;
 	}
 
 	t->attempt = ktime_get_boottime_ns();
-	if (t->attempt >= t->end)
-		return -ETIMEDOUT;
-	stop = t->attempt + 10 * NSEC_PER_MSEC;
-	/* Leave 1.5 ms for both unconditional clears and both readbacks. */
+	ret = cs35l43_tone_step(CS35L43_TONE_T0, t->attempt);
+	if (ret)
+		goto off;
+	/* Leave the right write 4.5 ms and the confirmed pair 8.5 ms from t0. */
 	t->end = t->attempt + 4500000;
 	for (i = 0; i < 2; i++) {
-		ret = cs35l43_trial_valid(t->end);
+		ret = cs35l43_sample_valid(t);
 		if (ret)
 			break;
 		rango_write_end = t->end;
 		WRITE_ONCE(rango_writer, current);
 		ret = regmap_multi_reg_write_bypassed(rango_amps[i]->regmap, &on, 1);
 		WRITE_ONCE(rango_writer, NULL);
-		ret = ret ?: cs35l43_trial_valid(t->end);
+		ret = ret ?: cs35l43_sample_valid(t);
 		if (ret)
 			break;
 		t->enabled[i] = true;
-		/* Do not start R late after a delayed left sample. */
-		if (i)
-			t->end = stop - 1500000;
+		if (i) {
+			ret = cs35l43_tone_step(CS35L43_TONE_RIGHT, 0);
+			if (ret)
+				break;
+			t->end = t->attempt + 8500000;
+		}
 		ret = cs35l43_pair_sample(t, i ? "amp-both" : "amp-left");
 		if (ret)
 			break;
 	}
 	if (!ret)
-		ret = cs35l43_probe_data(t, 1, t->end);
+		ret = cs35l43_tone_step(CS35L43_TONE_ANCHOR, 0);
+
+	while (!ret) {
+		ret = cs35l43_tone_slot(&start, &end);
+		if (ret)
+			break;
+		t->end = end;
+		while (!ret && ktime_get_boottime_ns() < start) {
+			usleep_range(100, 200);
+			ret = cs35l43_sample_valid(t);
+		}
+		if (ret)
+			break;
+		start = ktime_get_boottime_ns();
+		ret = cs35l43_pair_observe(t, slot, "slot") ?:
+		      cs35l43_tone_step(CS35L43_TONE_SLOT, start);
+		if (!ret)
+			t->slots++;
+	}
+off:
+	tail = ret == 1;
+	if (tail)
+		ret = 0;
 	for (i = 0; i < 2; i++) {
 		err = regmap_multi_reg_write_bypassed(rango_amps[i]->regmap, &off, 1);
 		ret = ret ?: err;
@@ -1580,7 +1626,9 @@ static int cs35l43_probe_b(struct cs35l43_trial *t)
 		ret = ret ?: err;
 	}
 	t->cleared = ktime_get_boottime_ns();
-	return ret ?: cs35l43_trial_valid(stop);
+	if (ret)
+		return ret;
+	return tail ? cs35l43_tone_cleared(t->cleared) : -EIO;
 }
 
 static int cs35l43_stage_a(struct cs35l43_trial *t)
@@ -1596,10 +1644,18 @@ static int cs35l43_stage_a(struct cs35l43_trial *t)
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++)
 		if (rango_amps[i]->protection->zero_deadline < start + CS35L43_CUTOFF_NS)
 			return -ETIMEDOUT;
+	/* Without fresh card progress, refuse before the cutoff is armed. */
+	ret = cs35l43_tone_ready();
+	if (ret)
+		return ret;
 	ret = cs35l43_reset_arm(start + CS35L43_CUTOFF_NS);
 	if (ret)
 		return ret;
 	t->armed = true;
+	ret = cs35l43_tone_start(start, &zero_generation);
+	if (ret)
+		return ret;
+	t->tone = true;
 	scoped_guard(mutex, &rango_irq_lock)
 		rango_watch_unlock = true;
 	t->end = start + CS35L43_TRIAL_NS;
@@ -1831,12 +1887,13 @@ static int cs35l43_guarded_trial(struct cs35l43_private *amp, struct cs35l43_tri
 	if (!ret)
 		ret = cs35l43_stage_a(t);
 	if (!ret)
-		ret = cs35l43_probe_b(t);
+		ret = cs35l43_tone_amp(t);
 	if (!ret)
 		ret = cs35l43_trial_pause(t);
 	ret = cs35l43_pair_off(amp, ret);
+	/* The watch stops before the cutoff may be disarmed, on every path. */
 	if (t->armed)
-		ret = cs35l43_trial_finish(ret);
+		ret = cs35l43_trial_finish(cs35l43_tone_close(ret));
 	if (!ret) {
 		for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 			int err = prot_route(rango_amps[i]);
@@ -1923,14 +1980,16 @@ report:
 		}
 	}
 	if (!ret) {
-		dev_info(rango_amps[0]->dev, "zero B attempt=%llu cleared=%llu\n",
-			 t.attempt, t.cleared);
+		dev_info(rango_amps[0]->dev, "tone attempt=%llu cleared=%llu slots=%u\n",
+			 t.attempt, t.cleared, t.slots);
 		for (i = 0; i < ARRAY_SIZE(t.data); i++) {
 			for (j = 0; j < 2; j++) {
 				struct cs35l43_probe_data *d = &t.data[i][j];
 
+				if (!d->begin)
+					continue;
 				dev_info(rango_amps[j]->dev,
-					 "zero B sample=%d ns=%llu-%llu V=%06x I=%06x IN=%06x\n",
+					 "tone sample=%d ns=%llu-%llu V=%06x I=%06x IN=%06x\n",
 					 i, d->begin, d->end, d->xm[0], d->xm[1], d->xm[2]);
 			}
 		}

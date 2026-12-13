@@ -2,14 +2,41 @@
 #ifndef __SOUND_CS35L43_AMP_H
 #define __SOUND_CS35L43_AMP_H
 
+#include <linux/types.h>
+
 struct snd_soc_component;
+
+/*
+ * The single test tone: 48 kHz stereo S16, published in 480-frame periods,
+ * 19200 tone frames followed by zeros only. The card reports every EP1
+ * read, reservation and commit and every microphone delivery to the
+ * codec's watch. A reservation returns 0 for silence, the first tone frame
+ * index plus one for tone, or a negative error after which the card stops.
+ */
+#define CS35L43_TONE_PERIOD	480
+#define CS35L43_TONE_FRAMES	19200
+#define CS35L43_TONE_TAIL	960
+
+enum cs35l43_tone_event {
+	CS35L43_TONE_READ = 1,	/* absolute EP1 frames consumed */
+	CS35L43_TONE_RESERVE,	/* one publication is about to be written */
+	CS35L43_TONE_COMMIT,	/* absolute EP1 frames published */
+	CS35L43_TONE_PDM,	/* absolute microphone frames delivered */
+	CS35L43_TONE_CLOSE,	/* the card stopped a stream */
+};
 
 #if IS_REACHABLE(CONFIG_SND_SOC_CS35L43)
 int cs35l43_zero_tdm_clock(struct snd_soc_component *component, bool running);
+int cs35l43_tone_event(enum cs35l43_tone_event event, u64 before, u64 frames);
 #else
 static inline int cs35l43_zero_tdm_clock(struct snd_soc_component *component, bool running)
 {
 	return -ENODEV;
+}
+
+static inline int cs35l43_tone_event(enum cs35l43_tone_event event, u64 before, u64 frames)
+{
+	return 0;
 }
 #endif
 
