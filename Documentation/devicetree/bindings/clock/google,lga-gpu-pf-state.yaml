@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/clock/google,lga-gpu-pf-state.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Tensor G5 (Laguna) GPU PF-State Clock Controller
+
+maintainers:
+  - Bobby Bones <saariuscrypto@gmail.com>
+
+description: |
+  The Google Tensor G5 (Laguna) GPU PFSM clock controller programs GPU
+  operating performance points (PF states) through the non-secure PFSM
+  register block, updates the companion fabric vote registers, and queries
+  the enabled OPP table from the Central Power Manager (CPM).
+
+properties:
+  compatible:
+    const: google,lga-gpu-pf-state
+
+  reg:
+    items:
+      - description: Non-secure GPU PFSM register window
+      - description: GPU fabric vote register window
+
+  reg-names:
+    items:
+      - const: pfsm-ns
+      - const: fabric_vote
+
+  "#clock-cells":
+    const: 0
+
+  mboxes:
+    maxItems: 1
+    description: Mailbox channel to the Google CPM interface
+
+  power-domains:
+    maxItems: 1
+
+  google,domain-name:
+    $ref: /schemas/types.yaml#/definitions/string
+    const: gpu
+
+  google,pf-state-rates:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    description: |
+      Per-PF-state fabric vote tuples (v0, v1, v2) ordered by PF level.
+    items:
+      items:
+        - description: Fabric vote field 0
+        - description: Fabric vote field 1
+        - description: Fabric vote field 2
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - "#clock-cells"
+  - mboxes
+  - power-domains
+  - google,domain-name
+
+additionalProperties: false
+
+examples:
+  - |
+    clock-controller@34813000 {
+        compatible = "google,lga-gpu-pf-state";
+        reg = <0x0 0x34813000 0x0 0xc>,
+              <0x0 0x05361500 0x0 0x44>;
+        reg-names = "pfsm-ns", "fabric_vote";
+        #clock-cells = <0>;
+        mboxes = <&goog_mba_cpm_iface>;
+        power-domains = <&sswrp_gpu_pd>;
+        google,domain-name = "gpu";
+        google,pf-state-rates = <0 0 0>, <0 0 0>, <0 0 1>;
+    };
