@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/mailbox/google,mba-ctrl.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Laguna MailBox Array (MBA) controller
+
+maintainers:
+  - dob <dominic.boettger@inspirationlabs.com>
+
+description:
+  Each MBA client has a register window and an interrupt for incoming
+  messages and acknowledgements. A shared register bank describes the
+  size of each client's message buffer. The application processor uses
+  individual doorbells to notify the audio and sensor processor (AoC),
+  a message buffer for the security processor (GSA), and queued messages
+  for the central power manager (CPM).
+
+properties:
+  compatible:
+    const: google,mba-ctrl
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  "#mbox-cells":
+    const: 1
+    description:
+      Zero for an unqueued mailbox. For a queue this is the slot index,
+      starting at zero, in units of one complete message.
+
+  google,syscon-phandle:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description:
+      Global register bank of this MBA and the client index used to
+      look up its message buffer size.
+    items:
+      - items:
+          - description: MBA global syscon
+          - description: Client index within this MBA
+
+  mba-ip-version:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Major and minor hardware revision. If omitted the controller
+      reads the revision from the global register bank.
+    items:
+      - const: 2
+      - const: 0
+
+  payload-size:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Number of 32-bit words in one message. Zero denotes a doorbell.
+      When absent, a message occupies the entire hardware buffer.
+    enum: [0, 1, 4]
+
+  queue-mode:
+    type: boolean
+    description:
+      Split the message buffer into fixed-size slots for the CPM queue.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - "#mbox-cells"
+  - google,syscon-phandle
+
+if:
+  required:
+    - queue-mode
+then:
+  properties:
+    payload-size:
+      const: 4
+  required:
+    - payload-size
+else:
+  properties:
+    payload-size:
+      enum: [0, 1]
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+
+    mailbox@b4a0000 {
+        compatible = "google,mba-ctrl";
+        reg = <0x0b4a0000 0x1000>;
+        interrupts = <GIC_SPI 0 IRQ_TYPE_LEVEL_HIGH>;
+        #mbox-cells = <1>;
+        google,syscon-phandle = <&aoc_mba_syscon 0>;
+        mba-ip-version = <2 0>;
+        payload-size = <0>;
+    };
+...
