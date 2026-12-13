@@ -150,7 +150,6 @@ int cs35l43_remove(struct cs35l43_private *cs35l43);
 
 bool cs35l43_readable_reg(struct device *dev, unsigned int reg);
 bool cs35l43_precious_reg(struct device *dev, unsigned int reg);
-bool cs35l43_trial_writeable(struct device *dev, unsigned int reg);
 bool cs35l43_volatile_reg(struct device *dev, unsigned int reg);
 
 /* Power management */
