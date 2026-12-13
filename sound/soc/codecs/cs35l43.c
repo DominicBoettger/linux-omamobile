@@ -1347,6 +1347,8 @@ static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 			err = prot_command(side[i], false);
 			ret = ret ?: err;
 		}
+		if (p->playing)
+			ret = ret ?: fault ?: -EIO;
 	}
 	for (i = 0; i < n; i++) {
 		err = cs35l43_verify_off(side[i]->regmap);
@@ -1403,7 +1405,14 @@ struct cs35l43_observation {
 	u32 sts, en;
 };
 
+struct cs35l43_pause_sample {
+	u64 at;
+	u32 state;
+};
+
 struct cs35l43_trial {
+	struct cs35l43_pause_sample pause[4][2];
+	u64 pause_start;
 	struct cs35l43_observation samples[8][2];
 	bool locked[2], running[2];
 	unsigned int count;
@@ -1609,6 +1618,93 @@ fail:
 }
 
 /*
+ * The DSP PRE_PMD event precedes Main POST_PMD on the paired path.
+ * Keep the PLL unlock watch through PAUSE, but never enable AMP.
+ * The first settle is shared. Only RAMPDOWN permits another observation.
+ * Four pairs at 100 us/read + 2.2 ms settle + 3 x 0.5 ms = 4.5 ms.
+ * Limit the whole sample loop to 5 ms without extending the cutoff.
+ */
+static int cs35l43_trial_pause(struct cs35l43_trial *t)
+{
+	struct cs35l43_protection *p;
+	bool ready[2] = {};
+	u64 end;
+	int i, j, ret;
+
+	for (i = 0; i < 2; i++) {
+		p = rango_amps[i]->protection;
+		if (!p->playing || p->pause_attempted || p->error || p->off_error)
+			return -EIO;
+		ret = cs35l43_trial_valid(U64_MAX) ?:
+		      prot_expect(rango_amps[i]->regmap, CS35L43_BLOCK_ENABLES,
+				  CS35L43_AMP_EN_MASK, 0);
+		if (ret)
+			return ret;
+	}
+
+	for (i = 0; i < 2; i++) {
+		p = rango_amps[i]->protection;
+		cancel_delayed_work(&p->monitor);
+		ret = cs35l43_trial_valid(U64_MAX);
+		if (ret)
+			return ret;
+		/* Even a failed transfer can have delivered the command. */
+		p->pause_attempted = true;
+		ret = regmap_write(p->dsp.regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
+				   CS35L43_MBOX_CMD_AUDIO_PAUSE);
+		if (ret)
+			return ret;
+	}
+
+	t->pause_start = ktime_get_boottime_ns();
+	end = t->pause_start + 5 * NSEC_PER_MSEC;
+	for (j = 0; j < ARRAY_SIZE(t->pause); j++) {
+		ret = cs35l43_trial_valid(end);
+		if (ret)
+			return ret;
+		if (!j)
+			usleep_range(2000, 2200);
+		else
+			usleep_range(400, 500);
+		for (i = 0; i < 2; i++) {
+			struct cs35l43_pause_sample *s = &t->pause[j][i];
+
+			p = rango_amps[i]->protection;
+			ret = cs35l43_trial_valid(end);
+			if (ret)
+				return ret;
+			ret = regmap_read(p->dsp.regmap, 0x0280105c, &s->state);
+			if (ret)
+				return ret;
+			s->at = ktime_get_boottime_ns();
+			ret = cs35l43_trial_valid(end);
+			if (ret)
+				return ret;
+			if (s->state == CS35L43_AUDIO_STATE_READY)
+				ready[i] = true;
+			else if (ready[i] || s->state != CS35L43_AUDIO_STATE_RAMPDOWN)
+				return -EIO;
+		}
+		if (ready[0] && ready[1])
+			break;
+	}
+	if (!ready[0] || !ready[1])
+		return -ETIMEDOUT;
+
+	for (i = 0; i < 2; i++) {
+		ret = cs35l43_trial_valid(U64_MAX) ?: prot_live(rango_amps[i]->protection);
+		if (ret)
+			return ret;
+	}
+	ret = cs35l43_trial_valid(U64_MAX);
+	if (ret)
+		return ret;
+	for (i = 0; i < 2; i++)
+		rango_amps[i]->protection->playing = false;
+	return 0;
+}
+
+/*
  * Called under rango_lock. A mixer write or DAPM event can already hold
  * the outer locks when entering this driver. Never wait for them here.
  * Hold both across the final route snapshot, trial and off verification.
@@ -1635,6 +1731,8 @@ static int cs35l43_guarded_trial(struct cs35l43_private *amp, struct cs35l43_tri
 	}
 	if (!ret)
 		ret = cs35l43_stage_a(t);
+	if (!ret)
+		ret = cs35l43_trial_pause(t);
 	ret = cs35l43_pair_off(amp, ret);
 	if (t->armed)
 		ret = cs35l43_trial_finish(ret);
@@ -1721,6 +1819,16 @@ report:
 			prot_print_window(a->protection, s->phase, &s->window);
 			dev_info(a->dev, "zero %s STS2=%08x EN=%06x\n",
 				 s->phase, s->sts, s->en);
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(t.pause); i++) {
+		for (j = 0; j < 2; j++) {
+			struct cs35l43_pause_sample *s = &t.pause[i][j];
+
+			if (s->at)
+				dev_info(rango_amps[j]->dev,
+					 "zero pause read=%d sent=%llu at=%llu state=%u\n",
+					 i + 1, t.pause_start, s->at, s->state);
 		}
 	}
 	return ret;
