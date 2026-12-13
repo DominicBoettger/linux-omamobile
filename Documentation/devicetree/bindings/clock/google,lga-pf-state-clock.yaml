@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/clock/google,lga-pf-state-clock.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Tensor G5 (Laguna) CPM PF-State Clock
+
+maintainers:
+  - Dominic Böttger <dominic.boettger@inspirationlabs.com>
+
+description: |
+  Some Google Tensor G5 (Laguna) clock domains, such as the display
+  controller core, run at a performance level that the Central Power
+  Manager (CPM) selects. The levels and their rates are listed by the CPM
+  power-block service for the named domain; a rate is requested and read
+  back through the CPM LPCM service for the domain's LPCM identifier.
+
+properties:
+  compatible:
+    const: google,lga-pf-state-clock
+
+  "#clock-cells":
+    const: 0
+
+  mboxes:
+    maxItems: 1
+    description: Mailbox channel to the Google CPM interface
+
+  google,domain-name:
+    $ref: /schemas/types.yaml#/definitions/string
+    description: CPM power-block domain name used for operating point discovery.
+
+  google,lpcm-id:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
+    description: CPM LPCM identifier used to request and read the level.
+
+required:
+  - compatible
+  - "#clock-cells"
+  - mboxes
+  - google,domain-name
+  - google,lpcm-id
+
+additionalProperties: false
+
+examples:
+  - |
+    dpu-core-clock {
+        compatible = "google,lga-pf-state-clock";
+        #clock-cells = <0>;
+        mboxes = <&goog_mba_cpm_iface>;
+        google,domain-name = "dpu";
+        google,lpcm-id = <0x23>;
+    };
