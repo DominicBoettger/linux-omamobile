@@ -1459,10 +1459,27 @@ static int cs35l43_sample_valid(struct cs35l43_trial *t)
 	return cs35l43_trial_valid(t->end) ?: (t->tone ? cs35l43_tone_check() : 0);
 }
 
+/*
+ * Between single reads of a pair sample: errors end the sample, the
+ * tone's tail only stops further reads. Every value read so far has
+ * been checked before, so a tail never hides a bad value.
+ */
+static int cs35l43_sample_gate(struct cs35l43_trial *t, bool *tail)
+{
+	int ret = cs35l43_sample_valid(t);
+
+	if (ret < 0)
+		return ret;
+	*tail = ret == 1;
+	return 0;
+}
+
 static int cs35l43_pair_observe(struct cs35l43_trial *t, struct cs35l43_observation *s,
 				const char *phase)
 {
+	bool strict = t->attempt || !strcmp(phase, "confirm");
 	struct cs35l43_private *a;
+	bool tail = false;
 	int i, ret;
 
 	for (i = 0; i < 2; i++, s++) {
@@ -1470,33 +1487,52 @@ static int cs35l43_pair_observe(struct cs35l43_trial *t, struct cs35l43_observat
 		bool lock;
 
 		a = rango_amps[i];
-		ret = cs35l43_sample_valid(t) ?: prot_blocks(a, t->enabled[i], t->end) ?:
-		      prot_live_until(a->protection, t->end) ?:
-		      cs35l43_sample_valid(t) ?:
-		      regmap_read_bypassed(a->regmap, CS35L43_IRQ1_STS_2, &s->sts) ?:
-		      cs35l43_sample_valid(t) ?:
-		      regmap_read_bypassed(a->protection->dsp.regmap, 0x02801030, &s->en) ?:
-		      cs35l43_sample_valid(t) ?:
-		      prot_window_read(a->protection, w);
-		if (ret)
-			return ret;
-		ret = cs35l43_sample_valid(t);
-		if (ret)
-			return ret;
 		s->phase = phase;
-		if (s->en > 0xffffff || w->last != 1)
+		ret = cs35l43_sample_gate(t, &tail);
+		if (ret || tail)
+			return ret ?: 1;
+		/* Both check their own values and validity between reads. */
+		ret = prot_blocks(a, t->enabled[i], t->end) ?:
+		      prot_live_until(a->protection, t->end) ?:
+		      cs35l43_sample_gate(t, &tail);
+		if (ret || tail)
+			return ret ?: 1;
+
+		ret = regmap_read_bypassed(a->regmap, CS35L43_IRQ1_STS_2, &s->sts);
+		if (ret)
+			return ret;
+		lock = (s->sts & 0x107) == 7;
+		if (a->amp_powered) {
+			if (strict && !lock)
+				return -EPROTO;
+			if (t->locked[i] && !lock)
+				return -ENOLINK;
+		}
+		ret = cs35l43_sample_gate(t, &tail);
+		if (ret || tail)
+			return ret ?: 1;
+
+		ret = regmap_read_bypassed(a->protection->dsp.regmap, 0x02801030, &s->en);
+		if (ret)
+			return ret;
+		if (s->en > 0xffffff || (a->amp_powered && strict && s->en != 1))
+			return -EPROTO;
+		ret = cs35l43_sample_gate(t, &tail);
+		if (ret || tail)
+			return ret ?: 1;
+
+		ret = prot_window_read(a->protection, w);
+		if (ret)
+			return ret;
+		if (w->last != 1)
 			return -EPROTO;
 		if (!a->amp_powered) {
 			if (w->state != 1)
 				return -EPROTO;
 			continue;
 		}
-		lock = (s->sts & 0x107) == 7;
-		if ((t->attempt || !strcmp(phase, "confirm")) &&
-		    (!lock || w->state != 2 || w->clock != 1 || s->en != 1))
+		if (strict && (w->state != 2 || w->clock != 1))
 			return -EPROTO;
-		if (t->locked[i] && !lock)
-			return -ENOLINK;
 		if (w->state != 2 && (w->state != 1 || t->running[i]))
 			return -EPROTO;
 		t->locked[i] = lock;
