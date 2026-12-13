@@ -465,6 +465,71 @@ static int prot_expect(struct regmap *map, u32 reg, u32 mask, u32 expected)
 	return ret ?: ((v & mask) == expected ? 0 : -EIO);
 }
 
+/*
+ * Rango media has no battery policy service. Keep the lower speaker
+ * profile (1800 mA) as a ceiling, subject to a tighter board limit.
+ * The board property encodes 1600..4500 mA in 50 mA steps from 0x10.
+ */
+#define CS35L43_RANGO_IPK_MAX	0x14
+
+static int prot_peak_code(struct cs35l43_private *amp)
+{
+	int code = amp->pdata.bst_ipk;
+
+	if (code < 0x10 || code > 0x4a)
+		return -EINVAL;
+	return min(code, CS35L43_RANGO_IPK_MAX);
+}
+
+static int prot_peak_check(struct cs35l43_private *amp)
+{
+	int code = prot_peak_code(amp);
+
+	if (code < 0)
+		return code;
+	return prot_expect(amp->regmap, CS35L43_BST_IPK_CTL,
+			   CS35L43_BST_IPK_MASK, code);
+}
+
+/* Only cold probe may change this limit. Never repair drift on a live path. */
+static int prot_peak_init(struct cs35l43_private *amp)
+{
+	struct regmap *map = amp->regmap;
+	unsigned int old, peak;
+	int ret, code = prot_peak_code(amp);
+
+	if (code < 0)
+		return code;
+	ret = prot_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ?:
+	      prot_expect(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0) ?:
+	      regmap_read_bypassed(map, CS35L43_BST_IPK_CTL, &old);
+	if (ret)
+		return ret;
+
+	peak = old & CS35L43_BST_IPK_MASK;
+	if (peak < code || peak > 0x4a)
+		return -ERANGE;
+
+	ret = regmap_write(map, CS35L43_BST_IPK_CTL,
+			   (old & ~CS35L43_BST_IPK_MASK) | code);
+	return ret ?: prot_peak_check(amp);
+}
+
+static int prot_pair_peak(void)
+{
+	int i, ret;
+
+	lockdep_assert_held(&rango_lock);
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		if (!rango_amps[i] || !rango_amps[i]->component)
+			return -ENODEV;
+		ret = prot_peak_check(rango_amps[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 /* Keep the stock writes. Only bits 29:0 of IRQ bank 2 have sources. */
 static int prot_set_mask(struct regmap *map, u32 reg, u32 value)
 {
@@ -709,7 +774,7 @@ static int prot_route(struct cs35l43_private *amp)
 		if (prot_expect(map, CS35L43_DSP1RX1_INPUT + 4 * i,
 				CS35L43_INPUT_MASK, inputs[i]))
 			return -EIO;
-	if (!cs35l43_within_cap(amp) ||
+	if (prot_peak_check(amp) || !cs35l43_within_cap(amp) ||
 	    prot_expect(map, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_MASK, CS35L43_INPUT_DSP_TX5) ||
 	    prot_expect(map, CS35L43_BLOCK_ENABLES, 0x3700, 0x3700) ||
 	    prot_expect(map, CS35L43_ASP_ENABLES1, CS35L43_ASP_RX1_EN_MASK,
@@ -801,7 +866,8 @@ fail:
 static int prot_power(struct cs35l43_private *amp)
 {
 	/* A latched fault must inhibit the pair even if the IRQ never ran. */
-	return prot_expect(amp->regmap, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ||
+	return prot_pair_peak() ||
+	       prot_expect(amp->regmap, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ||
 	       prot_expect(amp->regmap, CS35L43_IRQ1_EINT_3, 0x400c1, 0) ||
 	       prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 1) ||
 	       prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x3721) ||

@@ -1190,6 +1190,7 @@ static int cs35l43_output_check(struct cs35l43_private *amp, bool global)
 {
 	struct regmap *map = amp->regmap;
 	unsigned int fault;
+	int ret;
 
 	if (prot_route(amp) || prot_active(amp->protection) ||
 	    regmap_read_bypassed(map, CS35L43_IRQ1_EINT_1, &fault) ||
@@ -1199,7 +1200,8 @@ static int cs35l43_output_check(struct cs35l43_private *amp, bool global)
 	    prot_expect(map, CS35L43_BLOCK_ENABLES, U32_MAX, 0x3720))
 		return -EIO;
 	/* Normal playback has no PLL_FORCE. Only test lock with GLOBAL on. */
-	return global ? prot_expect(map, CS35L43_IRQ1_STS_2, 0x107, 7) : 0;
+	ret = global ? prot_expect(map, CS35L43_IRQ1_STS_2, 0x107, 7) : 0;
+	return ret ?: prot_pair_peak();
 }
 
 static int cs35l43_amp_sync(struct cs35l43_private *amp)
@@ -1221,6 +1223,9 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 	}
 	if (rango_amps[0]->amp_powered != rango_amps[1]->amp_powered)
 		return cs35l43_pair_off(amp, -EIO);
+	ret = prot_pair_peak();
+	if (ret)
+		goto fail;
 	if (amp->amp_powered)
 		return 0;
 
@@ -1939,13 +1944,6 @@ static int cs35l43_set_pdata(struct cs35l43_private *cs35l43)
 				CS35L43_BST_CTL_LIM_EN_MASK);
 	}
 
-	if (cs35l43->pdata.bst_ipk) {
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_BST_IPK_CTL,
-				CS35L43_BST_IPK_MASK,
-				cs35l43->pdata.bst_ipk);
-	}
-
 	if (cs35l43->pdata.dsp_ng_enable) {
 		regmap_update_bits(cs35l43->regmap,
 				CS35L43_MIXER_NGATE_CH1_CFG,
@@ -2144,8 +2142,9 @@ static int cs35l43_component_probe(struct snd_soc_component *component)
 	struct cs35l43_private *cs35l43 =
 		snd_soc_component_get_drvdata(component);
 
-	cs35l43_set_pdata(cs35l43);
-	ret = cs35l43_apply_cap(cs35l43);
+	ret = cs35l43_set_pdata(cs35l43) ?:
+	      prot_peak_check(cs35l43) ?:
+	      cs35l43_apply_cap(cs35l43);
 	if (ret)
 		return ret;
 
@@ -2566,7 +2565,7 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 		goto err_queue;
 
 	/* Apply the Rango component defaults before the first firmware load. */
-	ret = regmap_update_bits(cs35l43->regmap, CS35L43_BST_IPK_CTL, 0x7f, 0x40) ?:
+	ret = prot_peak_init(cs35l43) ?:
 	      regmap_update_bits(cs35l43->regmap, CS35L43_ASP_CONTROL3, 3, 3) ?:
 	      regmap_update_bits(cs35l43->regmap, CS35L43_NG_CONFIG, 0x3f00, 0x3f00);
 	if (ret)
