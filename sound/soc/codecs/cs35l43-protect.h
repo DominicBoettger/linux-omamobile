@@ -928,7 +928,7 @@ static void prot_exit(struct cs35l43_private *amp)
 	disable_delayed_work_sync(&p->monitor);
 	guard(mutex)(&rango_lock);
 	amp->clock_ready = false;
-	cs35l43_amp_off(amp);
+	cs35l43_pair_off(amp, 0);
 	p->playing = false;
 	p->ready = false;
 	p->initialized = false;

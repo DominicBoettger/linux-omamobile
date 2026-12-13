@@ -58,7 +58,6 @@ static const char * const cs35l43_supplies[] = {
 static int cs35l43_exit_hibernate(struct cs35l43_private *cs35l43);
 static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43);
 static int cs35l43_log_status(struct cs35l43_private *cs35l43);
-static int cs35l43_amp_off(struct cs35l43_private *amp);
 
 /* The first protected build deliberately retains the daily ceiling. */
 #define CS35L43_CAP_GAIN	6
@@ -1141,86 +1140,87 @@ static int cs35l43_hibernate_dapm(struct snd_soc_dapm_widget *w,
 	return ret;
 }
 
-/*
- * Keep the DAPM graph intact. A powered path requests output, but only
- * the AoC front end knows when OUT_SOURCE has succeeded. Neither the FE
- * trigger nor the worker may take the DAPM or PCM stream lock here.
- */
-static int cs35l43_amp_off(struct cs35l43_private *cs35l43)
+static int cs35l43_verify_off(struct regmap *map)
 {
-	struct regmap *map = cs35l43->regmap;
-	unsigned int global, blocks;
-	int ret, err;
+	int global, blocks;
 
-	lockdep_assert_held(&rango_lock);
-	if (!cs35l43->amp_powered) {
-		/* PLAY may have arrived even when no power write was attempted. */
-		if (!cs35l43->protection->playing)
-			return 0;
-		ret = prot_command(cs35l43, false);
-		if (prot_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ||
-		    prot_expect(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0)) {
-			/* Retain the full off obligation until readback succeeds. */
-			cs35l43->amp_powered = true;
-			return prot_error(cs35l43->protection, ret ?: -EIO);
-		}
-		return ret;
-	}
-
-	dev_info(cs35l43->dev, "cs35l43_main_amp_event PMD\n");
-	ret = regmap_write_bits(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0);
-	err = regmap_multi_reg_write_bypassed(map, cs35l43_pdn_patch,
-					      ARRAY_SIZE(cs35l43_pdn_patch));
-	ret = ret ?: err;
-	usleep_range(1000, 1100);
-	err = regmap_write(map, CS35L43_GLOBAL_ENABLES, 0);
-	ret = ret ?: err;
-	err = regmap_read_bypassed(map, CS35L43_GLOBAL_ENABLES, &global);
-	if (!err && global)
-		err = -EIO;
-	ret = ret ?: err;
-	err = regmap_read_bypassed(map, CS35L43_BLOCK_ENABLES, &blocks);
-	if (!err && (blocks & CS35L43_AMP_EN_MASK))
-		err = -EIO;
-	ret = ret ?: err;
-	err = prot_command(cs35l43, false);
-	ret = ret ?: err;
-	if (ret) {
-		prot_error(cs35l43->protection, ret);
-		dev_err(cs35l43->dev, "amplifier shutdown failed: %d\n", ret);
-	} else {
-		cs35l43->amp_powered = false;
-	}
-
-	return ret;
+	global = prot_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0);
+	blocks = prot_expect(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0);
+	return global ?: blocks;
 }
 
-/* Keep the original error and try both sides even after a bus error. */
+/*
+ * Issue both AMP cuts before the power-down delay or any mailbox wait.
+ * Complete each phase on both devices even after a bus error. A departing
+ * device may already have left the pair when prot_exit() runs.
+ */
 static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 {
-	struct cs35l43_private *peer = NULL;
-	int ret, err;
+	struct cs35l43_private *pair[2] = { amp };
+	bool retry[2] = {};
+	bool powered = false;
+	int i, count, ret = 0, err;
 
 	lockdep_assert_held(&rango_lock);
 	if (amp == rango_amps[0])
-		peer = rango_amps[1];
+		pair[1] = rango_amps[1];
 	else if (amp == rango_amps[1])
-		peer = rango_amps[0];
+		pair[1] = rango_amps[0];
+	count = pair[1] ? 2 : 1;
 
-	if (fault) {
-		prot_error(amp->protection, fault);
-		if (peer)
-			prot_error(peer->protection, fault);
-	}
-	ret = cs35l43_amp_off(amp);
-	if (peer) {
-		err = cs35l43_amp_off(peer);
+	for (i = 0; i < count; i++) {
+		if (fault)
+			prot_error(pair[i]->protection, fault);
+		if (!pair[i]->amp_powered)
+			continue;
+		powered = true;
+		err = regmap_write_bits(pair[i]->regmap, CS35L43_BLOCK_ENABLES,
+					CS35L43_AMP_EN_MASK, 0);
+		retry[i] = err;
 		ret = ret ?: err;
 	}
+	for (i = 0; i < count; i++) {
+		if (!pair[i]->amp_powered)
+			continue;
+		dev_info(pair[i]->dev, "cs35l43_main_amp_event PMD\n");
+		err = regmap_multi_reg_write_bypassed(pair[i]->regmap, cs35l43_pdn_patch,
+						      ARRAY_SIZE(cs35l43_pdn_patch));
+		retry[i] |= !!err;
+		ret = ret ?: err;
+	}
+	if (powered)
+		usleep_range(1000, 1100);
+	for (i = 0; i < count; i++) {
+		if (!pair[i]->amp_powered)
+			continue;
+		err = regmap_write(pair[i]->regmap, CS35L43_GLOBAL_ENABLES, 0);
+		retry[i] |= !!err;
+		ret = ret ?: err;
+	}
+	for (i = 0; i < count; i++) {
+		if (!pair[i]->amp_powered)
+			continue;
+		err = cs35l43_verify_off(pair[i]->regmap);
+		retry[i] |= !!err;
+		ret = ret ?: err;
+	}
+	for (i = 0; i < count; i++) {
+		struct cs35l43_private *a = pair[i];
+
+		/* PLAY may have arrived without a subsequent power write. */
+		if (!a->amp_powered && !a->protection->playing)
+			continue;
+		err = prot_command(a, false);
+		ret = ret ?: err;
+		if (a->amp_powered && err)
+			retry[i] = true;
+		err = cs35l43_verify_off(a->regmap);
+		ret = ret ?: err;
+		a->amp_powered = retry[i] || err;
+	}
 	if (ret) {
-		prot_error(amp->protection, ret);
-		if (peer)
-			prot_error(peer->protection, ret);
+		for (i = 0; i < count; i++)
+			prot_error(pair[i]->protection, ret);
 		dev_err(amp->dev, "stereo shutdown unverified: %d\n", ret);
 	}
 	return fault ?: ret;
