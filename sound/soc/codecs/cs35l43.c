@@ -823,25 +823,54 @@ static int cs35l43_dsp_audio_ev(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
-static void cs35l43_pll_config(struct cs35l43_private *cs35l43)
+/* Start from the live register. A cached RMW could restore stale FORCE. */
+static int cs35l43_ref_step(struct regmap *map, u32 *ref, u32 mask, u32 bits)
 {
+	u32 next = (*ref & ~mask) | (bits & mask);
+	int ret;
 
-	regmap_update_bits(cs35l43->regmap, CS35L43_REFCLK_INPUT,
-			CS35L43_PLL_OPEN_LOOP_MASK,
-			CS35L43_PLL_OPEN_LOOP_MASK);
-	regmap_update_bits(cs35l43->regmap, CS35L43_REFCLK_INPUT,
-			CS35L43_PLL_REFCLK_FREQ_MASK,
-			cs35l43->extclk_cfg << CS35L43_PLL_REFCLK_FREQ_SHIFT);
-	regmap_update_bits(cs35l43->regmap, CS35L43_REFCLK_INPUT,
-			CS35L43_PLL_REFCLK_EN_MASK, 0);
-	regmap_update_bits(cs35l43->regmap, CS35L43_REFCLK_INPUT,
-			CS35L43_PLL_REFCLK_SEL_MASK, cs35l43->clk_id);
-	regmap_update_bits(cs35l43->regmap, CS35L43_REFCLK_INPUT,
-			CS35L43_PLL_OPEN_LOOP_MASK,
-			0);
-	regmap_update_bits(cs35l43->regmap, CS35L43_REFCLK_INPUT,
-			CS35L43_PLL_REFCLK_EN_MASK,
-			CS35L43_PLL_REFCLK_EN_MASK);
+	if (next == *ref)
+		return 0;
+
+	ret = regmap_write(map, CS35L43_REFCLK_INPUT, next);
+	if (ret)
+		return ret;
+	ret = prot_expect(map, CS35L43_REFCLK_INPUT, U32_MAX, next);
+	if (!ret)
+		*ref = next;
+	return ret;
+}
+
+static int cs35l43_pll_config(struct cs35l43_private *amp, u32 cfg, u32 monitor)
+{
+	struct regmap *map = amp->regmap;
+	u32 frequency = cfg << CS35L43_PLL_REFCLK_FREQ_SHIFT;
+	u32 enable = CS35L43_PLL_REFCLK_EN_MASK;
+	u32 loop = CS35L43_PLL_OPEN_LOOP_MASK;
+	u32 ref;
+	int ret;
+
+	ret = regmap_read_bypassed(map, CS35L43_REFCLK_INPUT, &ref);
+	if (ret)
+		return ret;
+	if (ref & ~(CS35L43_PLL_REFCLK_FREQ_MASK | CS35L43_PLL_REFCLK_SEL_MASK | enable))
+		return -EIO;
+
+	/* Repeated hw_params must still verify both live values. */
+	if (amp->extclk_cfg != cfg) {
+		ret = cs35l43_ref_step(map, &ref, loop, loop) ?:
+		      cs35l43_ref_step(map, &ref, CS35L43_PLL_REFCLK_FREQ_MASK, frequency) ?:
+		      cs35l43_ref_step(map, &ref, enable, 0) ?:
+		      cs35l43_ref_step(map, &ref, CS35L43_PLL_REFCLK_SEL_MASK, 0) ?:
+		      cs35l43_ref_step(map, &ref, loop, 0) ?:
+		      cs35l43_ref_step(map, &ref, enable, enable) ?:
+		      regmap_write(map, CS35L43_FS_MON_0, monitor);
+		if (ret)
+			return ret;
+	}
+
+	return prot_expect(map, CS35L43_REFCLK_INPUT, U32_MAX, frequency | enable) ?:
+	       prot_expect(map, CS35L43_FS_MON_0, U32_MAX, monitor);
 }
 
 static void cs35l43_mbox_work(struct work_struct *wk)
@@ -1750,59 +1779,50 @@ static int cs35l43_get_fs_mon_config_index(int freq)
 }
 
 static int cs35l43_component_set_sysclk(struct snd_soc_component *component,
-				int clk_id, int source, unsigned int freq,
-				int dir)
+					int clk_id, int source, unsigned int freq, int dir)
 {
-	struct cs35l43_private *cs35l43 =
-				snd_soc_component_get_drvdata(component);
-	bool update_required = true;
-	unsigned int extclk_cfg_new;
-	unsigned int fs1_val;
-	unsigned int fs2_val;
-	unsigned int val;
-	int fsIndex;
+	struct cs35l43_private *amp = snd_soc_component_get_drvdata(component);
+	struct cs35l43_protection *p = amp->protection;
+	unsigned int fs1 = 18, fs2 = 33;
+	int cfg, index, ret;
 
-	dev_dbg(cs35l43->dev, "%s\n", __func__);
-	dev_dbg(cs35l43->dev, "%s id = %d, freq=%d\n", __func__, clk_id, freq);
-
-	extclk_cfg_new = cs35l43_get_clk_config(freq);
-	update_required = (cs35l43->extclk_cfg != extclk_cfg_new);
-	cs35l43->extclk_cfg = extclk_cfg_new;
-	cs35l43->clk_id = clk_id;
+	/* Rango only uses the external BCLK input. */
+	if (clk_id || source || dir != SND_SOC_CLOCK_IN || !freq)
+		return -EINVAL;
+	cfg = cs35l43_get_clk_config(freq);
+	if (cfg < 0)
+		return cfg;
 
 	if (freq <= 6000000) {
-		/* Use the lookup table */
-		fsIndex = cs35l43_get_fs_mon_config_index(freq);
-		if (fsIndex < 0) {
-			dev_err(cs35l43->dev, "Invalid CLK Config freq: %u\n", freq);
-			return -EINVAL;
-		}
-
-		fs1_val = cs35l43_fs_mon[fsIndex].fs1;
-		fs2_val = cs35l43_fs_mon[fsIndex].fs2;
-	} else {
-		/* Use hard-coded values */
-		fs1_val = 18;
-		fs2_val = 33;
+		index = cs35l43_get_fs_mon_config_index(freq);
+		if (index < 0)
+			return index;
+		fs1 = cs35l43_fs_mon[index].fs1;
+		fs2 = cs35l43_fs_mon[index].fs2;
 	}
 
-	val = fs1_val;
-	val |= (fs2_val << CS35L43_FS2_START_WINDOW_SHIFT) & CS35L43_FS2_START_WINDOW_MASK;
+	guard(mutex)(&rango_lock);
+	ret = prot_preloaded(p);
+	if (ret)
+		return ret;
+	if (p->playing || amp->clock_ready || amp->amp_powered ||
+	    amp->hibernate_state == CS35L43_HIBERNATE_STANDBY)
+		return cs35l43_pair_off(amp, -EBUSY);
 
-	if (cs35l43->extclk_cfg < 0) {
-		dev_err(cs35l43->dev, "Invalid CLK Config: %d, freq: %u\n",
-			cs35l43->extclk_cfg, freq);
-		return -EINVAL;
-	}
+	/* Setting the BCLK rate does not establish PLL lock. Keep the
+	 * conservative SPI limit restored at the end of cold preload.
+	 */
+	if (p->spi->max_speed_hz != CS35L43_SPI_MAX_FREQ_NO_PLL)
+		return cs35l43_pair_off(amp, -ERANGE);
 
-	if (cs35l43->hibernate_state != CS35L43_HIBERNATE_STANDBY) {
-		if (update_required) {
-			cs35l43_pll_config(cs35l43);
-			regmap_write(cs35l43->regmap, CS35L43_FS_MON_0, val);
-		}
-		return cs35l43->limit_spi_clock(cs35l43, false);
-	}
+	ret = prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ?:
+	      prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0) ?:
+	      cs35l43_pll_config(amp, cfg, fs1 | (fs2 << CS35L43_FS2_START_WINDOW_SHIFT));
+	if (ret)
+		return cs35l43_pair_off(amp, ret);
 
+	amp->extclk_cfg = cfg;
+	amp->clk_id = clk_id;
 	return 0;
 }
 
