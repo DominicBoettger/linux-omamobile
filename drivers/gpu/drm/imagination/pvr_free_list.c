@@ -108,32 +108,37 @@ free_list_create_kernel_structure(struct pvr_file *pvr_file,
 	if (!vm_ctx)
 		return -EINVAL;
 
-	free_list_obj = pvr_vm_find_gem_object(vm_ctx, args->free_list_gpu_addr,
-					       &free_list->obj_offset, &free_list_size);
-	if (!free_list_obj) {
-		err = -EINVAL;
-		goto err_put_vm_context;
-	}
-
-	if ((free_list_obj->flags & DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS) ||
-	    !(free_list_obj->flags & DRM_PVR_BO_PM_FW_PROTECT) ||
-	    free_list_size < required_size) {
-		err = -EINVAL;
-		goto err_put_free_list_obj;
-	}
-
 	if (pvr_file->pvr_dev->laguna) {
-		void *map = pvr_gem_object_vmap(free_list_obj);
+		void *map;
 
+		err = pvr_vm_acquire_pm_range(vm_ctx, args->free_list_gpu_addr, required_size,
+					      &free_list->pm_range);
+		if (err)
+			goto err_put_vm_context;
+
+		free_list_obj = free_list->pm_range.obj;
+		free_list->obj_offset = free_list->pm_range.offset;
+		map = pvr_gem_object_vmap(free_list_obj);
 		if (IS_ERR(map)) {
 			err = PTR_ERR(map);
-			goto err_put_free_list_obj;
+			pvr_vm_release_pm_range(&free_list->pm_range);
+			goto err_put_vm_context;
 		}
 		free_list->laguna_state = map + free_list->obj_offset;
-	}
-
-	if (pvr_file->pvr_dev->laguna)
 		free_list->owner = get_task_pid(current, PIDTYPE_TGID);
+	} else {
+		free_list_obj = pvr_vm_find_gem_object(vm_ctx, args->free_list_gpu_addr,
+						       &free_list->obj_offset, &free_list_size);
+		if (!free_list_obj ||
+		    (free_list_obj->flags & DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS) ||
+		    !(free_list_obj->flags & DRM_PVR_BO_PM_FW_PROTECT) ||
+		    free_list_size < required_size) {
+			if (free_list_obj)
+				pvr_gem_object_put(free_list_obj);
+			err = -EINVAL;
+			goto err_put_vm_context;
+		}
+	}
 	free_list->pvr_dev = pvr_file->pvr_dev;
 	free_list->current_pages = 0;
 	free_list->max_pages = args->max_num_pages;
@@ -146,9 +151,6 @@ free_list_create_kernel_structure(struct pvr_file *pvr_file,
 	pvr_vm_context_put(vm_ctx);
 
 	return 0;
-
-err_put_free_list_obj:
-	pvr_gem_object_put(free_list_obj);
 
 err_put_vm_context:
 	pvr_vm_context_put(vm_ctx);
@@ -168,9 +170,12 @@ free_list_destroy_kernel_structure(struct pvr_free_list *free_list)
 		kfree(node);
 	}
 
-	if (free_list->laguna_state)
+	if (free_list->laguna_state) {
 		pvr_gem_object_vunmap(free_list->obj);
-	pvr_gem_object_put(free_list->obj);
+		pvr_vm_release_pm_range(&free_list->pm_range);
+	} else {
+		pvr_gem_object_put(free_list->obj);
+	}
 	put_pid(free_list->owner);
 }
 
