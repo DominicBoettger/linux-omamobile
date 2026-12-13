@@ -1173,7 +1173,9 @@ pvr_vm_unmap_all(struct pvr_vm_context *vm_ctx)
 	mutex_unlock(&vm_ctx->lock);
 }
 
-/* Static data areas are determined by firmware. */
+#define PVR_LAGUNA_TEXTURE_STATE_RESERVED SZ_64K
+
+/* Keep the Laguna-only reservation last, outside the legacy response. */
 static const struct drm_pvr_static_data_area static_data_areas[] = {
 	{
 		.area_usage = DRM_PVR_STATIC_DATA_AREA_FENCE,
@@ -1204,6 +1206,16 @@ static const struct drm_pvr_static_data_area static_data_areas[] = {
 		.location_heap_id = DRM_PVR_HEAP_USC_CODE,
 		.offset = 0,
 		.size = 128,
+	},
+	{
+		/* Mesa 676c28f accounts for known static-area IDs only. Use
+		 * the fence code as a carveout marker in this private heap.
+		 * The fence offset is consumed only in the general heap.
+		 */
+		.area_usage = DRM_PVR_STATIC_DATA_AREA_FENCE,
+		.location_heap_id = DRM_PVR_HEAP_TEXTURE_STATE,
+		.offset = 0,
+		.size = PVR_LAGUNA_TEXTURE_STATE_RESERVED,
 	},
 };
 
@@ -1250,13 +1262,34 @@ static const struct drm_pvr_heap pvr_heaps[] = {
 		.flags = 0,
 		.page_size_log2 = PVR_DEVICE_PAGE_SHIFT,
 	},
+	[DRM_PVR_HEAP_PDS_INDIRECT] = {
+		.base = PVR_LAGUNA_PDS_INDIRECT_BASE,
+		.size = SZ_16M,
+		.page_size_log2 = PVR_DEVICE_PAGE_SHIFT,
+	},
+	[DRM_PVR_HEAP_VDM_DCE] = {
+		.base = 0xEB00000000ULL,
+		.size = SZ_4G,
+		.page_size_log2 = PVR_DEVICE_PAGE_SHIFT,
+	},
+	[DRM_PVR_HEAP_TEXTURE_STATE] = {
+		.base = PVR_LAGUNA_TEXTURE_STATE_BASE,
+		.size = SZ_4G,
+		.page_size_log2 = PVR_DEVICE_PAGE_SHIFT,
+	},
 };
+
+static u32 pvr_heap_count(const struct pvr_device *pvr_dev)
+{
+	return pvr_dev->laguna ? ARRAY_SIZE(pvr_heaps) : DRM_PVR_HEAP_PDS_INDIRECT;
+}
 
 int
 pvr_static_data_areas_get(const struct pvr_device *pvr_dev,
 			  struct drm_pvr_ioctl_dev_query_args *args)
 {
 	struct drm_pvr_dev_query_static_data_areas query = {0};
+	u32 area_count = ARRAY_SIZE(static_data_areas) - !pvr_dev->laguna;
 	int err;
 
 	if (!args->pointer) {
@@ -1269,13 +1302,13 @@ pvr_static_data_areas_get(const struct pvr_device *pvr_dev,
 		return err;
 
 	if (!query.static_data_areas.array) {
-		query.static_data_areas.count = ARRAY_SIZE(static_data_areas);
+		query.static_data_areas.count = area_count;
 		query.static_data_areas.stride = sizeof(struct drm_pvr_static_data_area);
 		goto copy_out;
 	}
 
-	if (query.static_data_areas.count > ARRAY_SIZE(static_data_areas))
-		query.static_data_areas.count = ARRAY_SIZE(static_data_areas);
+	if (query.static_data_areas.count > area_count)
+		query.static_data_areas.count = area_count;
 
 	err = PVR_UOBJ_SET_ARRAY(&query.static_data_areas, static_data_areas);
 	if (err < 0)
@@ -1296,6 +1329,7 @@ pvr_heap_info_get(const struct pvr_device *pvr_dev,
 		  struct drm_pvr_ioctl_dev_query_args *args)
 {
 	struct drm_pvr_dev_query_heap_info query = {0};
+	u32 heap_count = pvr_heap_count(pvr_dev);
 	u64 dest;
 	int err;
 
@@ -1309,13 +1343,13 @@ pvr_heap_info_get(const struct pvr_device *pvr_dev,
 		return err;
 
 	if (!query.heaps.array) {
-		query.heaps.count = ARRAY_SIZE(pvr_heaps);
+		query.heaps.count = heap_count;
 		query.heaps.stride = sizeof(struct drm_pvr_heap);
 		goto copy_out;
 	}
 
-	if (query.heaps.count > ARRAY_SIZE(pvr_heaps))
-		query.heaps.count = ARRAY_SIZE(pvr_heaps);
+	if (query.heaps.count > heap_count)
+		query.heaps.count = heap_count;
 
 	/* Region header heap is only present if BRN63142 is present. */
 	dest = query.heaps.array;
@@ -1376,7 +1410,7 @@ pvr_find_heap_containing(struct pvr_device *pvr_dev, u64 start, u64 size)
 {
 	u64 end;
 
-	if (check_add_overflow(start, size - 1, &end))
+	if (!size || check_add_overflow(start, size - 1, &end))
 		return NULL;
 
 	/*
@@ -1384,12 +1418,16 @@ pvr_find_heap_containing(struct pvr_device *pvr_dev, u64 start, u64 size)
 	 * &pvr_heaps, so iterate over the entire array for a heap whose
 	 * range completely encompasses the given range.
 	 */
-	for (u32 heap_id = 0; heap_id < ARRAY_SIZE(pvr_heaps); heap_id++) {
+	for (u32 heap_id = 0; heap_id < pvr_heap_count(pvr_dev); heap_id++) {
 		/* Filter heaps that present only with an associated quirk */
 		if (heap_id == DRM_PVR_HEAP_RGNHDR &&
 		    !PVR_HAS_QUIRK(pvr_dev, 63142)) {
 			continue;
 		}
+		if (heap_id == DRM_PVR_HEAP_TEXTURE_STATE &&
+		    start < PVR_LAGUNA_TEXTURE_STATE_BASE +
+			    PVR_LAGUNA_TEXTURE_STATE_RESERVED)
+			continue;
 
 		if (pvr_heap_contains_range(&pvr_heaps[heap_id], start, end))
 			return &pvr_heaps[heap_id];
