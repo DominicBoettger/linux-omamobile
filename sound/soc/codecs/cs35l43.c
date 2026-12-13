@@ -1592,6 +1592,10 @@ static irqreturn_t cs35l43_irq(int irq, void *data)
 	unsigned int status[3], masks[3];
 	int ret = IRQ_NONE, i;
 
+	/* Another user of the shared line can still wake this thread. */
+	if (READ_ONCE(cs35l43->protection->sleep_prepared))
+		return IRQ_NONE;
+
 	pm_runtime_get_sync(cs35l43->dev);
 
 	for (i = 0; i < ARRAY_SIZE(status); i++) {
@@ -2504,7 +2508,7 @@ static int cs35l43_cold_setup(struct regmap *map)
 	       regmap_write(map, CS35L43_IRQ1_EINT_1, BIT(31));
 }
 
-static int cs35l43_protect_irqs(struct regmap *map)
+static int cs35l43_protect_irqs(struct regmap *map, bool sleep)
 {
 	const u32 enabled[] = {
 		CS35L43_AMP_ERR_EINT1_MASK | CS35L43_BST_SHORT_ERR_EINT1_MASK |
@@ -2515,16 +2519,17 @@ static int cs35l43_protect_irqs(struct regmap *map)
 		CS35L43_DSP1_NMI_ERR_EINT1_MASK | CS35L43_DSP1_MPU_ERR_EINT1_MASK |
 		CS35L43_DSP1_STRM_ARB_ERR_EINT1_MASK,
 	};
-	int i, ret;
+	int i, ret = 0;
 
+	/* Always attempt all banks, including when unwinding a partial mask. */
 	for (i = 0; i < ARRAY_SIZE(enabled); i++) {
 		u32 reg = CS35L43_IRQ1_MASK_1 + i * 4;
+		int err;
 
-		ret = prot_set_mask(map, reg, ~enabled[i]);
-		if (ret)
-			return ret;
+		err = prot_set_mask(map, reg, sleep ? U32_MAX : ~enabled[i]);
+		ret = ret ?: err;
 	}
-	return 0;
+	return ret;
 }
 
 /*
@@ -2777,7 +2782,7 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 	}
 
 	/* Keep the shared line masked until our handler can inhibit the amp. */
-	ret = cs35l43_protect_irqs(cs35l43->regmap);
+	ret = cs35l43_protect_irqs(cs35l43->regmap, false);
 	if (ret)
 		goto err_irq;
 
@@ -2883,9 +2888,8 @@ fault:
 }
 
 /* System sleep is idle-only until the card can quiesce active streams. */
-static int cs35l43_sleep_prepare(struct device *dev)
+static int cs35l43_sleep_enter(struct cs35l43_private *amp)
 {
-	struct cs35l43_private *amp = dev_get_drvdata(dev);
 	int i, ret;
 
 	guard(mutex)(&rango_lock);
@@ -2898,11 +2902,33 @@ static int cs35l43_sleep_prepare(struct device *dev)
 	}
 
 	ret = cs35l43_sleep_check(amp);
-	if (!ret)
-		amp->protection->sleep_prepared = true;
+	if (ret)
+		return ret;
 
-	/* dpm_prepare() retries -EAGAIN immediately on the same device. */
-	return ret == -EAGAIN ? -EIO : ret;
+	/* Mask only this idle chip. Do not clear any pending fault. */
+	ret = cs35l43_protect_irqs(amp->regmap, true);
+	if (ret) {
+		cs35l43_protect_irqs(amp->regmap, false);
+		return cs35l43_pair_off(amp, ret);
+	}
+
+	WRITE_ONCE(amp->protection->sleep_prepared, true);
+	return 0;
+}
+
+static int cs35l43_sleep_prepare(struct device *dev)
+{
+	struct cs35l43_private *amp = dev_get_drvdata(dev);
+	int ret;
+
+	ret = cs35l43_sleep_enter(amp);
+	if (ret)
+		/* dpm_prepare() retries -EAGAIN immediately on the same device. */
+		return ret == -EAGAIN ? -EIO : ret;
+
+	/* An in-flight handler may need rango_lock to report a fault. */
+	synchronize_irq(amp->irq);
+	return 0;
 }
 
 /* Also called on unwind if a later device rejects suspend. */
@@ -2914,10 +2940,14 @@ static void cs35l43_sleep_complete(struct device *dev)
 	guard(mutex)(&rango_lock);
 	if (!amp->protection->sleep_prepared)
 		return;
+	/* Inspect the latches before the handler can acknowledge them. */
 	ret = cs35l43_sleep_check(amp);
 	if (ret)
 		dev_err(dev, "speaker retention unverified: %d\n", ret);
-	amp->protection->sleep_prepared = false;
+	WRITE_ONCE(amp->protection->sleep_prepared, false);
+	ret = cs35l43_protect_irqs(amp->regmap, false);
+	if (ret)
+		cs35l43_pair_off(amp, ret);
 }
 
 const struct dev_pm_ops cs35l43_pm_ops = {
