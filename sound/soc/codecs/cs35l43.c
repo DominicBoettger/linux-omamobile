@@ -1341,6 +1341,8 @@ static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
 	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
 
 	guard(mutex)(&rango_lock);
+	if (event == SND_SOC_DAPM_POST_PMU && prot_sleeping())
+		return -EBUSY;
 	if (event == SND_SOC_DAPM_POST_PMU && !cs35l43->protection->ready)
 		return cs35l43_pair_off(cs35l43, 0) ?: -ESHUTDOWN;
 	cs35l43->amp_requested = event == SND_SOC_DAPM_POST_PMU;
@@ -1354,6 +1356,8 @@ static void cs35l43_clock_work(struct work_struct *work)
 	int ret;
 
 	guard(mutex)(&rango_lock);
+	if (prot_sleeping())
+		return;
 	/* The peer may have departed since this work was queued. */
 	if (!cs35l43->protection->ready) {
 		cs35l43_pair_off(cs35l43, 0);
@@ -1375,9 +1379,12 @@ int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running)
 
 	guard(mutex)(&rango_lock);
 	if (!running) {
+		cs35l43->protection->tdm_running = false;
 		cs35l43->clock_ready = false;
 		return cs35l43_pair_off(cs35l43, 0);
 	}
+	if (prot_sleeping())
+		return -EBUSY;
 	if (!cs35l43->protection->ready)
 		return cs35l43_pair_off(cs35l43, 0) ?: -ESHUTDOWN;
 	if (!cs35l43->protection->initialized || cs35l43->protection->error ||
@@ -1390,6 +1397,8 @@ int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running)
 	 */
 	if (!schedule_delayed_work(&cs35l43->clock_work, msecs_to_jiffies(3000)))
 		return cs35l43_pair_off(cs35l43, -EBUSY);
+	/* Includes the interval before the delayed worker gets the lock. */
+	cs35l43->protection->tdm_running = true;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(cs35l43_set_tdm_clock);
@@ -1682,6 +1691,8 @@ static int cs35l43_tdm_update(struct cs35l43_private *amp, u32 reg, u32 mask, u3
 	int ret;
 
 	lockdep_assert_held(&rango_lock);
+	if (prot_sleeping())
+		return -EBUSY;
 	ret = prot_preloaded(amp->protection);
 	if (ret)
 		return ret;
@@ -1900,6 +1911,8 @@ static int cs35l43_component_set_sysclk(struct snd_soc_component *component,
 	}
 
 	guard(mutex)(&rango_lock);
+	if (prot_sleeping())
+		return -EBUSY;
 	ret = prot_preloaded(p);
 	if (ret)
 		return ret;
@@ -2169,6 +2182,8 @@ static int cs35l43_bind_limits(struct cs35l43_private *amp)
 	int ret;
 
 	guard(mutex)(&rango_lock);
+	if (prot_sleeping())
+		return -EBUSY;
 	if (!amp->protection->ready)
 		return cs35l43_pair_off(amp, 0) ?: -ESHUTDOWN;
 	ret = prot_preloaded(amp->protection) ?:
@@ -2406,6 +2421,8 @@ static int cs35l43_pair_join(struct cs35l43_private *amp)
 	struct cs35l43_private *peer;
 
 	guard(mutex)(&rango_lock);
+	if (prot_sleeping())
+		return -EBUSY;
 	if (side >= ARRAY_SIZE(rango_amps) || rango_amps[side])
 		return -EBUSY;
 	peer = rango_amps[side ^ 1];
@@ -2428,10 +2445,12 @@ static void cs35l43_pair_leave(struct cs35l43_private *amp)
 		cs35l43_pair_off(amp, 0);
 		/* A detached preload is stale even when shutdown succeeded. */
 		amp->clock_ready = false;
+		amp->protection->tdm_running = false;
 		amp->amp_requested = false;
 		amp->protection->ready = false;
 		if (peer) {
 			peer->clock_ready = false;
+			peer->protection->tdm_running = false;
 			peer->amp_requested = false;
 			peer->protection->ready = false;
 		}
@@ -2823,6 +2842,76 @@ static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43)
 	pm_runtime_get_noresume(dev);
 	pm_runtime_enable(dev);
 }
+
+/*
+ * Check retention on the codec map while SPI is available. Avoid idle DSP
+ * memory accesses. If output state is uncertain, make the normal power-down
+ * path shut it off and verify the result again.
+ */
+static int cs35l43_sleep_check(struct cs35l43_private *amp)
+{
+	struct regmap *map = amp->regmap;
+	int ret;
+
+	lockdep_assert_held(&rango_lock);
+	ret = cs35l43_verify_off(map);
+	if (ret) {
+		amp->amp_powered = true;
+		return cs35l43_pair_off(amp, ret);
+	}
+
+	if (!amp->protection->ready)
+		return 0;
+
+	ret = prot_peak_check(amp) ?:
+	      prot_expect(map, CS35L43_PWRMGT_CTL, CS35L43_MEM_RDY, CS35L43_MEM_RDY) ?:
+	      prot_expect(map, CS35L43_DSP1_CCM_CORE_CONTROL, U32_MAX, 0x81) ?:
+	      prot_expect(map, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ?:
+	      prot_expect(map, CS35L43_IRQ1_EINT_3, 0x400c1, 0);
+	return ret ? cs35l43_pair_off(amp, ret) : 0;
+}
+
+/* System sleep is idle-only until the card can quiesce active streams. */
+static int cs35l43_sleep_prepare(struct device *dev)
+{
+	struct cs35l43_private *amp = dev_get_drvdata(dev);
+	int i, ret;
+
+	guard(mutex)(&rango_lock);
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		struct cs35l43_private *a = rango_amps[i];
+
+		if (a && (a->amp_requested || a->amp_powered || a->clock_ready ||
+			  a->protection->tdm_running || a->protection->playing))
+			return -EBUSY;
+	}
+
+	ret = cs35l43_sleep_check(amp);
+	if (!ret)
+		amp->protection->sleep_prepared = true;
+	return ret;
+}
+
+/* Also called on unwind if a later device rejects suspend. */
+static void cs35l43_sleep_complete(struct device *dev)
+{
+	struct cs35l43_private *amp = dev_get_drvdata(dev);
+	int ret;
+
+	guard(mutex)(&rango_lock);
+	if (!amp->protection->sleep_prepared)
+		return;
+	ret = cs35l43_sleep_check(amp);
+	if (ret)
+		dev_err(dev, "speaker retention unverified: %d\n", ret);
+	amp->protection->sleep_prepared = false;
+}
+
+const struct dev_pm_ops cs35l43_pm_ops = {
+	.prepare = pm_sleep_ptr(cs35l43_sleep_prepare),
+	.complete = pm_sleep_ptr(cs35l43_sleep_complete),
+	SET_RUNTIME_PM_OPS(cs35l43_suspend_runtime, cs35l43_resume_runtime, NULL)
+};
 
 MODULE_DESCRIPTION("ASoC CS35L43 driver");
 MODULE_AUTHOR("David Rhodes, Cirrus Logic Inc, <david.rhodes@cirrus.com>");
