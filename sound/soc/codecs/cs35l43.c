@@ -1218,6 +1218,20 @@ static int cs35l43_output_check(struct cs35l43_private *amp)
 	return prot_power(amp) ?: prot_route(amp) ?: prot_active(amp->protection);
 }
 
+static int cs35l43_tdm_check(struct regmap *map, unsigned int side)
+{
+	/* DSP_A, normal polarity, 48 kHz, S32_LE. ASPRX1 feeds both DSP inputs. */
+	u32 format = CS35L43_ASP_RX_WIDTH_MASK | CS35L43_ASP_FMT_MASK |
+		     CS35L43_ASP_BCLK_INV_MASK | CS35L43_ASP_FSYNC_INV_MASK;
+
+	return prot_expect(map, CS35L43_REFCLK_INPUT, U32_MAX, CS35L43_TDM0_REF) ?:
+	       prot_expect(map, CS35L43_FS_MON_0, U32_MAX, CS35L43_TDM0_MON) ?:
+	       prot_expect(map, CS35L43_GLOBAL_SAMPLE_RATE, CS35L43_GLOBAL_FS_MASK, 3) ?:
+	       prot_expect(map, CS35L43_ASP_CONTROL2, format, 32U << CS35L43_ASP_RX_WIDTH_SHIFT) ?:
+	       prot_expect(map, CS35L43_ASP_DATA_CONTROL5, CS35L43_ASP_RX_WL_MASK, 32) ?:
+	       prot_expect(map, CS35L43_ASP_FRAME_CONTROL5, GENMASK(5, 0), side);
+}
+
 static int cs35l43_amp_sync(struct cs35l43_private *amp)
 {
 	struct cs35l43_private *a;
@@ -1247,10 +1261,7 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 		/* Reject drift on either side before the first PLAY. */
 		for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 			a = rango_amps[i];
-			ret = prot_expect(a->regmap, CS35L43_REFCLK_INPUT, U32_MAX,
-					  CS35L43_TDM0_REF) ?:
-			      prot_expect(a->regmap, CS35L43_FS_MON_0, U32_MAX,
-					  CS35L43_TDM0_MON);
+			ret = cs35l43_tdm_check(a->regmap, i);
 			if (ret)
 				goto fail;
 		}
@@ -1660,13 +1671,12 @@ static int cs35l43_set_dai_fmt(struct snd_soc_dai *codec_dai, unsigned int fmt)
 		return -EINVAL;
 	}
 
-	regmap_update_bits(cs35l43->regmap, CS35L43_ASP_CONTROL2,
-				CS35L43_ASP_FMT_MASK | CS35L43_ASP_BCLK_INV_MASK |
-				CS35L43_ASP_FSYNC_INV_MASK,
-				(cs35l43->asp_fmt << CS35L43_ASP_FMT_SHIFT) |
-				(cs35l43->lrclk_fmt << CS35L43_ASP_FSYNC_INV_SHIFT) |
-				(cs35l43->sclk_fmt << CS35L43_ASP_BCLK_INV_SHIFT));
-	return 0;
+	return regmap_update_bits(cs35l43->regmap, CS35L43_ASP_CONTROL2,
+				  CS35L43_ASP_FMT_MASK | CS35L43_ASP_BCLK_INV_MASK |
+				  CS35L43_ASP_FSYNC_INV_MASK,
+				  (cs35l43->asp_fmt << CS35L43_ASP_FMT_SHIFT) |
+				  (cs35l43->lrclk_fmt << CS35L43_ASP_FSYNC_INV_SHIFT) |
+				  (cs35l43->sclk_fmt << CS35L43_ASP_BCLK_INV_SHIFT));
 }
 
 struct cs35l43_global_fs_config {
@@ -1694,31 +1704,27 @@ static int cs35l43_pcm_hw_params(struct snd_pcm_substream *substream,
 				 struct snd_pcm_hw_params *params,
 				 struct snd_soc_dai *dai)
 {
-	int i;
+	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(dai->component);
 	unsigned int rate = params_rate(params);
-	u8 asp_width, asp_wl;
-	struct cs35l43_private *cs35l43 =
-				snd_soc_component_get_drvdata(dai->component);
+	u8 asp_width, asp_wl, fs = 0x03;
+	int i, ret;
 
-	dev_dbg(cs35l43->dev, "%s\n", __func__);
-
-	for (i = 0; i < ARRAY_SIZE(cs35l43_fs_rates); i++) {
-		if (rate == cs35l43_fs_rates[i].rate)
-			break;
+	/* Ultrasonic modes use a 48 kHz base rate. */
+	if (cs35l43->ultrasonic_mode == CS35L43_ULTRASONIC_MODE_DISABLED) {
+		for (i = 0; i < ARRAY_SIZE(cs35l43_fs_rates); i++)
+			if (rate == cs35l43_fs_rates[i].rate)
+				break;
+		if (i == ARRAY_SIZE(cs35l43_fs_rates)) {
+			dev_err(cs35l43->dev, "%s: Unsupported rate\n", __func__);
+			return -EINVAL;
+		}
+		fs = cs35l43_fs_rates[i].fs_cfg;
 	}
 
-	if (i < ARRAY_SIZE(cs35l43_fs_rates) &&
-			cs35l43->ultrasonic_mode == CS35L43_ULTRASONIC_MODE_DISABLED)
-		regmap_update_bits(cs35l43->regmap, CS35L43_GLOBAL_SAMPLE_RATE,
-			CS35L43_GLOBAL_FS_MASK, cs35l43_fs_rates[i].fs_cfg);
-	else if (cs35l43->ultrasonic_mode != CS35L43_ULTRASONIC_MODE_DISABLED)
-		/* Assume 48k base rate */
-		regmap_update_bits(cs35l43->regmap, CS35L43_GLOBAL_SAMPLE_RATE,
-			CS35L43_GLOBAL_FS_MASK, 0x03);
-	else {
-		dev_err(cs35l43->dev, "%s: Unsupported rate\n", __func__);
-		return -EINVAL;
-	}
+	ret = regmap_update_bits(cs35l43->regmap, CS35L43_GLOBAL_SAMPLE_RATE,
+				 CS35L43_GLOBAL_FS_MASK, fs);
+	if (ret)
+		return ret;
 
 	asp_wl = params_width(params);
 	asp_width = cs35l43->slot_width ?
@@ -1727,20 +1733,24 @@ static int cs35l43_pcm_hw_params(struct snd_pcm_substream *substream,
 				asp_wl, asp_width, rate);
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		regmap_update_bits(cs35l43->regmap, CS35L43_ASP_CONTROL2,
-				CS35L43_ASP_RX_WIDTH_MASK, asp_width <<
-				CS35L43_ASP_RX_WIDTH_SHIFT);
-		regmap_update_bits(cs35l43->regmap, CS35L43_ASP_DATA_CONTROL5,
-				CS35L43_ASP_RX_WL_MASK, asp_wl);
-	} else {
-		regmap_update_bits(cs35l43->regmap, CS35L43_ASP_CONTROL2,
-				CS35L43_ASP_TX_WIDTH_MASK, asp_width <<
-				CS35L43_ASP_TX_WIDTH_SHIFT);
-		regmap_update_bits(cs35l43->regmap, CS35L43_ASP_DATA_CONTROL1,
-				CS35L43_ASP_TX_WL_MASK, asp_wl);
+		ret = regmap_update_bits(cs35l43->regmap, CS35L43_ASP_CONTROL2,
+					 CS35L43_ASP_RX_WIDTH_MASK,
+					 asp_width << CS35L43_ASP_RX_WIDTH_SHIFT);
+		if (ret)
+			return ret;
+
+		return regmap_update_bits(cs35l43->regmap, CS35L43_ASP_DATA_CONTROL5,
+					  CS35L43_ASP_RX_WL_MASK, asp_wl);
 	}
 
-	return 0;
+	ret = regmap_update_bits(cs35l43->regmap, CS35L43_ASP_CONTROL2,
+				 CS35L43_ASP_TX_WIDTH_MASK,
+				 asp_width << CS35L43_ASP_TX_WIDTH_SHIFT);
+	if (ret)
+		return ret;
+
+	return regmap_update_bits(cs35l43->regmap, CS35L43_ASP_DATA_CONTROL1,
+				  CS35L43_ASP_TX_WL_MASK, asp_wl);
 }
 
 static int cs35l43_get_clk_config(int freq)
