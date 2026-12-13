@@ -531,38 +531,6 @@ out_unlock:
 	return dma_fence_get(job->cccb_fence);
 }
 
-/**
- * pvr_queue_get_job_kccb_fence() - Get the KCCB fence attached to a job.
- * @queue: The queue this job will be submitted to.
- * @job: The job to get the KCCB fence on.
- *
- * The KCCB fence is a synchronization primitive allowing us to delay job
- * submission until there's enough space in the KCCB to submit the job.
- *
- * Return:
- *  * NULL if there's enough space in the KCCB to submit this job, or
- *  * A valid dma_fence object otherwise.
- */
-static struct dma_fence *
-pvr_queue_get_job_kccb_fence(struct pvr_queue *queue, struct pvr_job *job)
-{
-	struct pvr_device *pvr_dev = queue->ctx->pvr_dev;
-	struct dma_fence *kccb_fence = NULL;
-
-	/* If the fence is NULL, that means we already checked that we had
-	 * enough space in the KCCB for our job.
-	 */
-	if (!job->kccb_fence)
-		return NULL;
-
-	if (!WARN_ON(job->kccb_fence->ops)) {
-		kccb_fence = pvr_kccb_reserve_slot(pvr_dev, job->kccb_fence);
-		job->kccb_fence = NULL;
-	}
-
-	return kccb_fence;
-}
-
 static struct dma_fence *
 pvr_queue_get_paired_frag_job_dep(struct pvr_job *job)
 {
@@ -637,22 +605,14 @@ pvr_queue_prepare_job(struct drm_sched_job *sched_job,
 	 */
 	internal_dep = pvr_queue_get_job_cccb_fence(queue, job);
 
-	/* KCCB fence is used to make sure we have a KCCB slot to queue our
-	 * CMD_KICK.
-	 */
-	if (!internal_dep)
-		internal_dep = pvr_queue_get_job_kccb_fence(queue, job);
-
-	/* Any extra internal dependency should be added here, using the following
-	 * pattern:
-	 *
-	 *	if (!internal_dep)
-	 *		internal_dep = pvr_queue_get_job_xxxx_fence(queue, job);
-	 */
-
-	/* The paired job fence should come last, when everything else is ready. */
 	if (!internal_dep)
 		internal_dep = pvr_queue_get_paired_frag_job_dep(job);
+
+	/* Claim one kernel-ring slot per kick, after both client rings and
+	 * the paired fragment's dependencies are ready.
+	 */
+	if (!internal_dep && job->kccb_fence)
+		internal_dep = pvr_kccb_reserve_slot(job->pvr_dev, job->kccb_fence);
 
 	return internal_dep;
 }
@@ -832,14 +792,20 @@ static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
 		return ERR_PTR(-EINVAL);
 
 	err = pvr_job_get_pm_ref(job);
-	if (WARN_ON(err))
-		return ERR_PTR(err);
+	if (err)
+		goto err_cancel_slot;
 
 	if (job->paired_job) {
 		err = pvr_job_get_pm_ref(job->paired_job);
-		if (WARN_ON(err))
-			return ERR_PTR(err);
+		if (err) {
+			pvr_job_release_pm_ref(job);
+			goto err_cancel_slot;
+		}
 	}
+
+	/* The reserved send below consumes the slot. */
+	pvr_kccb_fence_put(job->kccb_fence);
+	job->kccb_fence = NULL;
 
 	/* Submit our job to the CCCB */
 	pvr_queue_submit_job_to_cccb(job);
@@ -876,6 +842,18 @@ static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
 	}
 
 	return dma_fence_get(job->done_fence);
+
+err_cancel_slot:
+	pvr_kccb_cancel_job_slot(pvr_dev, job->kccb_fence);
+	job->kccb_fence = NULL;
+	if (job->paired_job) {
+		/* The paired scheduler takes this fence as its parent. There
+		 * will be no fragment interrupt for an unsubmitted kick.
+		 */
+		dma_fence_set_error(job->paired_job->done_fence, err);
+		dma_fence_signal(job->paired_job->done_fence);
+	}
+	return ERR_PTR(err);
 }
 
 static void pvr_queue_stop(struct pvr_queue *queue, struct pvr_job *bad_job)
@@ -1294,7 +1272,7 @@ void pvr_queue_job_cleanup(struct pvr_job *job)
 {
 	pvr_queue_fence_put(job->done_fence);
 	pvr_queue_fence_put(job->cccb_fence);
-	pvr_kccb_fence_put(job->kccb_fence);
+	pvr_kccb_cancel_job_slot(job->pvr_dev, job->kccb_fence);
 
 	if (job->base.s_fence)
 		drm_sched_job_cleanup(&job->base);
