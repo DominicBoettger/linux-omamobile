@@ -176,7 +176,7 @@ struct pvr_laguna_data {
 	void *fw_shared_cpu;
 	struct drm_mm_node fw_secure_rsvd;
 
-	/* DDK 25.3 FWIF objects allocated in the Trusty pre-mapped FW heap. */
+	/* FWIF objects allocated in the Trusty pre-mapped FW heap. */
 	struct pvr_fw_object *fwif_connection_ctl_obj;
 	struct pvr_fw_object *fwif_osinit_obj;
 	struct pvr_fw_object *fwif_sysinit_obj;
