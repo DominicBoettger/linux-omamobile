@@ -774,7 +774,8 @@ static int prot_route(struct cs35l43_private *amp)
 		if (prot_expect(map, CS35L43_DSP1RX1_INPUT + 4 * i,
 				CS35L43_INPUT_MASK, inputs[i]))
 			return -EIO;
-	if (prot_peak_check(amp) || !cs35l43_within_cap(amp) ||
+	if (cs35l43_tdm_check(map, amp == rango_amps[1]) ||
+	    prot_peak_check(amp) || !cs35l43_within_cap(amp) ||
 	    prot_expect(map, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_MASK, CS35L43_INPUT_DSP_TX5) ||
 	    prot_expect(map, CS35L43_BLOCK_ENABLES, 0x3700, 0x3700) ||
 	    prot_expect(map, CS35L43_ASP_ENABLES1, CS35L43_ASP_RX1_EN_MASK,
