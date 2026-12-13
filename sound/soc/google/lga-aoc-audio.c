@@ -2131,7 +2131,7 @@ static int lga_aoc_publish(struct lga_aoc_stream *st, size_t pos, size_t bytes)
 		src = st->tone;
 	}
 	/* Re-check right before the write; a failure has fired the cutoff. */
-	if (cs35l43_tone_event(CS35L43_TONE_WRITE, 0, 0) < 0)
+	if (cs35l43_tone_event(CS35L43_TONE_WRITE, 0, grant) < 0)
 		return -EPIPE;
 
 	before = ktime_get_boottime_ns();

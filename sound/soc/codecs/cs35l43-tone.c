@@ -90,6 +90,7 @@ static struct {
 	/* EP1 publication, in frames since prepare. */
 	u64 wr, wrote;
 	bool pending, pending_tone;
+	unsigned int pending_index;
 	/* Tone schedule. */
 	u64 base, marker, tail, off_due, off;
 	s64 lower, upper;
@@ -203,6 +204,7 @@ static int tone_reserve(u64 now, u64 frames)
 		return -EIO;
 	tone.pending = true;
 	tone.pending_tone = false;
+	tone.pending_index = 0;
 	if (!tone.live)
 		return 0;
 	if (frames != CS35L43_TONE_PERIOD)
@@ -213,13 +215,35 @@ static int tone_reserve(u64 now, u64 frames)
 		if (tone.wr - tone.base >= CS35L43_TONE_FRAMES)
 			return 0;
 		tone.pending_tone = true;
-		return tone.wr - tone.base + 1;
+		tone.pending_index = tone.wr - tone.base + 1;
+		return tone.pending_index;
 	}
 	/* The first tone write enters a ring holding exactly seven periods. */
 	if (tone.wr - tone.rd != TONE_LEAD || now - tone.read_begin > TONE_AGE_NS)
 		return 0;
 	tone.pending_tone = true;
+	tone.pending_index = 1;
 	return 1;
+}
+
+/*
+ * Right before the ring write of a granted tone period: the watch must
+ * still be live with exactly this grant pending, and the first tone
+ * period still needs a read at most 1 ms old. Anything else fires.
+ */
+static int tone_write_tone(u64 now, u64 index)
+{
+	int ret;
+
+	if (!tone.live || tone.off || tone.done)
+		return -ECANCELED;
+	ret = tone_live_check(now);
+	if (ret)
+		return ret;
+	if (!tone.pending || !tone.pending_tone || index != tone.pending_index ||
+	    (!tone.marker && now - tone.read_begin > TONE_AGE_NS))
+		return tone_fail();
+	return 0;
 }
 
 static int tone_commit(u64 now, u64 before, u64 frames)
@@ -275,8 +299,8 @@ static void tone_reset(void)
  * cs35l43_tone_event() - report one card event to the tone watch
  * @event: what happened
  * @before: BOOTTIME taken before the ring access (READ, COMMIT, PDM)
- * @frames: absolute frame count of the event's stream, or the frames
- *	    about to be published (RESERVE)
+ * @frames: absolute frame count of the event's stream, the frames about
+ *	    to be published (RESERVE), or the grant RESERVE returned (WRITE)
  *
  * Never blocks and never waits for the codec.
  *
@@ -292,6 +316,13 @@ int cs35l43_tone_event(enum cs35l43_tone_event event, u64 before, u64 frames)
 
 	raw_spin_lock_irqsave(&tone.lock, flags);
 	now = ktime_get_boottime_ns();
+	/* A granted tone period is checked even after the watch ended. */
+	if (event == CS35L43_TONE_WRITE && frames) {
+		ret = tone_write_tone(now, frames);
+		if (!ret)
+			ret = tone_publish(now) ? -ETIMEDOUT : 0;
+		goto out;
+	}
 	if (tone.done) {
 		ret = 0;
 		goto out;
@@ -310,8 +341,8 @@ int cs35l43_tone_event(enum cs35l43_tone_event event, u64 before, u64 frames)
 		ret = tone_reserve(now, frames);
 		break;
 	case CS35L43_TONE_WRITE:
-		/* Right before the ring write: still pending and valid. */
-		ret = tone.pending ? 0 : -EIO;
+		/* Right before the ring write of silence: still pending. */
+		ret = tone.pending && !tone.pending_tone ? 0 : -EIO;
 		break;
 	case CS35L43_TONE_COMMIT:
 		ret = tone_commit(now, before, frames);
