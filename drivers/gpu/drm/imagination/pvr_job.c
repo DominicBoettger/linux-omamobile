@@ -18,16 +18,15 @@
 #include "pvr_sync.h"
 #include "pvr_trace.h"
 
+#include <drm/drm_drv.h>
 #include <drm/drm_exec.h>
 #include <drm/drm_gem.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
 #include <uapi/drm/pvr_drm.h>
 
-static void pvr_job_release(struct kref *kref)
+static void pvr_job_destroy(struct pvr_job *job)
 {
-	struct pvr_job *job = container_of(kref, struct pvr_job, ref_count);
-
 	xa_erase(&job->pvr_dev->job_ids, job->id);
 
 	pvr_hwrt_data_put(job->hwrt);
@@ -47,6 +46,68 @@ static void pvr_job_release(struct kref *kref)
 
 	kfree(job->cmd);
 	kfree(job);
+}
+
+static void pvr_job_retire_work(struct work_struct *work)
+{
+	struct pvr_job *job = container_of(work, struct pvr_job, retire_work);
+	struct drm_device *drm = from_pvr_device(job->pvr_dev);
+
+	pvr_job_destroy(job);
+	drm_dev_put(drm);
+}
+
+static void pvr_job_release(struct kref *kref)
+{
+	struct pvr_job *job = container_of(kref, struct pvr_job, ref_count);
+	struct pvr_device *dev = job->pvr_dev;
+
+	if (dev->laguna && job->fw_published && !READ_ONCE(job->fw_retired)) {
+		/* Hand ownership to the STOP path. The power controller must be
+		 * able to attempt quiescence even if the scheduler cancelled the
+		 * last user. The job still owns its ID, context, HWRT and BO refs.
+		 */
+		might_sleep();
+		pvr_job_release_pm_ref(job);
+		mutex_lock(&dev->kccb.ccb.lock);
+		if (job->kick_epoch == dev->laguna->quiesce_epoch) {
+			/* Bound retention to jobs already admitted. The regular
+			 * restart budget still applies; an idle suspend also
+			 * supplies quiescence if recovery was rate-limited.
+			 */
+			if (!dev->laguna->client_kicks_closed) {
+				dev->laguna->client_kicks_closed = true;
+				pvr_laguna_schedule_restart(dev);
+			}
+			drm_dev_get(from_pvr_device(dev));
+			INIT_WORK(&job->retire_work, pvr_job_retire_work);
+			list_add_tail(&job->retire_node, &dev->laguna->unretired_jobs);
+			mutex_unlock(&dev->kccb.ccb.lock);
+			return;
+		}
+		mutex_unlock(&dev->kccb.ccb.lock);
+	}
+	pvr_job_destroy(job);
+}
+
+/* Only after POW_OFF ACK, POW_OFF state and STOP ACK, with client kicks
+ * still closed. Final puts can take VM and PM locks, so run them off the
+ * reset/suspend call stack.
+ */
+void pvr_job_laguna_quiesced(struct pvr_device *dev)
+{
+	struct pvr_job *job, *next;
+	LIST_HEAD(retired);
+
+	mutex_lock(&dev->kccb.ccb.lock);
+	dev->laguna->quiesce_epoch++;
+	list_splice_init(&dev->laguna->unretired_jobs, &retired);
+	mutex_unlock(&dev->kccb.ccb.lock);
+
+	list_for_each_entry_safe(job, next, &retired, retire_node) {
+		list_del(&job->retire_node);
+		queue_work(dev->sched_wq, &job->retire_work);
+	}
 }
 
 /**

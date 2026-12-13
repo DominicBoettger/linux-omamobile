@@ -23,7 +23,7 @@ struct pvr_queue_fence_ctx {
 	u64 id;
 
 	/** @seqno: Sequence number incremented each time a fence is created. */
-	atomic_t seqno;
+	atomic64_t seqno;
 
 	/** @lock: Lock used to synchronize access to fences allocated by this context. */
 	spinlock_t lock;
@@ -107,6 +107,9 @@ struct pvr_queue {
 
 	/** @job_fence_ctx: Job fence context object. */
 	struct pvr_queue_fence_ctx job_fence_ctx;
+
+	/* Highest fence covered by a host write to the 32-bit FW timeline. */
+	u64 host_signaled_seqno;
 
 	/** @timeline_ufo: Timeline UFO for the context queue. */
 	struct {

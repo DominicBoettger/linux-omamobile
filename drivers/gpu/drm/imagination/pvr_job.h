@@ -65,6 +65,15 @@ struct pvr_job {
 	/** @fw_published: Client ring offset reached the KCCB. Protected by queues.lock. */
 	bool fw_published;
 
+	/* Laguna: an actual FW update or a later acknowledged power-down
+	 * releases ownership of the context and HWRT data. A host timeout
+	 * can signal the job fence without ending that ownership.
+	 */
+	bool fw_retired;
+	u64 kick_epoch;
+	struct list_head retire_node;
+	struct work_struct retire_work;
+
 	/** @cccb_fence: Fence used to wait for CCCB space. */
 	struct dma_fence *cccb_fence;
 
@@ -124,6 +133,7 @@ pvr_job_get(struct pvr_job *job)
 }
 
 void pvr_job_put(struct pvr_job *job);
+void pvr_job_laguna_quiesced(struct pvr_device *dev);
 
 /**
  * pvr_job_release_pm_ref() - Release the PM ref if the job acquired it.
