@@ -57,6 +57,8 @@ struct cs35l43_protection {
 	struct spi_device *spi;
 	struct delayed_work monitor;
 	u64 zero_deadline;
+	bool pup_pending, pause_attempted;
+	int off_error;
 	u32 play_state;
 	u32 status_state;
 	u32 active_state[5], active_last;
@@ -494,6 +496,51 @@ static int prot_expect(struct regmap *map, u32 reg, u32 mask, u32 expected)
 	return ret ?: ((v & mask) == expected ? 0 : -EIO);
 }
 
+#define CS35L43_RANGO_IPK_MAX	0x14
+
+static int prot_peak_code(struct cs35l43_private *amp)
+{
+	int code = amp->pdata.bst_ipk;
+
+	if (code < 0x10 || code > 0x4a)
+		return -EINVAL;
+	return min(code, CS35L43_RANGO_IPK_MAX);
+}
+
+static int prot_peak_check(struct cs35l43_private *amp)
+{
+	int code = prot_peak_code(amp);
+
+	if (code < 0)
+		return code;
+	return prot_expect(amp->regmap, CS35L43_BST_IPK_CTL,
+			   CS35L43_BST_IPK_MASK, code);
+}
+
+/* Only cold probe may change this limit. Never repair drift on a live path. */
+static int prot_peak_init(struct cs35l43_private *amp)
+{
+	struct regmap *map = amp->regmap;
+	unsigned int old, peak;
+	int ret, code = prot_peak_code(amp);
+
+	if (code < 0)
+		return code;
+	ret = prot_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ?:
+	      prot_expect(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0) ?:
+	      regmap_read_bypassed(map, CS35L43_BST_IPK_CTL, &old);
+	if (ret)
+		return ret;
+
+	peak = old & CS35L43_BST_IPK_MASK;
+	if (peak < code || peak > 0x4a)
+		return -ERANGE;
+
+	ret = regmap_write(map, CS35L43_BST_IPK_CTL,
+			   (old & ~CS35L43_BST_IPK_MASK) | code);
+	return ret ?: prot_peak_check(amp);
+}
+
 /* Keep the stock writes. Only bits 29:0 of IRQ bank 2 have sources. */
 static int prot_set_mask(struct regmap *map, u32 reg, u32 value)
 {
@@ -834,7 +881,7 @@ static void prot_print_trace(struct cs35l43_protection *p)
 			 "digital times PLAY=%llu-%llu EN=%llu-%llu AUDIO_EN_STATUS=%06x PLL_SAMPLE=%llu-%llu STS2=%08x DELTA=%llu-%llu\n",
 			 t->play, t->sent, t->enable_begin, t->enable_end, t->after,
 			 t->pll_begin, t->pll_end, t->pll_sts, t->delta, t->verified);
-	prot_print_window(p, "active", &t->active);
+	prot_print_window(p, "waiting", &t->active);
 }
 
 static void prot_report(struct cs35l43_protection *p)
@@ -846,7 +893,7 @@ static void prot_report(struct cs35l43_protection *p)
 	p->reported = true;
 	prot_print_trace(p);
 	if (p->play_sampled)
-		dev_info(p->dsp.dev, "digital sample mailbox AUDIO_STATE=%u allowed=0xc6\n",
+		dev_info(p->dsp.dev, "digital sample mailbox AUDIO_STATE=%u expected=1\n",
 			 p->play_state);
 	if (p->status_sampled)
 		dev_info(p->dsp.dev, "digital sample status AUDIO_STATE=%u expected=2\n",
@@ -912,7 +959,7 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 	struct regmap *map = p->dsp.regmap;
 	struct prot_trace *t = &p->trace;
 	const char *phase = "precondition";
-	u32 state, allowed = play ? 0xc6 : 0x45;
+	u32 state, allowed = play ? BIT(1) : BIT(0);
 	int ret;
 
 	lockdep_assert_held(&rango_lock);
@@ -933,6 +980,7 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		/* Even a failed PLAY may have reached the device. */
 		p->zero_deadline = ktime_get_boottime_ns() + 5ULL * NSEC_PER_SEC;
 		p->play_attempted = true;
+		p->pause_attempted = false;
 		p->playing = true;
 	} else {
 		cancel_delayed_work(&p->monitor);
@@ -962,7 +1010,11 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		p->play_state = state;
 		p->play_sampled = true;
 	}
-	/* CP4A accepts transient states at this first sample only. */
+	/* Only WAITING identifies the pre-GLOBAL transition under test. */
+	if (play && t->mailbox.last != 1) {
+		ret = -EPROTO;
+		goto fail;
+	}
 	if (state > 7 || !(allowed & BIT(state))) {
 		dev_err(amp->dev, "protection unexpected audio state %u\n", state);
 		ret = -EIO;
@@ -1013,8 +1065,13 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		t->verified = ktime_get_boottime_ns();
 		p->applied = true;
 	}
-	phase = "post-delta active";
-	ret = prot_active(p);
+	phase = "post-delta waiting";
+	ret = prot_live(p) ?: prot_window_read(p, &t->active);
+	p->active_count = 1;
+	p->active_state[0] = t->active.state;
+	p->active_last = t->active.state;
+	if (!ret && (t->active.state != 1 || t->active.last != 1))
+		ret = -EPROTO;
 	if (ret)
 		goto fail;
 	phase = "route";
@@ -1029,13 +1086,26 @@ fail:
 	return prot_error(p, ret);
 }
 
-/* Digital diagnostic only. The power stages must stay off even on PLAY. */
+/* GLOBAL is allowed only inside the paired zero-stream observation. */
+static int prot_levels(struct cs35l43_private *amp)
+{
+	return prot_peak_check(amp) ?:
+	       prot_expect(amp->regmap, CS35L43_REFCLK_INPUT, U32_MAX, CS35L43_TDM0_REF) ?:
+	       prot_expect(amp->regmap, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ?:
+	       prot_expect(amp->regmap, CS35L43_IRQ1_EINT_3, 0x400c1, 0) ?:
+	       prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, amp->amp_powered) ?:
+	       prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x3720);
+}
+
 static int prot_power(struct cs35l43_private *amp)
 {
-	return prot_expect(amp->regmap, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ?:
-	       prot_expect(amp->regmap, CS35L43_IRQ1_EINT_3, 0x400c1, 0) ?:
-	       prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ?:
-	       prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x3720);
+	if (amp->amp_powered) {
+		if (ktime_get_boottime_ns() >= amp->protection->zero_deadline)
+			return -ETIMEDOUT;
+		return prot_expect(amp->regmap, CS35L43_IRQ1_STS_2, 0x107, 7) ?:
+		       prot_levels(amp);
+	}
+	return prot_levels(amp);
 }
 
 static void prot_monitor(struct work_struct *work)
@@ -1053,7 +1123,7 @@ static void prot_monitor(struct work_struct *work)
 		cs35l43_pair_off(amp, -ETIMEDOUT);
 		return;
 	}
-	if (prot_power(amp) || prot_route(amp) || prot_active(p)) {
+	if (!amp->amp_powered || prot_power(amp) || prot_route(amp) || prot_active(p)) {
 		dev_err(amp->dev, "protection lost\n");
 		cs35l43_pair_off(amp, -EIO);
 		return;
@@ -1068,8 +1138,8 @@ static ssize_t protection_show(struct device *dev, struct device_attribute *attr
 	int len;
 
 	guard(mutex)(&rango_lock);
-	if (prot_preloaded(p) || amp->amp_powered ||
-	    prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ||
+	if (prot_preloaded(p) || prot_peak_check(amp) || p->playing != amp->amp_powered ||
+	    prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, amp->amp_powered) ||
 	    prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0) ||
 	    (p->playing && (prot_active(p) || prot_power(amp) || prot_route(amp)))) {
 		cs35l43_pair_off(amp, -EIO);
@@ -1084,7 +1154,7 @@ static ssize_t protection_show(struct device *dev, struct device_attribute *attr
 	if (!p->playing)
 		return len + sysfs_emit_at(buf, len, "playing=0 global=0 amp=0\n");
 	return len + sysfs_emit_at(buf, len,
-				   "playing=1 halo=2 error=0 scratch=0 audio=2 global=0 amp=0\n");
+				   "playing=1 halo=2 error=0 scratch=0 audio=2 global=1 amp=0\n");
 }
 DEVICE_ATTR_RO(protection);
 
@@ -1099,7 +1169,7 @@ static void prot_exit(struct cs35l43_private *amp)
 	disable_delayed_work_sync(&p->monitor);
 	guard(mutex)(&rango_lock);
 	amp->clock_ready = false;
-	cs35l43_amp_off(amp);
+	cs35l43_pair_off(amp, 0);
 	p->playing = false;
 	p->ready = false;
 	p->initialized = false;
@@ -1214,7 +1284,7 @@ static int prot_init(struct cs35l43_private *amp)
 	}
 	if (!ret) {
 		phase = "live reference";
-		ret = prot_cold_check(p, "ref", 0x81) ?: prot_progress(p, "ref");
+		ret = prot_peak_check(amp) ?: prot_cold_check(p, "ref", 0x81) ?: prot_progress(p, "ref");
 	}
 	if (!ret) {
 		phase = "calibration persistence";

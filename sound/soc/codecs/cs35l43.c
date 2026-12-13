@@ -58,7 +58,6 @@ static const char * const cs35l43_supplies[] = {
 static int cs35l43_exit_hibernate(struct cs35l43_private *cs35l43);
 static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43);
 static int cs35l43_log_status(struct cs35l43_private *cs35l43);
-static int cs35l43_amp_off(struct cs35l43_private *amp);
 
 /* The first protected build deliberately retains the daily ceiling. */
 #define CS35L43_CAP_GAIN	6
@@ -996,6 +995,14 @@ static void cs35l43_mbox_work(struct work_struct *wk)
 	cs35l43_inhibit(cs35l43);
 }
 
+static const struct reg_sequence cs35l43_pup_patch[] = {
+	{0x00000040, 0x00000055},
+	{0x00000040, 0x000000AA},
+	{0x00002084, 0x000F1AA0},
+	{0x00000040, 0x000000CC},
+	{0x00000040, 0x00000033},
+};
+
 static const struct reg_sequence cs35l43_pdn_patch[] = {
 	{0x00000040, 0x00000055},
 	{0x00000040, 0x000000AA},
@@ -1241,85 +1248,104 @@ static int cs35l43_hibernate_dapm(struct snd_soc_dapm_widget *w,
 	return ret;
 }
 
-/* Only clear power bits on a failed off check. Never request power. */
-static int cs35l43_amp_off(struct cs35l43_private *amp)
+static int cs35l43_patch(struct cs35l43_private *a, bool up)
 {
-	struct regmap *map = amp->regmap;
-	int ret = 0, err;
+	struct regmap *map = a->regmap;
+	int ret;
 
-	lockdep_assert_held(&rango_lock);
-	if (prot_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ||
-	    prot_expect(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0)) {
-		regmap_write_bits(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0);
-		regmap_write(map, CS35L43_GLOBAL_ENABLES, 0);
-		ret = -EIO;
+	ret = regmap_multi_reg_write_bypassed(map, up ? cs35l43_pup_patch : cs35l43_pdn_patch,
+					     up ? ARRAY_SIZE(cs35l43_pup_patch) :
+						  ARRAY_SIZE(cs35l43_pdn_patch));
+	if (ret) {
+		/* Even a failed key transfer may have reached silicon. */
+		regmap_write(map, 0x40, 0xcc);
+		regmap_write(map, 0x40, 0x33);
 	}
-
-	err = prot_command(amp, false);
-	ret = ret ?: err;
-	err = prot_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0);
-	ret = ret ?: err;
-	err = prot_expect(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0);
-	ret = ret ?: err;
-
-	return ret ? prot_error(amp->protection, ret) : 0;
+	return ret;
 }
 
-/* Keep the original error and try both sides even after a bus error. */
+static int cs35l43_verify_off(struct regmap *map)
+{
+	int ret, err;
+
+	ret = prot_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0);
+	err = prot_expect(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0);
+	return ret ?: err;
+}
+
 static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 {
-	struct cs35l43_private *peer = NULL;
-	int ret, err;
+	struct cs35l43_private *side[2] = { amp };
+	struct cs35l43_protection *p;
+	bool pdn = false;
+	int n, i, ret = 0, err;
 
 	lockdep_assert_held(&rango_lock);
 	if (amp == rango_amps[0])
-		peer = rango_amps[1];
+		side[1] = rango_amps[1];
 	else if (amp == rango_amps[1])
-		peer = rango_amps[0];
-
-	if (fault) {
-		prot_error(amp->protection, fault);
-		if (peer)
-			prot_error(peer->protection, fault);
+		side[1] = rango_amps[0];
+	n = side[1] ? 2 : 1;
+	for (i = 0; i < n; i++) {
+		p = side[i]->protection;
+		ret = ret ?: p->off_error;
+		if (fault)
+			prot_error(p, fault);
+		err = prot_expect(side[i]->regmap, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0);
+		if (err) {
+			ret = ret ?: err;
+			regmap_write_bits(side[i]->regmap, CS35L43_BLOCK_ENABLES,
+					  CS35L43_AMP_EN_MASK, 0);
+		}
 	}
-	ret = cs35l43_amp_off(amp);
-	if (peer) {
-		err = cs35l43_amp_off(peer);
+	for (i = 0; i < n; i++) {
+		if (!side[i]->protection->pup_pending)
+			continue;
+		pdn = true;
+		err = cs35l43_patch(side[i], false);
 		ret = ret ?: err;
 	}
-	if (ret) {
-		prot_error(amp->protection, ret);
-		if (peer)
-			prot_error(peer->protection, ret);
-		dev_err(amp->dev, "stereo shutdown unverified: %d\n", ret);
-	}
-	/*
-	 * Neither the mailbox nor the host may infer a safe drain from
-	 * EIO. Only a mismatch at the first post-delta sample qualifies,
-	 * once. Both off checks and every necessary PAUSE must pass.
-	 */
-	if (peer && fault && !ret && !amp->protection->reported &&
-	    !peer->protection->reported &&
-	    ((amp->protection->active_count && amp->protection->active_state[0] != 2) ||
-	     (peer->protection->active_count && peer->protection->active_state[0] != 2)) &&
-	    !amp->protection->playing && !peer->protection->playing) {
-		/* Fresh, uncached checks on both sides, including an idle peer. */
-		for (int i = 0; i < ARRAY_SIZE(rango_amps); i++) {
-			struct regmap *map = rango_amps[i]->regmap;
-
-			err = prot_expect(map, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0);
-			ret = ret ?: err;
-			err = prot_expect(map, CS35L43_IRQ1_EINT_3, 0x400c1, 0);
+	if (pdn)
+		usleep_range(1000, 1100);
+	for (i = 0; i < n; i++) {
+		if (!pdn) {
+			err = prot_expect(side[i]->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0);
+			if (!err)
+				continue;
 			ret = ret ?: err;
 		}
-		if (!ret)
-			dev_info(amp->dev, "digital abort verified both off GLOBAL=0 AMP=0\n");
-		else
-			dev_err(amp->dev, "digital abort latch check failed: %d\n", ret);
+		err = regmap_write(side[i]->regmap, CS35L43_GLOBAL_ENABLES, 0);
+		ret = ret ?: err;
 	}
-	prot_report(amp->protection);
-	if (peer)
-		prot_report(peer->protection);
+	for (i = 0; i < n; i++) {
+		err = cs35l43_verify_off(side[i]->regmap);
+		ret = ret ?: err;
+	}
+	for (i = 0; i < n; i++) {
+		p = side[i]->protection;
+		if (!p->pause_attempted && p->playing) {
+			p->pause_attempted = true;
+			err = prot_command(side[i], false);
+			ret = ret ?: err;
+		}
+	}
+	for (i = 0; i < n; i++) {
+		err = cs35l43_verify_off(side[i]->regmap);
+		ret = ret ?: err;
+	}
+	for (i = 0; i < n; i++) {
+		p = side[i]->protection;
+		if (ret) {
+			p->off_error = ret;
+			prot_error(p, ret);
+		} else {
+			side[i]->amp_powered = false;
+			p->pup_pending = false;
+		}
+		prot_report(p);
+	}
+	if (ret)
+		dev_err(amp->dev, "stereo shutdown unverified: %d\n", ret);
 	return fault ?: ret;
 }
 
@@ -1345,6 +1371,92 @@ static int cs35l43_tdm_check(struct cs35l43_private *amp, unsigned int side)
 	       cs35l43_tdm_expect(amp, phase, CS35L43_ASP_FRAME_CONTROL5, GENMASK(5, 0), side);
 }
 
+/* No independent shutdown has been qualified. No runtime override. */
+static int cs35l43_arm_fallback(void)
+{
+	return -EOPNOTSUPP;
+}
+
+static int cs35l43_pair_sample(const char *phase, u64 end, bool *running)
+{
+	struct cs35l43_private *a;
+	struct prot_window w = {};
+	unsigned int sts;
+	int i, ret;
+
+	if (running)
+		*running = true;
+	for (i = 0; i < 2; i++) {
+		a = rango_amps[i];
+		ret = prot_levels(a) ?: prot_route(a) ?: prot_live(a->protection) ?:
+		      regmap_read_bypassed(a->regmap, CS35L43_IRQ1_STS_2, &sts) ?:
+		      prot_window_read(a->protection, &w);
+		if (ret)
+			return ret;
+		prot_print_window(a->protection, phase, &w);
+		dev_info(a->dev, "zero %s STS2=%08x\n", phase, sts);
+		if (ktime_get_boottime_ns() >= end)
+			return -ETIMEDOUT;
+		if (w.last != 1 || (w.state != 1 && (!running || w.state != 2)))
+			return -EPROTO;
+		if (running && (w.state != 2 || (sts & 0x107) != 7))
+			*running = false;
+	}
+	return 0;
+}
+
+static int cs35l43_stage_a(void)
+{
+	struct cs35l43_private *a;
+	bool running;
+	u64 end;
+	int i, ret;
+
+	ret = cs35l43_arm_fallback();
+	if (ret)
+		return ret;
+	end = ktime_get_boottime_ns() + 10 * NSEC_PER_MSEC;
+	for (i = 0; i < 2; i++) {
+		a = rango_amps[i];
+		end = min(end, a->protection->zero_deadline);
+	}
+	for (i = 0; i < 2; i++) {
+		ret = cs35l43_pair_sample("pre-pup", end, NULL);
+		if (ret)
+			return ret;
+		a = rango_amps[i];
+		a->protection->pup_pending = true;
+		ret = cs35l43_patch(a, true);
+		if (ret)
+			return ret;
+	}
+	ret = cs35l43_pair_sample("post-pup", end, NULL);
+	if (ret)
+		return ret;
+	for (i = 0; i < 2; i++) {
+		a = rango_amps[i];
+		if (ktime_get_boottime_ns() >= end)
+			return -ETIMEDOUT;
+		/* Track a possible GLOBAL write even if the transfer fails. */
+		a->amp_powered = true;
+		ret = regmap_write(a->regmap, CS35L43_GLOBAL_ENABLES, 1);
+		if (ret)
+			return ret;
+		ret = cs35l43_pair_sample(i ? "global-both" : "global-left", end, &running);
+		if (ret)
+			return ret;
+	}
+	while (!running) {
+		if (ktime_get_boottime_ns() >= end)
+			return -ETIMEDOUT;
+		usleep_range(100, 150);
+		ret = cs35l43_pair_sample("global-check", end, &running);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static int cs35l43_amp_sync(struct cs35l43_private *amp)
 {
 	struct cs35l43_private *a;
@@ -1367,7 +1479,7 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 		a = rango_amps[i];
-		if (a->amp_powered || prot_power(a) || prot_route(a))
+		if (a->amp_powered != a->protection->playing || prot_power(a) || prot_route(a))
 			return cs35l43_pair_off(amp, -EIO);
 	}
 	if (!amp->protection->playing) {
@@ -1376,23 +1488,30 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 			a = rango_amps[i];
 			ret = cs35l43_tdm_check(a, i);
 			if (ret)
-				return ret;
+				goto fail;
 		}
 		for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 			a = rango_amps[i];
 			if (a->protection->applied)
 				return cs35l43_pair_off(amp, -EALREADY);
-			ret = prot_command(a, true);
+			ret = prot_levels(rango_amps[0]) ?: prot_levels(rango_amps[1]) ?:
+			      prot_command(a, true);
+			if (ret)
+				goto fail;
+			ret = prot_levels(rango_amps[0]) ?: prot_levels(rango_amps[1]);
 			if (ret)
 				goto fail;
 		}
+		ret = cs35l43_stage_a();
+		if (ret)
+			goto fail;
 	}
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 		a = rango_amps[i];
 		ret = cs35l43_log_status(a) ?: cs35l43_output_check(a);
 		if (ret)
 			goto fail;
-		dev_info(a->dev, "digital PLAY verified, GLOBAL=0 AMP=0\n");
+		dev_info(a->dev, "digital PLAY verified, GLOBAL=1 AMP=0\n");
 		mod_delayed_work(system_wq, &a->protection->monitor, msecs_to_jiffies(200));
 	}
 	return 0;
@@ -2059,13 +2178,6 @@ static int cs35l43_set_pdata(struct cs35l43_private *cs35l43)
 				CS35L43_BST_CTL_LIM_EN_MASK);
 	}
 
-	if (cs35l43->pdata.bst_ipk) {
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_BST_IPK_CTL,
-				CS35L43_BST_IPK_MASK,
-				cs35l43->pdata.bst_ipk);
-	}
-
 	if (cs35l43->pdata.dsp_ng_enable) {
 		regmap_update_bits(cs35l43->regmap,
 				CS35L43_MIXER_NGATE_CH1_CFG,
@@ -2265,7 +2377,7 @@ static int cs35l43_component_probe(struct snd_soc_component *component)
 		snd_soc_component_get_drvdata(component);
 
 	cs35l43_set_pdata(cs35l43);
-	ret = cs35l43_apply_cap(cs35l43);
+	ret = prot_peak_check(cs35l43) ?: cs35l43_apply_cap(cs35l43);
 	if (ret)
 		return ret;
 
@@ -2796,7 +2908,7 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 		goto err_queue;
 
 	/* Apply the Rango component defaults before the first firmware load. */
-	ret = regmap_update_bits(cs35l43->regmap, CS35L43_BST_IPK_CTL, 0x7f, 0x40) ?:
+	ret = prot_peak_init(cs35l43) ?:
 	      regmap_update_bits(cs35l43->regmap, CS35L43_ASP_CONTROL3, 3, 3) ?:
 	      regmap_update_bits(cs35l43->regmap, CS35L43_NG_CONFIG, 0x3f00, 0x3f00);
 	if (ret)
