@@ -29,12 +29,12 @@ static void pvr_job_release(struct kref *kref)
 	xa_erase(&job->pvr_dev->job_ids, job->id);
 
 	pvr_hwrt_data_put(job->hwrt);
-	pvr_context_put(job->ctx);
 
 	WARN_ON(job->paired_job);
 
 	pvr_queue_job_cleanup(job);
 	pvr_job_release_pm_ref(job);
+	pvr_context_put(job->ctx);
 
 	kfree(job->cmd);
 	kfree(job);
