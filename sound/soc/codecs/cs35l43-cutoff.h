@@ -15,6 +15,7 @@ void cs35l43_cutoff_exit(void);
 int cs35l43_cutoff_arm(struct gpio_desc *reset, u64 deadline_ns);
 int cs35l43_cutoff_disarm(void);
 void cs35l43_cutoff_fire(const char *reason);
+bool cs35l43_cutoff_armed(void);
 bool cs35l43_cutoff_holds(const struct gpio_desc *reset);
 bool cs35l43_cutoff_latched(void);
 

@@ -16,13 +16,17 @@
  * The cutoff is one-shot per module load. Once armed, it either ends in
  * DONE (verified off before the deadline) or in LATCHED. A latched cutoff
  * keeps the reset descriptor and a reference on this module, so the line
- * is never released or pulsed high again before the next boot.
+ * is never released or pulsed high again before the next boot. It also
+ * refuses system sleep: a verified edge does not show that the line and
+ * both amplifiers stay in reset across a sleep transition.
  */
 
 #include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/gpio/consumer.h>
 #include <linux/hrtimer.h>
+#include <linux/irqflags.h>
+#include <linux/jiffies.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/printk.h>
@@ -32,9 +36,13 @@
 
 #include "cs35l43-cutoff.h"
 
+/* Bound for a sleep transition waiting on a firing edge, then it is refused. */
+#define CUTOFF_PM_WAIT_MS	100
+
 enum cs35l43_cutoff_state {
 	CUTOFF_IDLE,
 	CUTOFF_ARMED,
+	CUTOFF_DISARMING,
 	CUTOFF_DONE,
 	CUTOFF_FIRING,
 	CUTOFF_LATCHED,
@@ -104,14 +112,15 @@ static enum hrtimer_restart cutoff_expired(struct hrtimer *timer)
 }
 
 /*
- * A sleep transition must never start with the cutoff armed or firing.
- * Fire an armed cutoff and wait for the edge before the transition goes
- * on; refuse the transition if the edge cannot be verified.
+ * A sleep transition must never start with the cutoff armed, firing or
+ * latched. Fire an armed cutoff, wait a bounded time for the edge, and
+ * refuse the transition in every case where the cutoff was used without a
+ * verified shutdown: the edge does not prove retention across sleep.
  */
 static int cutoff_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
 	unsigned long flags;
-	int state;
+	int state, ret;
 
 	switch (action) {
 	case PM_HIBERNATION_PREPARE:
@@ -123,12 +132,16 @@ static int cutoff_pm_notify(struct notifier_block *nb, unsigned long action, voi
 		spin_unlock_irqrestore(&cutoff.pm_lock, flags);
 
 		state = atomic_read_acquire(&cutoff.state);
-		if (state == CUTOFF_FIRING || state == CUTOFF_LATCHED) {
-			wait_for_completion(&cutoff.fired);
-			if (cutoff.result)
-				return notifier_from_errno(cutoff.result);
-		}
-		return NOTIFY_OK;
+		/* A disarm deciding on another CPU: refuse rather than wait for it. */
+		if (state == CUTOFF_DISARMING)
+			return notifier_from_errno(-EBUSY);
+		if (state != CUTOFF_FIRING && state != CUTOFF_LATCHED)
+			return NOTIFY_OK;
+		if (!wait_for_completion_timeout(&cutoff.fired, msecs_to_jiffies(CUTOFF_PM_WAIT_MS)))
+			ret = -ETIMEDOUT;
+		else
+			ret = cutoff.result ?: -EBUSY;
+		return notifier_from_errno(ret);
 	case PM_POST_HIBERNATION:
 	case PM_POST_RESTORE:
 	case PM_POST_SUSPEND:
@@ -182,20 +195,33 @@ int cs35l43_cutoff_arm(struct gpio_desc *reset, u64 deadline_ns)
  * cs35l43_cutoff_disarm() - disarm after both sides were verified off
  *
  * Only call this after the paired shutdown verified both amplifiers off
- * and paused without any error. It never waits for the worker. At or after
- * the deadline it fires the cutoff itself, even if the timer is late.
+ * and paused without any error. It never waits for the worker. The time is
+ * sampled only after the cutoff is exclusively taken, so a disarm that is
+ * delayed past the deadline fires the cutoff itself, even if the timer is
+ * late.
  *
  * Return: 0 if disarmed, -ETIMEDOUT if the cutoff fired or was claimed.
  */
 int cs35l43_cutoff_disarm(void)
 {
-	if (atomic_read_acquire(&cutoff.state) != CUTOFF_ARMED)
-		return -ETIMEDOUT;
-	if (ktime_get_boottime_ns() >= cutoff.deadline) {
-		cutoff_claim("late disarm");
+	unsigned long flags;
+	bool done;
+
+	local_irq_save(flags);
+	if (atomic_cmpxchg(&cutoff.state, CUTOFF_ARMED, CUTOFF_DISARMING) != CUTOFF_ARMED) {
+		local_irq_restore(flags);
 		return -ETIMEDOUT;
 	}
-	if (atomic_cmpxchg(&cutoff.state, CUTOFF_ARMED, CUTOFF_DONE) != CUTOFF_ARMED)
+	done = ktime_get_boottime_ns() < cutoff.deadline;
+	if (done) {
+		atomic_set_release(&cutoff.state, CUTOFF_DONE);
+	} else {
+		cutoff.reason = "late disarm";
+		atomic_set_release(&cutoff.state, CUTOFF_FIRING);
+		kthread_queue_work(cutoff.worker, &cutoff.work);
+	}
+	local_irq_restore(flags);
+	if (!done)
 		return -ETIMEDOUT;
 
 	/* An expiry running now cannot claim DONE. */
@@ -225,8 +251,21 @@ bool cs35l43_cutoff_holds(const struct gpio_desc *reset)
 {
 	int state = atomic_read_acquire(&cutoff.state);
 
-	return (state == CUTOFF_ARMED || state == CUTOFF_FIRING ||
-		state == CUTOFF_LATCHED) && cutoff.reset == reset;
+	return state != CUTOFF_IDLE && state != CUTOFF_DONE && cutoff.reset == reset;
+}
+
+/**
+ * cs35l43_cutoff_armed() - whether the pair may still be changed
+ *
+ * True only while the cutoff is armed and its deadline has not passed.
+ * Check it before every change to the amplifiers after arming.
+ */
+bool cs35l43_cutoff_armed(void)
+{
+	/* Time first: a claim while the time is sampled is still seen. */
+	u64 now = ktime_get_boottime_ns();
+
+	return atomic_read_acquire(&cutoff.state) == CUTOFF_ARMED && now < cutoff.deadline;
 }
 
 bool cs35l43_cutoff_latched(void)
