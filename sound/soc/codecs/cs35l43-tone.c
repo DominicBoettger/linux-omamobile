@@ -125,10 +125,11 @@ static u64 tone_due(void)
 
 	if (tone.off)
 		return due;
+	/* The microphone stays an obligation until the verified off. */
+	due = min(due, tone.pdm_begin + TONE_PDM_NS);
 	if (tone.tail)
 		return min(due, tone.off_due);
 	due = min(due, tone.pair_due);
-	due = min(due, tone.pdm_begin + TONE_PDM_NS);
 	due = min(due, tone.advanced + TONE_EP1_NS);
 	due = min(due, tone.wrote + TONE_EP1_NS);
 	return min(due, tone.arm + (tone.marker ? TONE_END_NS : TONE_FIRST_NS));
@@ -251,7 +252,9 @@ static int tone_commit(u64 now, u64 before, u64 frames)
 
 static int tone_pdm(u64 before, u64 frames)
 {
-	if (frames <= tone.captured || (tone.live && before < tone.pdm_begin))
+	/* A late delivery is rejected before it may refresh the limit. */
+	if (frames <= tone.captured || (tone.live && (before < tone.pdm_begin ||
+	    before - tone.pdm_begin >= TONE_PDM_NS)))
 		return -EIO;
 	tone.captured = frames;
 	tone.pdm_begin = before;
@@ -305,6 +308,10 @@ int cs35l43_tone_event(enum cs35l43_tone_event event, u64 before, u64 frames)
 		break;
 	case CS35L43_TONE_RESERVE:
 		ret = tone_reserve(now, frames);
+		break;
+	case CS35L43_TONE_WRITE:
+		/* Right before the ring write: still pending and valid. */
+		ret = tone.pending ? 0 : -EIO;
 		break;
 	case CS35L43_TONE_COMMIT:
 		ret = tone_commit(now, before, frames);
@@ -559,19 +566,21 @@ out:
 }
 
 /**
- * cs35l43_tone_close() - stop the watch before the cutoff may be disarmed
+ * cs35l43_tone_close() - stop the watch right before the cutoff is disarmed
  * @ret: the trial's result so far
+ * @final: set to the final limit, which the disarm itself must still meet
  *
- * Must be called on every path after cs35l43_tone_start(), also after it
- * failed. Return: 0 only for a regular end before the final limit;
+ * Must be called on every path once the cutoff is armed, also when the watch
+ * never started. Return: 0 only for a regular end before the final limit;
  * otherwise the cutoff has been fired.
  */
-int cs35l43_tone_close(int ret)
+int cs35l43_tone_close(int ret, u64 *final)
 {
 	unsigned long flags;
 	bool clean;
 
 	raw_spin_lock_irqsave(&tone.lock, flags);
+	*final = tone.arm + TONE_FINAL_NS;
 	clean = !ret && tone.live && tone.off && !atomic_read(&tone.trip) &&
 		ktime_get_boottime_ns() < atomic64_read(&tone.limit);
 	tone.live = false;

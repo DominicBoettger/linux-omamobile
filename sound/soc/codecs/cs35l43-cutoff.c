@@ -28,6 +28,7 @@
 #include <linux/irqflags.h>
 #include <linux/jiffies.h>
 #include <linux/kthread.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/printk.h>
 #include <linux/sched.h>
@@ -194,16 +195,17 @@ int cs35l43_cutoff_arm(struct gpio_desc *reset, u64 deadline_ns)
 
 /**
  * cs35l43_cutoff_disarm() - disarm after both sides were verified off
+ * @limit: an earlier BOOTTIME limit than the armed deadline, or U64_MAX
  *
  * Only call this after the paired shutdown verified both amplifiers off
  * and paused without any error. It never waits for the worker. The time is
  * sampled only after the cutoff is exclusively taken, so a disarm that is
- * delayed past the deadline fires the cutoff itself, even if the timer is
- * late.
+ * delayed past the deadline or @limit fires the cutoff itself, even if the
+ * timer is late.
  *
  * Return: 0 if disarmed, -ETIMEDOUT if the cutoff fired or was claimed.
  */
-int cs35l43_cutoff_disarm(void)
+int cs35l43_cutoff_disarm(u64 limit)
 {
 	unsigned long flags;
 	bool done;
@@ -213,7 +215,7 @@ int cs35l43_cutoff_disarm(void)
 		local_irq_restore(flags);
 		return -ETIMEDOUT;
 	}
-	done = ktime_get_boottime_ns() < cutoff.deadline;
+	done = ktime_get_boottime_ns() < min(limit, cutoff.deadline);
 	if (done) {
 		atomic_set_release(&cutoff.state, CUTOFF_DONE);
 	} else {

@@ -26,6 +26,6 @@ int cs35l43_tone_step(enum cs35l43_tone_step step, u64 begin);
 int cs35l43_tone_slot(u64 *start, u64 *end);
 int cs35l43_tone_check(void);
 int cs35l43_tone_cleared(u64 at);
-int cs35l43_tone_close(int ret);
+int cs35l43_tone_close(int ret, u64 *final);
 
 #endif /* __CS35L43_TONE_H__ */

@@ -1739,6 +1739,7 @@ static bool cs35l43_trial_clean(void)
 
 static int cs35l43_trial_finish(int ret)
 {
+	u64 final;
 	int i;
 
 	guard(mutex)(&rango_irq_lock);
@@ -1758,14 +1759,21 @@ static int cs35l43_trial_finish(int ret)
 		      prot_expect(map, CS35L43_IRQ1_EINT_3, 0x400c1, 0);
 		if (ret) {
 			cs35l43_irq_trip(ret);
-			return ret;
+			goto fail;
 		}
 	}
-	/* STOP can invalidate the generation while the bus sleeps. */
-	if (cs35l43_trial_clean() && cs35l43_cutoff_armed())
-		return cs35l43_cutoff_disarm();
+	/*
+	 * STOP can invalidate the generation while the bus sleeps. The tone
+	 * watch stays live through the reads above; the disarm claim itself
+	 * must still meet its final limit.
+	 */
+	if (cs35l43_trial_clean() && cs35l43_cutoff_armed()) {
+		ret = cs35l43_tone_close(0, &final);
+		return ret ?: cs35l43_cutoff_disarm(final);
+	}
 
 fail:
+	cs35l43_tone_close(ret ?: -ECANCELED, &final);
 	cs35l43_cutoff_fire("unverified trial");
 	return ret ?: -ECANCELED;
 }
@@ -1891,9 +1899,9 @@ static int cs35l43_guarded_trial(struct cs35l43_private *amp, struct cs35l43_tri
 	if (!ret)
 		ret = cs35l43_trial_pause(t);
 	ret = cs35l43_pair_off(amp, ret);
-	/* The watch stops before the cutoff may be disarmed, on every path. */
+	/* The watch stops right before the cutoff is disarmed, on every path. */
 	if (t->armed)
-		ret = cs35l43_trial_finish(cs35l43_tone_close(ret));
+		ret = cs35l43_trial_finish(ret);
 	if (!ret) {
 		for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 			int err = prot_route(rango_amps[i]);
