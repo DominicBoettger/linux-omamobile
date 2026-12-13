@@ -2,6 +2,7 @@
 /* Rango CP4A speaker protection. No firmware fallback. */
 #include <crypto/sha2.h>
 #include <linux/hex.h>
+#include <linux/ktime.h>
 #include <linux/vmalloc.h>
 #include <linux/kernel_read_file.h>
 #include <linux/unaligned.h>
@@ -39,6 +40,7 @@ struct cs35l43_protection {
 	struct cs_dsp dsp;
 	struct spi_device *spi;
 	struct delayed_work monitor;
+	u64 zero_deadline;
 	const struct firmware *delta;
 	const struct firmware *loading_model;
 	size_t model_pos;
@@ -738,6 +740,7 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		if (ret)
 			goto fail;
 		/* Even a failed PLAY may have reached the device. */
+		p->zero_deadline = ktime_get_boottime_ns() + 5ULL * NSEC_PER_SEC;
 		p->playing = true;
 	} else {
 		cancel_delayed_work(&p->monitor);
@@ -771,6 +774,7 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 			goto fail;
 		}
 		p->playing = false;
+		dev_info(amp->dev, "digital PAUSE verified, audio=0\n");
 		return 0;
 	}
 
@@ -816,6 +820,12 @@ static void prot_monitor(struct work_struct *work)
 	guard(mutex)(&rango_lock);
 	if (!p->playing)
 		return;
+	/* Bound both DSPs independently of the PCM writer and FE pump. */
+	if (ktime_get_boottime_ns() >= p->zero_deadline) {
+		dev_err(amp->dev, "digital PLAY deadline exceeded\n");
+		cs35l43_pair_off(amp, -ETIMEDOUT);
+		return;
+	}
 	if (prot_power(amp) || prot_route(amp) || prot_active(p)) {
 		dev_err(amp->dev, "protection lost\n");
 		cs35l43_pair_off(amp, -EIO);

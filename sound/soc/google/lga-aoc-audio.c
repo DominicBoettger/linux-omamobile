@@ -13,6 +13,7 @@
 #include <linux/device.h>
 #include <linux/jiffies.h>
 #include <linux/kthread.h>
+#include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -339,6 +340,7 @@ struct lga_aoc_stream {
 	size_t write_pos;
 	size_t write_bytes;
 	bool zero_started;
+	u64 zero_deadline;
 	size_t zero_bytes;
 	bool prefill_sent;
 	/* Playback: what the AoC has consumed from the EP ring since prepare */
@@ -1184,6 +1186,9 @@ static int lga_aoc_update_playback(struct lga_aoc_stream *st, u32 rd)
 	guard(pcm_stream_lock)(sub);
 	if (!atomic_read(&st->running))
 		return 0;
+	/* The position pump polls even when the writer and mailbox fall silent. */
+	if (ktime_get_boottime_ns() >= st->zero_deadline)
+		return -ETIMEDOUT;
 
 	/*
 	 * A previous partial period may still be invisible to ALSA,
@@ -1557,7 +1562,8 @@ static int lga_aoc_publish(struct lga_aoc_stream *st, size_t pos, size_t bytes)
 	if (!bytes)
 		return 0;
 	/* One diagnostic window of at most eight seconds, including prefill. */
-	if (!st->zero_started || bytes > 8 * 48000 * 4 - st->zero_bytes)
+	if (!st->zero_started || ktime_get_boottime_ns() >= st->zero_deadline ||
+	    bytes > 8 * 48000 * 4 - st->zero_bytes)
 		return -EPIPE;
 	if (pos >= sizeof(silence) || bytes > sizeof(silence) - pos ||
 	    st->ep_idx != 1 || st->bound_sink != LGA_AOC_SINK_SPEAKER)
@@ -1606,6 +1612,7 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 			    runtime->period_size != 480)
 				return -EPERM;
 			st->zero_started = true;
+			st->zero_deadline = ktime_get_boottime_ns() + 8ULL * NSEC_PER_SEC;
 			if (st->prefill_sent || runtime->status->hw_ptr ||
 			    queued > runtime->buffer_size)
 				return -EPIPE;
