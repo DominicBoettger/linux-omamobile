@@ -137,7 +137,8 @@ static int cutoff_pm_notify(struct notifier_block *nb, unsigned long action, voi
 			return notifier_from_errno(-EBUSY);
 		if (state != CUTOFF_FIRING && state != CUTOFF_LATCHED)
 			return NOTIFY_OK;
-		if (!wait_for_completion_timeout(&cutoff.fired, msecs_to_jiffies(CUTOFF_PM_WAIT_MS)))
+		if (!wait_for_completion_timeout(&cutoff.fired,
+						 msecs_to_jiffies(CUTOFF_PM_WAIT_MS)))
 			ret = -ETIMEDOUT;
 		else
 			ret = cutoff.result ?: -EBUSY;
