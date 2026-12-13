@@ -2851,13 +2851,13 @@ static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43)
 static int cs35l43_sleep_check(struct cs35l43_private *amp)
 {
 	struct regmap *map = amp->regmap;
-	int ret;
+	int i, ret;
 
 	lockdep_assert_held(&rango_lock);
 	ret = cs35l43_verify_off(map);
 	if (ret) {
 		amp->amp_powered = true;
-		return cs35l43_pair_off(amp, ret);
+		goto fault;
 	}
 
 	if (!amp->protection->ready)
@@ -2868,7 +2868,18 @@ static int cs35l43_sleep_check(struct cs35l43_private *amp)
 	      prot_expect(map, CS35L43_DSP1_CCM_CORE_CONTROL, U32_MAX, 0x81) ?:
 	      prot_expect(map, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ?:
 	      prot_expect(map, CS35L43_IRQ1_EINT_3, 0x400c1, 0);
-	return ret ? cs35l43_pair_off(amp, ret) : 0;
+	if (!ret)
+		return 0;
+
+fault:
+	/* A failed first prepare can prevent the peer's callback entirely. */
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		struct cs35l43_private *peer = rango_amps[i];
+
+		if (peer && peer != amp && cs35l43_verify_off(peer->regmap))
+			peer->amp_powered = true;
+	}
+	return cs35l43_pair_off(amp, ret);
 }
 
 /* System sleep is idle-only until the card can quiesce active streams. */
@@ -2889,7 +2900,9 @@ static int cs35l43_sleep_prepare(struct device *dev)
 	ret = cs35l43_sleep_check(amp);
 	if (!ret)
 		amp->protection->sleep_prepared = true;
-	return ret;
+
+	/* dpm_prepare() retries -EAGAIN immediately on the same device. */
+	return ret == -EAGAIN ? -EIO : ret;
 }
 
 /* Also called on unwind if a later device rejects suspend. */
