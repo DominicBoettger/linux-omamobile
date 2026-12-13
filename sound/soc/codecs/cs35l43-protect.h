@@ -81,6 +81,7 @@ struct cs35l43_protection {
 	bool ready;
 	bool initialized;
 	bool playing;
+	bool play_attempted;
 };
 
 struct prot_inputs {
@@ -930,6 +931,7 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 			goto fail;
 		/* Even a failed PLAY may have reached the device. */
 		p->zero_deadline = ktime_get_boottime_ns() + 5ULL * NSEC_PER_SEC;
+		p->play_attempted = true;
 		p->playing = true;
 	} else {
 		cancel_delayed_work(&p->monitor);

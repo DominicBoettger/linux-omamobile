@@ -827,8 +827,106 @@ static int cs35l43_dsp_audio_ev(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
+/*
+ * A setup error ends this diagnostic. Only a pristine pair that never
+ * attempted PLAY can provide the additional offline recovery evidence.
+ * Preserve the first error even if the shutdown verification fails.
+ */
+static int cs35l43_tdm_stop(struct cs35l43_private *amp, int fault)
+{
+	struct cs35l43_protection *p;
+	struct regmap *map;
+	int i, ret;
+
+	lockdep_assert_held(&rango_lock);
+	if (amp != rango_amps[0] && amp != rango_amps[1])
+		return cs35l43_pair_off(amp, fault);
+
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		if (!rango_amps[i])
+			return cs35l43_pair_off(amp, fault);
+		p = rango_amps[i]->protection;
+		if (prot_preloaded(p) || p->play_attempted || p->playing || p->applied)
+			return cs35l43_pair_off(amp, fault);
+	}
+
+	/* Latch first, then request the actual return code of pair shutdown. */
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++)
+		prot_error(rango_amps[i]->protection, fault);
+	ret = cs35l43_pair_off(amp, 0);
+	if (ret)
+		return fault;
+
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		map = rango_amps[i]->regmap;
+		ret = prot_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ?:
+		      prot_expect(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0) ?:
+		      prot_expect(map, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ?:
+		      prot_expect(map, CS35L43_IRQ1_EINT_3, 0x400c1, 0);
+		if (ret) {
+			dev_err(rango_amps[i]->dev, "digital setup off check failed: %d\n", ret);
+			return fault;
+		}
+	}
+	dev_info(amp->dev, "digital setup stopped no_play=1 both_off=1 latches_clear=1\n");
+	return fault;
+}
+
+static int cs35l43_tdm_fail(struct cs35l43_private *amp, const char *phase, const char *op,
+			    u32 reg, u32 mask, u32 expected, int ret)
+{
+	dev_err(amp->dev,
+		"digital setup phase=%s op=%s reg=%08x mask=%08x expected=%08x actual=unknown rc=%d\n",
+		phase, op, reg, mask, expected, ret);
+	return cs35l43_tdm_stop(amp, ret);
+}
+
+static int cs35l43_tdm_expect(struct cs35l43_private *amp, const char *phase,
+			      u32 reg, u32 mask, u32 expected)
+{
+	u32 v;
+	int ret = regmap_read_bypassed(amp->regmap, reg, &v);
+
+	if (ret)
+		return cs35l43_tdm_fail(amp, phase, "read", reg, mask, expected, ret);
+	if ((v & mask) == expected)
+		return 0;
+
+	dev_err(amp->dev,
+		"digital setup phase=%s op=mismatch reg=%08x mask=%08x expected=%08x actual=%08x rc=%d\n",
+		phase, reg, mask, expected, v & mask, -EIO);
+	return cs35l43_tdm_stop(amp, -EIO);
+}
+
+static int cs35l43_tdm_update(struct cs35l43_private *amp, const char *phase,
+			      u32 reg, u32 mask, u32 value)
+{
+	int ret;
+
+	lockdep_assert_held(&rango_lock);
+	ret = prot_preloaded(amp->protection);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(amp->regmap, reg, mask, value);
+	if (ret)
+		return cs35l43_tdm_fail(amp, phase, "update", reg, mask, value & mask, ret);
+	return 0;
+}
+
+/* AoC supplies both clocks. Reject unexpected providers or forced pins. */
+static int cs35l43_tdm_clocks(struct cs35l43_private *amp, const char *phase,
+			      u32 mask, u32 expected)
+{
+	mask |= CS35L43_ASP_BCLK_MSTR_MASK | CS35L43_ASP_FSYNC_MSTR_MASK |
+		CS35L43_ASP_BCLK_FRC_MASK | CS35L43_ASP_FSYNC_FRC_MASK;
+
+	return cs35l43_tdm_expect(amp, phase, CS35L43_ASP_CONTROL2, mask, expected) ?:
+	       cs35l43_tdm_expect(amp, phase, CS35L43_ASP_CONTROL1, CS35L43_ASP_BCLK_FREQ_MASK,
+				  0x28);
+}
+
 /* Start from the live register. A cached RMW could restore stale FORCE. */
-static int cs35l43_ref_step(struct regmap *map, u32 *ref, u32 mask, u32 bits)
+static int cs35l43_ref_step(struct cs35l43_private *amp, u32 *ref, u32 mask, u32 bits)
 {
 	u32 next = (*ref & ~mask) | (bits & mask);
 	int ret;
@@ -836,10 +934,11 @@ static int cs35l43_ref_step(struct regmap *map, u32 *ref, u32 mask, u32 bits)
 	if (next == *ref)
 		return 0;
 
-	ret = regmap_write(map, CS35L43_REFCLK_INPUT, next);
+	ret = regmap_write(amp->regmap, CS35L43_REFCLK_INPUT, next);
 	if (ret)
-		return ret;
-	ret = prot_expect(map, CS35L43_REFCLK_INPUT, U32_MAX, next);
+		return cs35l43_tdm_fail(amp, "sysclk", "write", CS35L43_REFCLK_INPUT,
+					U32_MAX, next, ret);
+	ret = cs35l43_tdm_expect(amp, "sysclk", CS35L43_REFCLK_INPUT, U32_MAX, next);
 	if (!ret)
 		*ref = next;
 	return ret;
@@ -851,30 +950,40 @@ static int cs35l43_pll_config(struct cs35l43_private *amp, u32 cfg, u32 monitor)
 	u32 frequency = cfg << CS35L43_PLL_REFCLK_FREQ_SHIFT;
 	u32 enable = CS35L43_PLL_REFCLK_EN_MASK;
 	u32 loop = CS35L43_PLL_OPEN_LOOP_MASK;
+	u32 reserved = ~(CS35L43_PLL_REFCLK_FREQ_MASK | CS35L43_PLL_REFCLK_SEL_MASK | enable);
 	u32 ref;
 	int ret;
 
 	ret = regmap_read_bypassed(map, CS35L43_REFCLK_INPUT, &ref);
 	if (ret)
-		return ret;
-	if (ref & ~(CS35L43_PLL_REFCLK_FREQ_MASK | CS35L43_PLL_REFCLK_SEL_MASK | enable))
-		return -EIO;
+		return cs35l43_tdm_fail(amp, "sysclk", "read", CS35L43_REFCLK_INPUT,
+					 reserved, 0, ret);
+	if (ref & reserved) {
+		dev_err(amp->dev,
+			"digital setup phase=sysclk op=mismatch reg=%08x mask=%08x expected=00000000 actual=%08x rc=%d\n",
+			CS35L43_REFCLK_INPUT, reserved, ref & reserved, -EIO);
+		return cs35l43_tdm_stop(amp, -EIO);
+	}
 
 	/* Repeated hw_params must still verify both live values. */
 	if (amp->extclk_cfg != cfg) {
-		ret = cs35l43_ref_step(map, &ref, loop, loop) ?:
-		      cs35l43_ref_step(map, &ref, CS35L43_PLL_REFCLK_FREQ_MASK, frequency) ?:
-		      cs35l43_ref_step(map, &ref, enable, 0) ?:
-		      cs35l43_ref_step(map, &ref, CS35L43_PLL_REFCLK_SEL_MASK, 0) ?:
-		      cs35l43_ref_step(map, &ref, loop, 0) ?:
-		      cs35l43_ref_step(map, &ref, enable, enable) ?:
-		      regmap_write(map, CS35L43_FS_MON_0, monitor);
+		ret = cs35l43_ref_step(amp, &ref, loop, loop) ?:
+		      cs35l43_ref_step(amp, &ref, CS35L43_PLL_REFCLK_FREQ_MASK, frequency) ?:
+		      cs35l43_ref_step(amp, &ref, enable, 0) ?:
+		      cs35l43_ref_step(amp, &ref, CS35L43_PLL_REFCLK_SEL_MASK, 0) ?:
+		      cs35l43_ref_step(amp, &ref, loop, 0) ?:
+		      cs35l43_ref_step(amp, &ref, enable, enable);
 		if (ret)
 			return ret;
+		ret = regmap_write(map, CS35L43_FS_MON_0, monitor);
+		if (ret)
+			return cs35l43_tdm_fail(amp, "sysclk", "write", CS35L43_FS_MON_0,
+						U32_MAX, monitor, ret);
 	}
 
-	return prot_expect(map, CS35L43_REFCLK_INPUT, U32_MAX, frequency | enable) ?:
-	       prot_expect(map, CS35L43_FS_MON_0, U32_MAX, monitor);
+	return cs35l43_tdm_expect(amp, "sysclk", CS35L43_REFCLK_INPUT, U32_MAX,
+				  frequency | enable) ?:
+	       cs35l43_tdm_expect(amp, "sysclk", CS35L43_FS_MON_0, U32_MAX, monitor);
 }
 
 static void cs35l43_mbox_work(struct work_struct *wk)
@@ -1218,18 +1327,21 @@ static int cs35l43_output_check(struct cs35l43_private *amp)
 	return prot_power(amp) ?: prot_route(amp) ?: prot_active(amp->protection);
 }
 
-static int cs35l43_tdm_check(struct regmap *map, unsigned int side)
+static int cs35l43_tdm_check(struct cs35l43_private *amp, unsigned int side)
 {
 	/* DSP_A, normal polarity, 48 kHz, S32_LE. ASPRX1 feeds both DSP inputs. */
+	const char *phase = "pair_preplay";
 	u32 format = CS35L43_ASP_RX_WIDTH_MASK | CS35L43_ASP_FMT_MASK |
 		     CS35L43_ASP_BCLK_INV_MASK | CS35L43_ASP_FSYNC_INV_MASK;
 
-	return prot_expect(map, CS35L43_REFCLK_INPUT, U32_MAX, CS35L43_TDM0_REF) ?:
-	       prot_expect(map, CS35L43_FS_MON_0, U32_MAX, CS35L43_TDM0_MON) ?:
-	       prot_expect(map, CS35L43_GLOBAL_SAMPLE_RATE, CS35L43_GLOBAL_FS_MASK, 3) ?:
-	       prot_expect(map, CS35L43_ASP_CONTROL2, format, 32U << CS35L43_ASP_RX_WIDTH_SHIFT) ?:
-	       prot_expect(map, CS35L43_ASP_DATA_CONTROL5, CS35L43_ASP_RX_WL_MASK, 32) ?:
-	       prot_expect(map, CS35L43_ASP_FRAME_CONTROL5, GENMASK(5, 0), side);
+	return cs35l43_tdm_clocks(amp, phase, format, 32U << CS35L43_ASP_RX_WIDTH_SHIFT) ?:
+	       cs35l43_tdm_expect(amp, phase, CS35L43_REFCLK_INPUT, U32_MAX, CS35L43_TDM0_REF) ?:
+	       cs35l43_tdm_expect(amp, phase, CS35L43_FS_MON_0, U32_MAX, CS35L43_TDM0_MON) ?:
+	       cs35l43_tdm_expect(amp, phase, CS35L43_GLOBAL_SAMPLE_RATE,
+				  CS35L43_GLOBAL_FS_MASK, 3) ?:
+	       cs35l43_tdm_expect(amp, phase, CS35L43_ASP_DATA_CONTROL5,
+				  CS35L43_ASP_RX_WL_MASK, 32) ?:
+	       cs35l43_tdm_expect(amp, phase, CS35L43_ASP_FRAME_CONTROL5, GENMASK(5, 0), side);
 }
 
 static int cs35l43_amp_sync(struct cs35l43_private *amp)
@@ -1261,9 +1373,9 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 		/* Reject drift on either side before the first PLAY. */
 		for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 			a = rango_amps[i];
-			ret = cs35l43_tdm_check(a->regmap, i);
+			ret = cs35l43_tdm_check(a, i);
 			if (ret)
-				goto fail;
+				return ret;
 		}
 		for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 			a = rango_amps[i];
@@ -1624,6 +1736,7 @@ static int cs35l43_set_dai_fmt(struct snd_soc_dai *codec_dai, unsigned int fmt)
 	struct cs35l43_private *cs35l43 =
 			snd_soc_component_get_drvdata(codec_dai->component);
 
+	guard(mutex)(&rango_lock);
 	dev_dbg(cs35l43->dev, "%s\n", __func__);
 
 	switch (fmt & SND_SOC_DAIFMT_MASTER_MASK) {
@@ -1671,7 +1784,7 @@ static int cs35l43_set_dai_fmt(struct snd_soc_dai *codec_dai, unsigned int fmt)
 		return -EINVAL;
 	}
 
-	return regmap_update_bits(cs35l43->regmap, CS35L43_ASP_CONTROL2,
+	return cs35l43_tdm_update(cs35l43, "fmt", CS35L43_ASP_CONTROL2,
 				  CS35L43_ASP_FMT_MASK | CS35L43_ASP_BCLK_INV_MASK |
 				  CS35L43_ASP_FSYNC_INV_MASK,
 				  (cs35l43->asp_fmt << CS35L43_ASP_FMT_SHIFT) |
@@ -1721,7 +1834,8 @@ static int cs35l43_pcm_hw_params(struct snd_pcm_substream *substream,
 		fs = cs35l43_fs_rates[i].fs_cfg;
 	}
 
-	ret = regmap_update_bits(cs35l43->regmap, CS35L43_GLOBAL_SAMPLE_RATE,
+	guard(mutex)(&rango_lock);
+	ret = cs35l43_tdm_update(cs35l43, "hw_params", CS35L43_GLOBAL_SAMPLE_RATE,
 				 CS35L43_GLOBAL_FS_MASK, fs);
 	if (ret)
 		return ret;
@@ -1733,23 +1847,23 @@ static int cs35l43_pcm_hw_params(struct snd_pcm_substream *substream,
 				asp_wl, asp_width, rate);
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		ret = regmap_update_bits(cs35l43->regmap, CS35L43_ASP_CONTROL2,
+		ret = cs35l43_tdm_update(cs35l43, "hw_params", CS35L43_ASP_CONTROL2,
 					 CS35L43_ASP_RX_WIDTH_MASK,
 					 asp_width << CS35L43_ASP_RX_WIDTH_SHIFT);
 		if (ret)
 			return ret;
 
-		return regmap_update_bits(cs35l43->regmap, CS35L43_ASP_DATA_CONTROL5,
+		return cs35l43_tdm_update(cs35l43, "hw_params", CS35L43_ASP_DATA_CONTROL5,
 					  CS35L43_ASP_RX_WL_MASK, asp_wl);
 	}
 
-	ret = regmap_update_bits(cs35l43->regmap, CS35L43_ASP_CONTROL2,
+	ret = cs35l43_tdm_update(cs35l43, "hw_params", CS35L43_ASP_CONTROL2,
 				 CS35L43_ASP_TX_WIDTH_MASK,
 				 asp_width << CS35L43_ASP_TX_WIDTH_SHIFT);
 	if (ret)
 		return ret;
 
-	return regmap_update_bits(cs35l43->regmap, CS35L43_ASP_DATA_CONTROL1,
+	return cs35l43_tdm_update(cs35l43, "hw_params", CS35L43_ASP_DATA_CONTROL1,
 				  CS35L43_ASP_TX_WL_MASK, asp_wl);
 }
 
@@ -1839,11 +1953,12 @@ static int cs35l43_component_set_sysclk(struct snd_soc_component *component,
 	if (p->spi->max_speed_hz != CS35L43_SPI_MAX_FREQ_NO_PLL)
 		return cs35l43_pair_off(amp, -ERANGE);
 
-	ret = prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ?:
-	      prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0) ?:
+	ret = cs35l43_tdm_expect(amp, "sysclk", CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ?:
+	      cs35l43_tdm_expect(amp, "sysclk", CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0) ?:
+	      cs35l43_tdm_clocks(amp, "sysclk", 0, 0) ?:
 	      cs35l43_pll_config(amp, cfg, fs1 | (fs2 << CS35L43_FS2_START_WINDOW_SHIFT));
 	if (ret)
-		return cs35l43_pair_off(amp, ret);
+		return ret;
 
 	amp->extclk_cfg = cfg;
 	amp->clk_id = clk_id;
