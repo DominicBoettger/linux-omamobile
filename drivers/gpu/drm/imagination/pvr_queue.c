@@ -441,40 +441,47 @@ is_paired_job_fence(struct dma_fence *fence, struct pvr_job *job)
 	       &job->paired_job->base.s_fence->scheduled == fence;
 }
 
-/**
- * job_count_remaining_native_deps() - Count the number of non-signaled native dependencies.
- * @job: Job to operate on.
- *
- * Returns: Number of non-signaled native deps remaining.
+/* A scheduled native dependency may still need a wait in the client ring.
+ * Keep the first hardware fence in case these waits themselves prevent the
+ * sequence fitting. The job owns the dependencies throughout this check.
  */
-static unsigned long job_count_remaining_native_deps(struct pvr_job *job)
+static bool pvr_queue_job_fits(struct pvr_queue *queue, struct pvr_job *job,
+			       struct dma_fence **wait)
 {
-	unsigned long remaining_count = 0;
-	struct dma_fence *fence = NULL;
+	struct dma_fence *first = NULL, *fence;
 	unsigned long index;
+	u32 waits = 0, bytes;
 
 	xa_for_each(&job->base.dependencies, index, fence) {
-		struct pvr_queue_fence *jfence;
+		struct pvr_queue_fence *native;
 
-		if (is_paired_job_fence(fence, job)) {
-			/*
-			 * A fence between paired jobs won't resolve to a pvr_queue_fence (i.e.
-			 * be backed by a UFO) until the jobs have been submitted, together.
-			 * job_cmds_size accounts for the fence inserted by the submitting code.
-			 */
-			WARN_ON(dma_fence_is_signaled(fence));
-			continue;
-		}
-
-		jfence = to_pvr_queue_job_fence(fence);
-		if (!jfence)
+		if (is_paired_job_fence(fence, job))
 			continue;
 
-		if (!dma_fence_is_signaled(&jfence->base))
-			remaining_count++;
+		native = to_pvr_queue_job_fence(fence);
+		if (!native || dma_fence_is_signaled(&native->base))
+			continue;
+
+		if (!first)
+			first = &native->base;
+		/* Even the UFO payload alone would exceed the ring. */
+		if (++waits > queue->cccb.size / sizeof(struct rogue_fwif_ufo))
+			break;
 	}
 
-	return remaining_count;
+	bytes = job_cmds_size(&queue->cccb, job, waits);
+	if (pvr_cccb_cmdseq_fits(&queue->cccb, bytes)) {
+		job->cccb_bytes = bytes;
+		return true;
+	}
+
+	/* Do not wait for space in an empty ring when wrapping this many
+	 * native waits could exhaust it. Wait for one of the source jobs
+	 * instead. The next prepare will omit its completed UFO.
+	 */
+	if (wait && first && !pvr_cccb_cmdseq_can_fit(&queue->cccb, bytes))
+		*wait = dma_fence_get(first);
+	return false;
 }
 
 /**
@@ -493,24 +500,22 @@ static struct dma_fence *
 pvr_queue_get_job_cccb_fence(struct pvr_queue *queue, struct pvr_job *job)
 {
 	struct pvr_queue_fence *cccb_fence;
-	unsigned int native_deps_remaining;
-
-	/* If the fence is NULL, that means we already checked that we had
-	 * enough space in the cccb for our job.
-	 */
-	if (!job->cccb_fence)
-		return NULL;
+	struct dma_fence *wait = NULL;
 
 	mutex_lock(&queue->cccb_fence_ctx.job_lock);
+	/* An IRQ may already have admitted the job and dropped this fence. */
+	if (!job->cccb_fence)
+		goto out_unlock;
 
 	/* Count remaining native dependencies and check if the job fits in the CCCB. */
-	native_deps_remaining = job_count_remaining_native_deps(job);
-	if (pvr_cccb_cmdseq_fits(&queue->cccb,
-				 job_cmds_size(&queue->cccb, job, native_deps_remaining))) {
+	if (pvr_queue_job_fits(queue, job, &wait)) {
 		pvr_queue_fence_put(job->cccb_fence);
 		job->cccb_fence = NULL;
 		goto out_unlock;
 	}
+
+	if (wait)
+		goto out_unlock;
 
 	/* There should be no job attached to the CCCB fence context:
 	 * drm_sched_entity guarantees that jobs are submitted one at a time.
@@ -524,11 +529,12 @@ pvr_queue_get_job_cccb_fence(struct pvr_queue *queue, struct pvr_job *job)
 	cccb_fence = container_of(job->cccb_fence, struct pvr_queue_fence, base);
 	if (!WARN_ON(cccb_fence->queue))
 		pvr_queue_cccb_fence_init(job->cccb_fence, queue);
+	wait = dma_fence_get(job->cccb_fence);
 
 out_unlock:
 	mutex_unlock(&queue->cccb_fence_ctx.job_lock);
 
-	return dma_fence_get(job->cccb_fence);
+	return wait;
 }
 
 static struct dma_fence *
@@ -684,6 +690,9 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 	 */
 	atomic_inc(&queue->in_flight_job_count);
 	pvr_queue_update_active_state(queue);
+
+	if (cccb->laguna)
+		pvr_cccb_begin_cmdseq(cccb, job->cccb_bytes);
 
 	xa_for_each(&job->base.dependencies, index, fence) {
 		if (is_paired_job_fence(fence, job))
@@ -1066,7 +1075,6 @@ static void
 pvr_queue_check_job_waiting_for_cccb_space(struct pvr_queue *queue)
 {
 	struct pvr_queue_fence *cccb_fence;
-	u32 native_deps_remaining;
 	struct pvr_job *job;
 
 	mutex_lock(&queue->cccb_fence_ctx.job_lock);
@@ -1093,9 +1101,7 @@ pvr_queue_check_job_waiting_for_cccb_space(struct pvr_queue *queue)
 	 * If the job fits, signal the CCCB fence, this should unblock
 	 * the drm_sched_entity.
 	 */
-	native_deps_remaining = job_count_remaining_native_deps(job);
-	if (!pvr_cccb_cmdseq_fits(&queue->cccb,
-				  job_cmds_size(&queue->cccb, job, native_deps_remaining))) {
+	if (!pvr_queue_job_fits(queue, job, NULL)) {
 		job = NULL;
 		goto out_unlock;
 	}
