@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config INTERCONNECT_GOOGLE_LGA_IRM
+	bool "Google Laguna IRM bandwidth voting"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on GOOGLE_MBA_CPM_INTERFACE
+	help
+	  Interconnect provider for a Google Tensor G5 (Laguna) IRM client
+	  window. Memory clients such as the display controller use it to
+	  request read and write bandwidth; firmware arbitrates the votes
+	  and confirms each commit through the Central Power Manager.

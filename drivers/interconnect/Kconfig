@@ -14,6 +14,7 @@ if INTERCONNECT
 source "drivers/interconnect/imx/Kconfig"
 source "drivers/interconnect/mediatek/Kconfig"
 source "drivers/interconnect/qcom/Kconfig"
+source "drivers/interconnect/google/Kconfig"
 source "drivers/interconnect/samsung/Kconfig"
 
 config INTERCONNECT_CLK
