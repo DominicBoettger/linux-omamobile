@@ -42,6 +42,7 @@ static struct regmap_config cs35l43_regmap_spi = {
 	.num_reg_defaults = CS35L43_NUM_DEFAULTS,
 	.volatile_reg = cs35l43_volatile_reg,
 	.readable_reg = cs35l43_readable_reg,
+	.writeable_reg = cs35l43_trial_writeable,
 	.precious_reg = cs35l43_precious_reg,
 	.cache_type = REGCACHE_RBTREE,
 };

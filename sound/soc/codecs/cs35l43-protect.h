@@ -57,7 +57,7 @@ struct cs35l43_protection {
 	struct spi_device *spi;
 	struct delayed_work monitor;
 	u64 zero_deadline, epoch;
-	bool pause_attempted;
+	bool pup_pending, pause_attempted;
 	int off_error;
 	u32 play_state;
 	u32 status_state;
