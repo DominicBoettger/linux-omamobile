@@ -745,15 +745,22 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 						   sizeof(ufos[0]) * ufo_count, ufos, 0, 0);
 	}
 
-	if (job->type == DRM_PVR_JOB_TYPE_GEOMETRY && job->paired_job && !laguna_abi41) {
-		struct rogue_fwif_cmd_geom *cmd = job->cmd;
+	if (job->type == DRM_PVR_JOB_TYPE_GEOMETRY && job->paired_job) {
+		struct rogue_fwif_ufo *pr_fence;
 
-		/* Reference value for the partial render test is the current queue fence
-		 * seqno minus one.
-		 */
-		pvr_fw_object_get_fw_addr(queue->timeline_ufo.fw_obj,
-					  &cmd->partial_render_geom_frag_fence.addr);
-		cmd->partial_render_geom_frag_fence.value = job->done_fence->seqno - 1;
+		if (laguna_abi41) {
+			struct pvr_laguna_cmd_ta *cmd = job->cmd;
+
+			pr_fence = &cmd->pr_fence;
+		} else {
+			struct rogue_fwif_cmd_geom *cmd = job->cmd;
+
+			pr_fence = &cmd->partial_render_geom_frag_fence;
+		}
+
+		/* The paired FENCE_PR waits for the next value of this same UFO. */
+		pvr_fw_object_get_fw_addr(queue->timeline_ufo.fw_obj, &pr_fence->addr);
+		pr_fence->value = job->done_fence->seqno - 1;
 	}
 
 	/* Submit job to FW */
