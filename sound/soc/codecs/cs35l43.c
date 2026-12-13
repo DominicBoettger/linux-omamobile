@@ -806,7 +806,7 @@ static bool rango_watch_unlock;
 static void cs35l43_irq_trip(int err)
 {
 	atomic_cmpxchg(&rango_irq_error, 0, err);
-	cs35l43_cutoff_fire("codec fault");
+	cs35l43_cutoff_trip("codec fault");
 }
 
 static struct cs35l43_private *rango_amps[2];
@@ -1810,7 +1810,7 @@ static int cs35l43_trial_finish(int ret)
 
 fail:
 	cs35l43_tone_close(ret ?: -ECANCELED, &final);
-	cs35l43_cutoff_fire("unverified trial");
+	cs35l43_cutoff_trip("unverified trial");
 	return ret ?: -ECANCELED;
 }
 
@@ -3287,7 +3287,7 @@ static void cs35l43_reset_put(void *data)
 	rango_reset.members &= ~BIT(spi_get_chipselect(spi, 0));
 	if (!rango_reset.members) {
 		/* An armed or latched cutoff keeps the descriptor until reboot. */
-		if (cs35l43_cutoff_holds(rango_reset.gpio))
+		if (cs35l43_cutoff_set_reset(NULL))
 			dev_crit(&spi->dev, "reset line left to the latched cutoff\n");
 		else
 			gpiod_put(rango_reset.gpio);
@@ -3320,6 +3320,12 @@ static int cs35l43_reset_join(struct spi_device *spi, struct of_phandle_args *sp
 		if (IS_ERR(gpio))
 			return PTR_ERR(gpio);
 		ret = cs35l43_reset_pulse(gpio, spec);
+		if (ret) {
+			gpiod_put(gpio);
+			return ret;
+		}
+		/* From here on a fault outside a window can trip the line. */
+		ret = cs35l43_cutoff_set_reset(gpio);
 		if (ret) {
 			gpiod_put(gpio);
 			return ret;
