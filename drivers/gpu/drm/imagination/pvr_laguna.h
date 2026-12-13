@@ -48,6 +48,15 @@
  * yet: multisampling (step D), compression, twiddled layout.
  */
 #define PVR_LAGUNA_QUIRK_ZLS_FORMATS 0x4c474133U
+/*
+ * "LGA4", Laguna colour attachments, 0x4c474134: optional, reported only
+ * together with LGA1 (0x4c474131). When the kernel reports it, a fragment
+ * job may carry PBE state for any of the eight colour attachments,
+ * including none (a depth/stencil-only pass) and several (MRT). The ICD
+ * owns what its partial-render background reloads for them. Without
+ * LGA4 a fragment job has PBE state for colour attachment zero only.
+ */
+#define PVR_LAGUNA_QUIRK_COLOR_ATTACHMENTS 0x4c474134U
 
 /* A mapping or a page catalogue whose backing must survive an invalidate. */
 struct pvr_laguna_mmu_retirement {
