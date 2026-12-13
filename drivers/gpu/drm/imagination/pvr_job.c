@@ -59,7 +59,7 @@ pvr_job_put(struct pvr_job *job)
  * @stream_size: Size of command stream, in bytes.
  * @job: Pointer to job.
  *
- * Caller is responsible for freeing the output structure.
+ * The job owns the command buffer, including on a stream parsing error.
  *
  * Returns:
  *  * 0 on success,
@@ -70,19 +70,13 @@ static int
 pvr_job_process_stream(struct pvr_device *pvr_dev, const struct pvr_stream_cmd_defs *cmd_defs,
 		       void *stream, u32 stream_size, struct pvr_job *job)
 {
-	int err;
-
 	job->cmd = kzalloc(cmd_defs->dest_size, GFP_KERNEL);
 	if (!job->cmd)
 		return -ENOMEM;
 
 	job->cmd_len = cmd_defs->dest_size;
 
-	err = pvr_stream_process(pvr_dev, cmd_defs, stream, stream_size, job->cmd);
-	if (err)
-		kfree(job->cmd);
-
-	return err;
+	return pvr_stream_process(pvr_dev, cmd_defs, stream, stream_size, job->cmd);
 }
 
 static int pvr_fw_cmd_init(struct pvr_device *pvr_dev, struct pvr_job *job,
