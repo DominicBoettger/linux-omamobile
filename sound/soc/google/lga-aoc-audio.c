@@ -84,6 +84,8 @@
 #define LGA_AOC_CMD_OUT_EP_SETUP	206
 #define LGA_AOC_CMD_OUT_SET_PARAM	209
 #define LGA_AOC_CMD_OUT_GET_DSP_STATE	233
+#define LGA_AOC_CMD_OUT_GET_SINK_STATE	234
+#define LGA_AOC_CMD_OUT_GET_SINK_BITMAPS	245
 #define LGA_AOC_CMD_OUT_SINK2		270
 #define LGA_AOC_CMD_OUT_BIND2		271
 #define LGA_AOC_CMD_OUT_EP_SETUP2	298
@@ -272,6 +274,20 @@ struct lga_aoc_cmd_out_set_param {
 struct lga_aoc_cmd_out_dsp_state {
 	struct lga_aoc_audio_hdr hdr;
 	u8 mode;
+} __packed;
+
+struct lga_aoc_cmd_out_sink_state {
+	struct lga_aoc_audio_hdr hdr;
+	u8 sink;
+	u8 mode;
+} __packed;
+
+/* One source bitmap per sink, indexed by sink ID, as in gs201 */
+#define LGA_AOC_SINK_BITMAPS		5
+
+struct lga_aoc_cmd_out_sink_bitmaps {
+	struct lga_aoc_audio_hdr hdr;
+	__le16 bitmap[LGA_AOC_SINK_BITMAPS];
 } __packed;
 
 struct lga_aoc_cmd_in_mic_pwr {
@@ -502,6 +518,12 @@ static const char * const lga_aoc_cap_src_texts[] = {
 	"Modem",
 };
 
+static const char * const lga_aoc_sink_state_texts[] = {
+	"Idle",
+	"Active",
+	"Bypass",
+};
+
 static const char * const lga_aoc_dsp_state_texts[] = {
 	"Idle",
 	"Playback",
@@ -515,6 +537,10 @@ static const struct soc_enum lga_aoc_pb_route_enum =
 static const struct soc_enum lga_aoc_cap_src_enum =
 	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(lga_aoc_cap_src_texts),
 			    lga_aoc_cap_src_texts);
+
+static const struct soc_enum lga_aoc_sink_state_enum =
+	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(lga_aoc_sink_state_texts),
+			    lga_aoc_sink_state_texts);
 
 static const struct soc_enum lga_aoc_dsp_state_enum =
 	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(lga_aoc_dsp_state_texts),
@@ -603,9 +629,20 @@ static int lga_aoc_parse_ep_index(const char *svc_name)
 	return -EINVAL;
 }
 
-static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
-			     u16 cmd_id, void *cmd_buf, size_t cmd_len,
-			     void *rsp_buf, size_t rsp_len)
+/*
+ * A strict exchange takes only the reply to this very command: the same
+ * ID, the same counter, and a length field that equals both the received
+ * and the sent length (the AoC echoes the command; seen for 201, 270, 271
+ * and 298). Anything else is not attributed to it. A late reply to an
+ * earlier command is skipped, and without its own reply the command times
+ * out. A bare error word names no command, so it is no evidence of a
+ * refusal (-EPROTO). Only an attributed reply with a negative status is
+ * a refusal (-EREMOTEIO). DSP-forwarded commands (206, 209) reply with
+ * another ID or counter and must not use strict exchanges.
+ */
+static int lga_aoc_audio_xfer(struct lga_aoc_audio *audio, bool is_input,
+			      u16 cmd_id, void *cmd_buf, size_t cmd_len,
+			      void *rsp_buf, size_t rsp_len, bool strict)
 {
 	struct lga_aoc_audio_hdr *hdr = cmd_buf;
 	struct lga_aoc_service_info *ctrl;
@@ -705,7 +742,7 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 			dev_warn(audio->dev,
 				 "cmd rx [%s] id=%u short err=%#x\n",
 				 ctrl->name, cmd_id, err_word);
-			ret = -EREMOTEIO;
+			ret = strict ? -EPROTO : -EREMOTEIO;
 			goto out_unlock;
 		}
 
@@ -743,6 +780,16 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 					 reply, ret);
 		}
 
+		if (strict && (rx_id != cmd_id || rhdr->cntr != seq ||
+			       le16_to_cpu(rhdr->len) != ret || ret != cmd_len)) {
+			dev_warn_ratelimited(audio->dev,
+					     "cmd rx [%s] id=%u seq=%u: skipped reply id=%u seq=%u len=%u/%zd\n",
+					     ctrl->name, cmd_id, seq, rx_id,
+					     rhdr->cntr, le16_to_cpu(rhdr->len),
+					     ret);
+			continue;
+		}
+
 		if (rsp_buf && rsp_len)
 			memcpy(rsp_buf, rx_buf,
 			       min_t(size_t, ret, rsp_len));
@@ -754,6 +801,22 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 out_unlock:
 	mutex_unlock(lock);
 	return ret;
+}
+
+static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
+			     u16 cmd_id, void *cmd_buf, size_t cmd_len,
+			     void *rsp_buf, size_t rsp_len)
+{
+	return lga_aoc_audio_xfer(audio, is_input, cmd_id, cmd_buf, cmd_len,
+				  rsp_buf, rsp_len, false);
+}
+
+/* A strict exchange; the whole reply replaces the command in cmd_buf. */
+static int lga_aoc_audio_query(struct lga_aoc_audio *audio, bool is_input,
+			       u16 cmd_id, void *cmd_buf, size_t cmd_len)
+{
+	return lga_aoc_audio_xfer(audio, is_input, cmd_id, cmd_buf, cmd_len,
+				  cmd_buf, cmd_len, true);
 }
 
 static int lga_aoc_set_volume_hw(struct lga_aoc_audio *audio, u8 ep_idx,
@@ -1965,6 +2028,51 @@ static int lga_aoc_dsp_state_get(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+/*
+ * The speaker sink's processing state and the bitmap of sources bound to
+ * it, as the AoC reports them (stock "Audio Sink 0 Processing State" and
+ * "AoC Speaker Sink Channel Bitmap"). Read-only, for diagnosis.
+ */
+static int lga_aoc_spk_state_get(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
+	struct lga_aoc_cmd_out_sink_state cmd = {
+		.sink = LGA_AOC_SINK_SPEAKER,
+	};
+	int ret;
+
+	ret = lga_aoc_audio_query(audio, false, LGA_AOC_CMD_OUT_GET_SINK_STATE,
+				  &cmd, sizeof(cmd));
+	if (ret < 0)
+		return ret;
+	if (cmd.mode >= ARRAY_SIZE(lga_aoc_sink_state_texts))
+		return -EPROTO;
+
+	ucontrol->value.enumerated.item[0] = cmd.mode;
+	return 0;
+}
+
+static int lga_aoc_spk_bitmap_get(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
+	struct lga_aoc_cmd_out_sink_bitmaps cmd = { };
+	int ret;
+
+	/* The reply carries all five bitmaps; speaker is the first. */
+	ret = lga_aoc_audio_query(audio, false, LGA_AOC_CMD_OUT_GET_SINK_BITMAPS,
+				  &cmd, sizeof(cmd));
+	if (ret < 0)
+		return ret;
+
+	ucontrol->value.integer.value[0] =
+		le16_to_cpu(cmd.bitmap[LGA_AOC_SINK_SPEAKER]);
+	return 0;
+}
+
 static const struct snd_kcontrol_new lga_aoc_controls[] = {
 	SOC_ENUM_EXT("Playback Route", lga_aoc_pb_route_enum,
 		     lga_aoc_pb_route_get, lga_aoc_pb_route_put),
@@ -1983,6 +2091,25 @@ static const struct snd_kcontrol_new lga_aoc_controls[] = {
 		.info = snd_soc_info_enum_double,
 		.get = lga_aoc_dsp_state_get,
 		.private_value = (unsigned long)&lga_aoc_dsp_state_enum,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "AoC Speaker Sink State",
+		.access = SNDRV_CTL_ELEM_ACCESS_READ |
+			  SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+		.info = snd_soc_info_enum_double,
+		.get = lga_aoc_spk_state_get,
+		.private_value = (unsigned long)&lga_aoc_sink_state_enum,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "AoC Speaker Sink Sources",
+		.access = SNDRV_CTL_ELEM_ACCESS_READ |
+			  SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+		.info = snd_soc_info_volsw,
+		.get = lga_aoc_spk_bitmap_get,
+		.private_value = SOC_SINGLE_VALUE(SND_SOC_NOPM, 0, 0, U16_MAX,
+						  0, 0),
 	},
 };
 
