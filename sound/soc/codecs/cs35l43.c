@@ -2446,6 +2446,8 @@ static int cs35l43_pair_join(struct cs35l43_private *amp)
 	peer = rango_amps[side ^ 1];
 	if (peer && peer->protection->spi->controller != spi->controller)
 		return -ENODEV;
+	if (peer && prot_preloaded(peer->protection))
+		return -ESHUTDOWN;
 	rango_amps[side] = amp;
 	return 0;
 }
@@ -2457,7 +2459,8 @@ static void cs35l43_pair_leave(struct cs35l43_private *amp)
 	guard(mutex)(&rango_lock);
 	if (rango_amps[side] == amp) {
 		amp->clock_ready = false;
-		cs35l43_pair_off(amp, 0);
+		/* Do not mix a fresh probe with the old peer's DSP state. */
+		cs35l43_pair_off(amp, -ESHUTDOWN);
 		rango_amps[side] = NULL;
 	}
 }
