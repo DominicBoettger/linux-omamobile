@@ -2849,6 +2849,25 @@ static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43)
 }
 
 /*
+ * The first error may stop the PM core before the other codec runs.
+ * Recheck both outputs even for a partial interrupt mask transaction.
+ */
+static int cs35l43_sleep_fault(struct cs35l43_private *amp, int fault)
+{
+	int i;
+
+	lockdep_assert_held(&rango_lock);
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		struct cs35l43_private *a = rango_amps[i];
+
+		if (a && cs35l43_verify_off(a->regmap))
+			a->amp_powered = true;
+	}
+
+	return cs35l43_pair_off(amp, fault);
+}
+
+/*
  * Check retention on the codec map while SPI is available. Avoid idle DSP
  * memory accesses. If output state is uncertain, make the normal power-down
  * path shut it off and verify the result again.
@@ -2856,13 +2875,13 @@ static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43)
 static int cs35l43_sleep_check(struct cs35l43_private *amp)
 {
 	struct regmap *map = amp->regmap;
-	int i, ret;
+	int ret;
 
 	lockdep_assert_held(&rango_lock);
 	ret = cs35l43_verify_off(map);
 	if (ret) {
 		amp->amp_powered = true;
-		goto fault;
+		return cs35l43_sleep_fault(amp, ret);
 	}
 
 	if (!amp->protection->ready)
@@ -2873,18 +2892,7 @@ static int cs35l43_sleep_check(struct cs35l43_private *amp)
 	      prot_expect(map, CS35L43_DSP1_CCM_CORE_CONTROL, U32_MAX, 0x81) ?:
 	      prot_expect(map, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ?:
 	      prot_expect(map, CS35L43_IRQ1_EINT_3, 0x400c1, 0);
-	if (!ret)
-		return 0;
-
-fault:
-	/* A failed first prepare can prevent the peer's callback entirely. */
-	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
-		struct cs35l43_private *peer = rango_amps[i];
-
-		if (peer && peer != amp && cs35l43_verify_off(peer->regmap))
-			peer->amp_powered = true;
-	}
-	return cs35l43_pair_off(amp, ret);
+	return ret ? cs35l43_sleep_fault(amp, ret) : 0;
 }
 
 /* System sleep is idle-only until the card can quiesce active streams. */
@@ -2909,7 +2917,7 @@ static int cs35l43_sleep_enter(struct cs35l43_private *amp)
 	ret = cs35l43_protect_irqs(amp->regmap, true);
 	if (ret) {
 		cs35l43_protect_irqs(amp->regmap, false);
-		return cs35l43_pair_off(amp, ret);
+		return cs35l43_sleep_fault(amp, ret);
 	}
 
 	WRITE_ONCE(amp->protection->sleep_prepared, true);
@@ -2947,7 +2955,7 @@ static void cs35l43_sleep_complete(struct device *dev)
 	WRITE_ONCE(amp->protection->sleep_prepared, false);
 	ret = cs35l43_protect_irqs(amp->regmap, false);
 	if (ret)
-		cs35l43_pair_off(amp, ret);
+		cs35l43_sleep_fault(amp, ret);
 }
 
 const struct dev_pm_ops cs35l43_pm_ops = {
