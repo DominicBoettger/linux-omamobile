@@ -249,19 +249,36 @@ static int dc9x00_vote_bw(struct dc9x00_drm *priv, const struct dc9x00_bw *bw)
 }
 
 /*
+ * Above a variant-specific real-time bandwidth the fetch engines raise
+ * their QoS level. The registers lose their value when the controller
+ * powers down and are only written while an output keeps it powered.
+ */
+static void dc9x00_set_fe_qos(struct dc9x00_drm *priv, u32 val)
+{
+	unsigned int i;
+
+	if (!READ_ONCE(priv->active_mask))
+		return;
+	for (i = 0; i < priv->num_pipes; i++)
+		writel(val, priv->base + DC9X00_FE_QOS(i));
+}
+
+/*
  * Vote the summed bandwidth and the highest core clock of the active
  * outputs. Every share that grows is raised first; shares only shrink
  * once all raises have succeeded.
  */
 static void dc9x00_update_votes(struct dc9x00_drm *priv)
 {
+	const struct dc9x00_variant *v = priv->variant;
 	struct dc9x00_bw want = { }, step;
 	unsigned long core_hz = 0;
+	bool fe_raised;
 	unsigned int i;
 	int ret;
 
 	lockdep_assert_held(&priv->hw_lock);
-	if (!priv->variant)
+	if (!v)
 		return;
 
 	for (i = 0; i < priv->num_pipes; i++) {
@@ -275,6 +292,10 @@ static void dc9x00_update_votes(struct dc9x00_drm *priv)
 		core_hz = max(core_hz, pipe->core_min_hz);
 	}
 
+	fe_raised = v->fe_qos_threshold_mbps && want.rt > v->fe_qos_threshold_mbps;
+	if (fe_raised)
+		dc9x00_set_fe_qos(priv, DC9X00_FE_QOS_RAISED);
+
 	step.avg = max(want.avg, priv->bw_voted.avg);
 	step.peak = max(want.peak, priv->bw_voted.peak);
 	step.rt = max(want.rt, priv->bw_voted.rt);
@@ -284,6 +305,8 @@ static void dc9x00_update_votes(struct dc9x00_drm *priv)
 		ret = dc9x00_vote_bw(priv, &want);
 	if (ret)
 		dev_warn_ratelimited(priv->dev, "bandwidth vote failed: %d\n", ret);
+	else if (v->fe_qos_threshold_mbps && !fe_raised)
+		dc9x00_set_fe_qos(priv, 0);
 
 	if (priv->boost)
 		core_hz = max(core_hz, DC9X00_BOOST_CORE_HZ);
