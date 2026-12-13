@@ -798,14 +798,13 @@ fail:
 	return prot_error(p, ret);
 }
 
+/* Digital diagnostic only. The power stages must stay off even on PLAY. */
 static int prot_power(struct cs35l43_private *amp)
 {
-	/* A latched fault must inhibit the pair even if the IRQ never ran. */
-	return prot_expect(amp->regmap, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ||
-	       prot_expect(amp->regmap, CS35L43_IRQ1_EINT_3, 0x400c1, 0) ||
-	       prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 1) ||
-	       prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x3721) ||
-	       prot_expect(amp->regmap, CS35L43_IRQ1_STS_2, 0x107, 7);
+	return prot_expect(amp->regmap, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ?:
+	       prot_expect(amp->regmap, CS35L43_IRQ1_EINT_3, 0x400c1, 0) ?:
+	       prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ?:
+	       prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x3720);
 }
 
 static void prot_monitor(struct work_struct *work)
@@ -832,21 +831,23 @@ static ssize_t protection_show(struct device *dev, struct device_attribute *attr
 	int len;
 
 	guard(mutex)(&rango_lock);
-	if (prot_preloaded(p) || p->playing != amp->amp_powered ||
+	if (prot_preloaded(p) || amp->amp_powered ||
+	    prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ||
+	    prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0) ||
 	    (p->playing && (prot_active(p) || prot_power(amp) || prot_route(amp)))) {
 		cs35l43_pair_off(amp, -EIO);
 		return -EIO;
 	}
 
-	/* In standby report software state only. No idle DSP register reads. */
+	/* No idle DSP memory reads. Always verify the hardware output bits. */
 	len = sysfs_emit(buf, "fw=1820d6 version=071d01 model=323 cal=verified delta=%u ",
 			 spi_get_chipselect(p->spi, 0) + 3);
 	len += sysfs_emit_at(buf, len, "media=%s booted=1 running=1 ",
 			     p->applied ? "applied" : "validated");
 	if (!p->playing)
-		return len + sysfs_emit_at(buf, len, "playing=0\n");
+		return len + sysfs_emit_at(buf, len, "playing=0 global=0 amp=0\n");
 	return len + sysfs_emit_at(buf, len,
-				   "playing=1 halo=2 error=0 scratch=0 audio=2 global=1\n");
+				   "playing=1 halo=2 error=0 scratch=0 audio=2 global=0 amp=0\n");
 }
 DEVICE_ATTR_RO(protection);
 

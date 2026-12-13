@@ -8,6 +8,7 @@
  */
 
 #include <linux/atomic.h>
+#include <linux/capability.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/jiffies.h>
@@ -337,6 +338,8 @@ struct lga_aoc_stream {
 	snd_pcm_uframes_t write_end;
 	size_t write_pos;
 	size_t write_bytes;
+	bool zero_started;
+	size_t zero_bytes;
 	bool prefill_sent;
 	/* Playback: what the AoC has consumed from the EP ring since prepare */
 	u64 consumed;
@@ -421,25 +424,17 @@ static const struct snd_pcm_hardware lga_aoc_pb_hw = {
 		SNDRV_PCM_INFO_BLOCK_TRANSFER |
 		SNDRV_PCM_INFO_NO_REWINDS |
 		SNDRV_PCM_INFO_SYNC_APPLPTR,
-	.formats = SNDRV_PCM_FMTBIT_S16_LE |
-		   SNDRV_PCM_FMTBIT_S24_LE |
-		   SNDRV_PCM_FMTBIT_S32_LE,
-	.rates = SNDRV_PCM_RATE_8000 |
-		 SNDRV_PCM_RATE_16000 |
-		 SNDRV_PCM_RATE_24000 |
-		 SNDRV_PCM_RATE_32000 |
-		 SNDRV_PCM_RATE_44100 |
-		 SNDRV_PCM_RATE_48000 |
-		 SNDRV_PCM_RATE_96000,
-	.rate_min = 8000,
-	.rate_max = 96000,
-	.channels_min = 1,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.rates = SNDRV_PCM_RATE_48000,
+	.rate_min = 48000,
+	.rate_max = 48000,
+	.channels_min = 2,
 	.channels_max = 2,
-	.buffer_bytes_max = 98304,
-	.period_bytes_min = 16,
-	.period_bytes_max = 15360,
-	.periods_min = 2,
-	.periods_max = 6144,
+	.buffer_bytes_max = 15360,
+	.period_bytes_min = 1920,
+	.period_bytes_max = 1920,
+	.periods_min = 8,
+	.periods_max = 8,
 };
 
 /* Capture */
@@ -810,7 +805,7 @@ static int lga_aoc_amp_clock(struct lga_aoc_stream *st, bool running)
 
 	/* Always attempt both shutdowns, even if the first one fails. */
 	for_each_rtd_codec_dais(audio->tdm0, i, dai) {
-		int err = cs35l43_set_tdm_clock(dai->component, running);
+		int err = cs35l43_zero_tdm_clock(dai->component, running);
 
 		if (err) {
 			dev_err(dai->dev, "TDM0 clock %s failed: %d\n",
@@ -1387,6 +1382,10 @@ static int lga_aoc_pcm_open(struct snd_soc_component *component,
 	int (*pump_fn)(void *data);
 	const char *tname;
 
+	if (!capable(CAP_SYS_ADMIN) || st != &audio->pb || !audio->use_dpcm ||
+	    st->ep_idx != 1 || st->zero_started)
+		return -EPERM;
+
 	if (!st->available || !lga_aoc_is_online(audio->aoc_dev))
 		return -ENODEV;
 
@@ -1552,18 +1551,23 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 static int lga_aoc_publish(struct lga_aoc_stream *st, size_t pos, size_t bytes)
 {
 	struct lga_aoc_audio *audio = st->audio;
-	void *frames = st->substream->runtime->dma_area + pos;
+	static const u8 silence[15360];
 	ssize_t written;
 
 	if (!bytes)
 		return 0;
+	/* One diagnostic window of at most eight seconds, including prefill. */
+	if (!st->zero_started || bytes > 8 * 48000 * 4 - st->zero_bytes)
+		return -EPIPE;
+	if (pos >= sizeof(silence) || bytes > sizeof(silence) - pos ||
+	    st->ep_idx != 1 || st->bound_sink != LGA_AOC_SINK_SPEAKER)
+		return -EINVAL;
 
-	if (!READ_ONCE(audio->pb_unmuted))
-		memset(frames, 0, bytes);
-
-	written = lga_aoc_ipc_write(audio->aoc_dev, st->svc.index, frames, bytes);
-	if (written == bytes)
+	written = lga_aoc_ipc_write(audio->aoc_dev, st->svc.index, silence, bytes);
+	if (written == bytes) {
+		st->zero_bytes += bytes;
 		return 0;
+	}
 
 	dev_err_ratelimited(audio->dev, "EP ring write of %zu bytes failed: %zd\n",
 			    bytes, written);
@@ -1596,6 +1600,12 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 			 * A linked START may roll back to PREPARED after
 			 * publication. Never send that prefix twice.
 			 */
+			if (st->zero_started || !capable(CAP_SYS_ADMIN) ||
+			    st->bound_sink != LGA_AOC_SINK_SPEAKER ||
+			    !queued || runtime->buffer_size != 3840 ||
+			    runtime->period_size != 480)
+				return -EPERM;
+			st->zero_started = true;
 			if (st->prefill_sent || runtime->status->hw_ptr ||
 			    queued > runtime->buffer_size)
 				return -EPIPE;
@@ -1792,6 +1802,8 @@ static int lga_aoc_pb_route_put(struct snd_kcontrol *kcontrol,
 	if (val >= ARRAY_SIZE(lga_aoc_pb_route_sinks))
 		return -EINVAL;
 	sink = lga_aoc_pb_route_sinks[val];
+	if (sink != LGA_AOC_SINK_SPEAKER)
+		return -EPERM;
 
 	mutex_lock(&audio->mixer_lock);
 	if (audio->pb_route == sink) {
@@ -2300,6 +2312,8 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 	if (!aoc_dev || !lga_aoc_is_online(aoc_dev))
 		return -ENODEV;
 
+	if (strcmp(playback_service, "audio_playback1"))
+		return -EINVAL;
 	pb_ep = lga_aoc_parse_ep_index(playback_service);
 	if (pb_ep < 0)
 		return dev_err_probe(&pdev->dev, pb_ep,
@@ -2357,18 +2371,8 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 		audio->pb.available = true;
 	}
 
-	if (audio->have_in_ctrl &&
-	    !lga_aoc_find_service(aoc_dev, capture_service, &audio->cap.svc) &&
-	    audio->cap.svc.type == LGA_AOC_SVC_RING &&
-	    audio->cap.svc.up_size > 0)
-		audio->cap.available = true;
-
-	if (!audio->pb.available && !audio->cap.available) {
-		dev_err(&pdev->dev,
-			"no usable AoC audio IPC services found (%s / %s)\n",
-			playback_service, capture_service);
+	if (!audio->pb.available)
 		return -ENODEV;
-	}
 
 	ret = devm_snd_soc_register_component(&pdev->dev,
 					      &lga_aoc_component_drv,
@@ -2378,20 +2382,21 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 				     "failed to register ASoC component\n");
 
 	audio->use_dpcm = lga_aoc_find_amps(audio);
-	if (audio->use_dpcm) {
-		ret = devm_add_action_or_reset(&pdev->dev,
-					       lga_aoc_put_amp_nodes, audio);
-		if (ret)
-			return ret;
+	if (!audio->use_dpcm)
+		return -ENODEV;
 
-		ret = devm_snd_soc_register_component(&pdev->dev,
-						      &lga_aoc_be_component_drv,
-						      lga_aoc_be_dai_drv,
-						      ARRAY_SIZE(lga_aoc_be_dai_drv));
-		if (ret)
-			return dev_err_probe(&pdev->dev, ret,
-					     "failed to register back-end DAIs\n");
-	}
+	ret = devm_add_action_or_reset(&pdev->dev,
+				       lga_aoc_put_amp_nodes, audio);
+	if (ret)
+		return ret;
+
+	ret = devm_snd_soc_register_component(&pdev->dev,
+					      &lga_aoc_be_component_drv,
+					      lga_aoc_be_dai_drv,
+					      ARRAY_SIZE(lga_aoc_be_dai_drv));
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret,
+				     "failed to register back-end DAIs\n");
 
 	audio->cpu_dlc.dai_name = LGA_AOC_AUDIO_DAI_NAME;
 	audio->plat_dlc.name = dev_name(&pdev->dev);

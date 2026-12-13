@@ -5,9 +5,9 @@
 struct snd_soc_component;
 
 #if IS_REACHABLE(CONFIG_SND_SOC_CS35L43)
-int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running);
+int cs35l43_zero_tdm_clock(struct snd_soc_component *component, bool running);
 #else
-static inline int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running)
+static inline int cs35l43_zero_tdm_clock(struct snd_soc_component *component, bool running)
 {
 	return -ENODEV;
 }
