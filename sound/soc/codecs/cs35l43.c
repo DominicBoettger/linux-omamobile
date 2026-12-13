@@ -1419,7 +1419,7 @@ static int cs35l43_stage_a(struct cs35l43_trial *t)
 	struct cs35l43_private *a;
 	int i, ret;
 
-	ret = cs35l43_arm_fallback();
+	ret = cs35l43_trial_valid(U64_MAX) ?: cs35l43_arm_fallback();
 	if (ret)
 		return ret;
 	t->end = ktime_get_boottime_ns() + 10 * NSEC_PER_MSEC;
@@ -1500,7 +1500,7 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 			if (a->protection->applied)
 				return cs35l43_pair_off(amp, -EALREADY);
 			ret = prot_levels(rango_amps[0]) ?: prot_levels(rango_amps[1]) ?:
-			      prot_command(a, true);
+			      cs35l43_trial_valid(U64_MAX) ?: prot_command(a, true);
 			if (ret)
 				goto fail;
 			ret = prot_levels(rango_amps[0]) ?: prot_levels(rango_amps[1]);
@@ -1547,6 +1547,11 @@ static void cs35l43_clock_work(struct work_struct *work)
 	int ret;
 
 	guard(mutex)(&rango_lock);
+	if (cs35l43->protection->epoch != atomic64_read(&zero_generation)) {
+		cs35l43->clock_ready = false;
+		cs35l43_pair_off(cs35l43, -ECANCELED);
+		return;
+	}
 	cs35l43->clock_ready = true;
 	ret = cs35l43_amp_sync(cs35l43);
 	if (ret)

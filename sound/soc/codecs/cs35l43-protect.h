@@ -470,6 +470,13 @@ static int prot_coeff(struct cs_dsp *dsp, const struct firmware *fw,
 		if (addr + len > limit)
 			return -ERANGE;
 		if (op == PROT_WRITE) {
+			if (delta) {
+				struct cs35l43_protection *p;
+
+				p = container_of(dsp, struct cs35l43_protection, dsp);
+				if (atomic64_read(&zero_generation) != p->epoch)
+					return -ECANCELED;
+			}
 			ret = regmap_raw_write(dsp->regmap, reg + addr, item->data, len);
 			if (ret)
 				return ret;
@@ -985,8 +992,13 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 			return 0;
 	}
 	phase = "mailbox";
-	if (play)
+	if (play) {
 		t->play = ktime_get_boottime_ns();
+		if (atomic64_read(&zero_generation) != p->epoch) {
+			p->playing = false;
+			return -ECANCELED;
+		}
+	}
 	ret = regmap_write(map, CS35L43_DSP_VIRTUAL1_MBOX_1,
 			   play ? CS35L43_MBOX_CMD_AUDIO_PLAY : CS35L43_MBOX_CMD_AUDIO_PAUSE);
 	if (play)
@@ -1062,6 +1074,8 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		if (ret)
 			goto fail;
 		t->verified = ktime_get_boottime_ns();
+		if (atomic64_read(&zero_generation) != p->epoch)
+			return -ECANCELED;
 		p->applied = true;
 	}
 	phase = "post-delta waiting";
