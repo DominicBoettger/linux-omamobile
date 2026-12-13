@@ -26,8 +26,10 @@
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
-/* Private kernel/Mesa stream contract for Laguna ABI 41 ("LGA1"). */
+/* Private kernel/Mesa stream contracts for Laguna ABI 41. */
 #define PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS 0x4c474131U
+/* LGA2 remains unadvertised pending verification of partial renders. */
+#define PVR_LAGUNA_QUIRK_D24S8 0x4c474132U
 
 /* A mapping or a page catalogue whose backing must survive an invalidate. */
 struct pvr_laguna_mmu_retirement {
