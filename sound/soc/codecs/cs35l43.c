@@ -1389,13 +1389,13 @@ static int cs35l43_tdm_check(struct cs35l43_private *amp, unsigned int side)
 /*
  * The reset cutoff covers the whole trial from before PUP through the
  * verified paired shutdown. Eight pairs at the v20 per-side maxima take
- * 19.83 ms without route reads. Allow 30 ms for transition and reserve
+ * 19.83 ms without route reads. Allow 30 ms for transition, 10 ms for B and
  * 15 ms for PDN, both PAUSEs and final checks. Writes and scheduling
  * under load are estimates. This is not a hardware latency guarantee.
  * It is fixed when armed and never extended.
  */
 #define CS35L43_TRIAL_NS	(30 * NSEC_PER_MSEC)
-#define CS35L43_CUTOFF_NS	(45 * NSEC_PER_MSEC)
+#define CS35L43_CUTOFF_NS	(55 * NSEC_PER_MSEC)
 
 static int cs35l43_reset_arm(u64 deadline);
 
@@ -1410,10 +1410,18 @@ struct cs35l43_pause_sample {
 	u32 state;
 };
 
+struct cs35l43_probe_data {
+	u64 begin, end;
+	u32 xm[3];
+};
+
 struct cs35l43_trial {
+	struct cs35l43_probe_data data[3][2];
+	u64 attempt, cleared;
+	bool enabled[2];
 	struct cs35l43_pause_sample pause[4][2];
 	u64 pause_start;
-	struct cs35l43_observation samples[8][2];
+	struct cs35l43_observation samples[10][2];
 	bool locked[2], running[2];
 	unsigned int count;
 	u64 end;
@@ -1449,7 +1457,7 @@ static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
 	struct cs35l43_private *a;
 	int i, ret;
 
-	if (t->count == ARRAY_SIZE(t->samples))
+	if (t->count >= (t->attempt ? ARRAY_SIZE(t->samples) : 8))
 		return -ETIMEDOUT;
 	s = t->samples[t->count++];
 	for (i = 0; i < 2; i++, s++) {
@@ -1457,7 +1465,7 @@ static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
 		bool lock;
 
 		a = rango_amps[i];
-		ret = cs35l43_trial_valid(t->end) ?: prot_levels(a) ?:
+		ret = cs35l43_trial_valid(t->end) ?: prot_blocks(a, t->enabled[i]) ?:
 		      prot_live(a->protection) ?:
 		      regmap_read_bypassed(a->regmap, CS35L43_IRQ1_STS_2, &s->sts) ?:
 		      regmap_read_bypassed(a->protection->dsp.regmap, 0x02801030, &s->en) ?:
@@ -1476,6 +1484,9 @@ static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
 			continue;
 		}
 		lock = (s->sts & 0x107) == 7;
+		if ((t->attempt || !strcmp(phase, "confirm")) &&
+		    (!lock || w->state != 2 || w->clock != 1 || s->en != 1))
+			return -EPROTO;
 		if (t->locked[i] && !lock)
 			return -ENOLINK;
 		if (w->state != 2 && (w->state != 1 || t->running[i]))
@@ -1484,6 +1495,88 @@ static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
 		t->running[i] = w->state == 2;
 	}
 	return cs35l43_trial_valid(t->end);
+}
+
+/* Only the three named 5f210 words. No inferred units or freshness. */
+static int cs35l43_probe_data(struct cs35l43_trial *t, int index, u64 end)
+{
+	int i, j, ret;
+
+	for (i = 0; i < 2; i++) {
+		struct cs35l43_protection *p = rango_amps[i]->protection;
+		struct cs35l43_probe_data *d = &t->data[index][i];
+
+		d->begin = ktime_get_boottime_ns();
+		for (j = 0; j < ARRAY_SIZE(d->xm); j++) {
+			ret = index == 1 ? cs35l43_trial_valid(end) : cs35l43_stream_valid(end);
+			if (ret)
+				return ret;
+			ret = regmap_read_bypassed(p->dsp.regmap, 0x028032a0 + 4 * j, &d->xm[j]);
+			if (ret || d->xm[j] > 0xffffff)
+				return ret ?: -EPROTO;
+		}
+		d->end = ktime_get_boottime_ns();
+	}
+	return index == 1 ? cs35l43_trial_valid(end) : cs35l43_stream_valid(end);
+}
+
+/* Never publish AMP_EN to the control cache, even on a failed transfer.
+ * The off writes are unconditional, independent of epoch, time and IRQ.
+ */
+static int cs35l43_probe_b(struct cs35l43_trial *t)
+{
+	const struct reg_sequence on = { CS35L43_BLOCK_ENABLES, 0x3721 };
+	const struct reg_sequence off = { CS35L43_BLOCK_ENABLES, 0x3720 };
+	u64 stop;
+	int i, ret, err;
+
+	for (i = 0; i < 2; i++) {
+		struct cs35l43_private *a = rango_amps[i];
+
+		ret = cs35l43_trial_valid(t->end) ?:
+		      prot_expect(a->regmap, CS35L43_AMP_GAIN, CS35L43_AMP_GAIN_PCM_MASK,
+				  1 << CS35L43_AMP_GAIN_PCM_SHIFT) ?:
+		      prot_expect(a->regmap, CS35L43_AMP_CTRL, CS35L43_AMP_VOL_PCM_MASK, 0);
+		if (ret)
+			return ret;
+	}
+
+	t->attempt = ktime_get_boottime_ns();
+	if (t->attempt >= t->end)
+		return -ETIMEDOUT;
+	stop = t->attempt + 10 * NSEC_PER_MSEC;
+	/* Leave 1.5 ms for both unconditional clears and both readbacks. */
+	t->end = t->attempt + 4500000;
+	for (i = 0; i < 2; i++) {
+		ret = cs35l43_trial_valid(t->end);
+		if (ret)
+			break;
+		rango_write_end = t->end;
+		WRITE_ONCE(rango_writer, current);
+		ret = regmap_multi_reg_write_bypassed(rango_amps[i]->regmap, &on, 1);
+		WRITE_ONCE(rango_writer, NULL);
+		if (ret)
+			break;
+		t->enabled[i] = true;
+		/* Do not start R late after a delayed left sample. */
+		if (i)
+			t->end = stop - 1500000;
+		ret = cs35l43_pair_sample(t, i ? "amp-both" : "amp-left");
+		if (ret)
+			break;
+	}
+	if (!ret)
+		ret = cs35l43_probe_data(t, 1, t->end);
+	for (i = 0; i < 2; i++) {
+		err = regmap_multi_reg_write_bypassed(rango_amps[i]->regmap, &off, 1);
+		ret = ret ?: err;
+	}
+	for (i = 0; i < 2; i++) {
+		err = prot_expect(rango_amps[i]->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x3720);
+		ret = ret ?: err;
+	}
+	t->cleared = ktime_get_boottime_ns();
+	return ret ?: cs35l43_trial_valid(stop);
 }
 
 static int cs35l43_stage_a(struct cs35l43_trial *t)
@@ -1730,7 +1823,11 @@ static int cs35l43_guarded_trial(struct cs35l43_private *amp, struct cs35l43_tri
 			break;
 	}
 	if (!ret)
+		ret = cs35l43_probe_data(t, 0, U64_MAX);
+	if (!ret)
 		ret = cs35l43_stage_a(t);
+	if (!ret)
+		ret = cs35l43_probe_b(t);
 	if (!ret)
 		ret = cs35l43_trial_pause(t);
 	ret = cs35l43_pair_off(amp, ret);
@@ -1742,7 +1839,7 @@ static int cs35l43_guarded_trial(struct cs35l43_private *amp, struct cs35l43_tri
 
 			ret = ret ?: err;
 		}
-		ret = ret ?: cs35l43_stream_valid(U64_MAX);
+		ret = ret ?: cs35l43_probe_data(t, 2, U64_MAX);
 	}
 	mutex_unlock(&card->dapm_mutex);
 	up_read(&card->snd_card->controls_rwsem);
@@ -1819,6 +1916,19 @@ report:
 			prot_print_window(a->protection, s->phase, &s->window);
 			dev_info(a->dev, "zero %s STS2=%08x EN=%06x\n",
 				 s->phase, s->sts, s->en);
+		}
+	}
+	if (!ret) {
+		dev_info(rango_amps[0]->dev, "zero B attempt=%llu cleared=%llu\n",
+			 t.attempt, t.cleared);
+		for (i = 0; i < ARRAY_SIZE(t.data); i++) {
+			for (j = 0; j < 2; j++) {
+				struct cs35l43_probe_data *d = &t.data[i][j];
+
+				dev_info(rango_amps[j]->dev,
+					 "zero B sample=%d ns=%llu-%llu V=%06x I=%06x IN=%06x\n",
+					 i, d->begin, d->end, d->xm[0], d->xm[1], d->xm[2]);
+			}
 		}
 	}
 	for (i = 0; i < ARRAY_SIZE(t.pause); i++) {

@@ -1133,14 +1133,19 @@ fail:
 }
 
 /* GLOBAL is allowed only inside the paired zero-stream observation. */
-static int prot_levels(struct cs35l43_private *amp)
+static int prot_blocks(struct cs35l43_private *amp, bool enabled)
 {
 	return prot_peak_check(amp) ?:
 	       prot_expect(amp->regmap, CS35L43_REFCLK_INPUT, U32_MAX, CS35L43_TDM0_REF) ?:
 	       prot_expect(amp->regmap, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ?:
 	       prot_expect(amp->regmap, CS35L43_IRQ1_EINT_3, 0x400c1, 0) ?:
 	       prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, amp->amp_powered) ?:
-	       prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x3720);
+	       prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x3720 | enabled);
+}
+
+static int prot_levels(struct cs35l43_private *amp)
+{
+	return prot_blocks(amp, false);
 }
 
 static int prot_power(struct cs35l43_private *amp)
