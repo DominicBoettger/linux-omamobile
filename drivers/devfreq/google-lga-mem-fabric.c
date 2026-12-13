@@ -323,19 +323,11 @@ static int lga_mem_fabric_target(struct device *dev, unsigned long *freq,
 	return 0;
 }
 
-static int lga_mem_fabric_qos_min_notify(struct notifier_block *nb,
-					 unsigned long val, void *v)
+static void lga_mem_fabric_apply_min(struct lga_mem_fabric *fab, s32 qos_khz)
 {
-	struct lga_mem_fabric *fab =
-		container_of(nb, struct lga_mem_fabric, nb_min);
 	struct dev_pm_opp *opp;
 	unsigned long freq_hz;
-	s32 qos_khz;
 	u32 level;
-
-	qos_khz = dev_pm_qos_read_value(fab->dev, DEV_PM_QOS_MIN_FREQUENCY);
-	if (qos_khz < 0)
-		return NOTIFY_OK;
 
 	freq_hz = clamp_t(unsigned long, (unsigned long)qos_khz * 1000UL,
 			  fab->min_rate, fab->max_rate);
@@ -348,22 +340,26 @@ static int lga_mem_fabric_qos_min_notify(struct notifier_block *nb,
 	}
 
 	lga_mem_fabric_send_mipm(fab, fab->min_cmd, level);
-	return NOTIFY_OK;
 }
 
-static int lga_mem_fabric_qos_max_notify(struct notifier_block *nb,
+static int lga_mem_fabric_qos_min_notify(struct notifier_block *nb,
 					 unsigned long val, void *v)
 {
 	struct lga_mem_fabric *fab =
-		container_of(nb, struct lga_mem_fabric, nb_max);
+		container_of(nb, struct lga_mem_fabric, nb_min);
+	s32 qos_khz;
+
+	qos_khz = dev_pm_qos_read_value(fab->dev, DEV_PM_QOS_MIN_FREQUENCY);
+	if (qos_khz >= 0)
+		lga_mem_fabric_apply_min(fab, qos_khz);
+	return NOTIFY_OK;
+}
+
+static void lga_mem_fabric_apply_max(struct lga_mem_fabric *fab, s32 qos_khz)
+{
 	struct dev_pm_opp *opp;
 	unsigned long freq_hz;
-	s32 qos_khz;
 	u32 level;
-
-	qos_khz = dev_pm_qos_read_value(fab->dev, DEV_PM_QOS_MAX_FREQUENCY);
-	if (qos_khz < 0)
-		return NOTIFY_OK;
 
 	if (qos_khz == PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE)
 		freq_hz = fab->max_rate;
@@ -380,7 +376,37 @@ static int lga_mem_fabric_qos_max_notify(struct notifier_block *nb,
 	}
 
 	lga_mem_fabric_send_mipm(fab, fab->max_cmd, level);
+}
+
+static int lga_mem_fabric_qos_max_notify(struct notifier_block *nb,
+					 unsigned long val, void *v)
+{
+	struct lga_mem_fabric *fab =
+		container_of(nb, struct lga_mem_fabric, nb_max);
+	s32 qos_khz;
+
+	qos_khz = dev_pm_qos_read_value(fab->dev, DEV_PM_QOS_MAX_FREQUENCY);
+	if (qos_khz >= 0)
+		lga_mem_fabric_apply_max(fab, qos_khz);
 	return NOTIFY_OK;
+}
+
+/*
+ * Consumers may add frequency requests before this driver probes (the
+ * display can be enabled earlier at boot). The notifiers only see later
+ * changes, so forward any constraint that is already in place once.
+ */
+static void lga_mem_fabric_apply_existing(struct lga_mem_fabric *fab)
+{
+	s32 qos_khz;
+
+	qos_khz = dev_pm_qos_read_value(fab->dev, DEV_PM_QOS_MIN_FREQUENCY);
+	if (qos_khz > 0 && qos_khz != PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE)
+		lga_mem_fabric_apply_min(fab, qos_khz);
+
+	qos_khz = dev_pm_qos_read_value(fab->dev, DEV_PM_QOS_MAX_FREQUENCY);
+	if (qos_khz >= 0 && qos_khz != PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE)
+		lga_mem_fabric_apply_max(fab, qos_khz);
 }
 
 static void lga_mem_fabric_free_client(void *data)
@@ -522,6 +548,8 @@ static int lga_mem_fabric_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, lga_mem_fabric_remove_max_nb, fab);
 	if (ret)
 		return ret;
+
+	lga_mem_fabric_apply_existing(fab);
 
 	if (lga_mem_fabric_get_cur_freq(dev, &init_freq))
 		init_freq = fab->min_rate;
