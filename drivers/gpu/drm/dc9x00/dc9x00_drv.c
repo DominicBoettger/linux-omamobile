@@ -30,20 +30,24 @@
 #include <drm/drm_vblank.h>
 #include <linux/dma-fence.h>
 #include <linux/atomic.h>
+#include <linux/clk.h>
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
+#include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/math64.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
-#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/timer.h>
+#include <linux/units.h>
 #include <linux/workqueue.h>
 
 #include "dc9x00_internal.h"
@@ -69,6 +73,13 @@ struct dc9x00_refresh_counts {
 	u64 live_to_120;
 	u64 full_to_60;
 	u64 full_to_120;
+};
+
+/* Read bandwidth in decimal MB/s. */
+struct dc9x00_bw {
+	u32 avg;
+	u32 peak;
+	u32 rt;
 };
 
 struct dc9x00_pipe {
@@ -100,6 +111,9 @@ struct dc9x00_pipe {
 	atomic64_t watchdog_fires;
 	atomic64_t watchdog_latched_starts;
 	atomic64_t failed_flip_events;
+	/* Requirements of the current mode, valid while active. */
+	struct dc9x00_bw bw;
+	unsigned long core_min_hz;
 	bool active;
 	bool frame_pending;
 	bool underrun_enabled;
@@ -153,13 +167,6 @@ static const struct dc9x00_variant dc9x00_variants[] = {
 	},
 };
 
-enum {
-	DC9X00_QOS_FABHBW = 0,
-	DC9X00_QOS_MEMSS,
-	DC9X00_QOS_GMC,
-	DC9X00_QOS_NUM_DEVS,
-};
-
 struct dc9x00_drm {
 	struct drm_device drm;
 	struct device *dev;
@@ -175,85 +182,103 @@ struct dc9x00_drm {
 	/* Serializes pipeline enable/disable and HW reset across pipes */
 	struct mutex hw_lock;
 	struct work_struct recovery_work;
-	/* Serializes display-active memory fabric PM QoS floor votes */
-	struct mutex qos_lock;
-	struct device *qos_devs[DC9X00_QOS_NUM_DEVS];
-	struct dev_pm_qos_request qos_reqs[DC9X00_QOS_NUM_DEVS];
+	/* Bandwidth and core clock votes, protected by hw_lock */
+	struct icc_path *icc_read;
+	struct icc_path *icc_read_rt;
+	struct clk *core_clk;
+	struct dc9x00_bw bw_voted;
 	/* Protects BE_INTR_ENABLE, POST_PROCESS_OUT, CLK_ISO, and pipe flags */
 	spinlock_t intr_lock;
 	u32 active_mask;
 };
 
-static const struct {
-	const char *dev_name;
-	s32 active_min_khz;
-} dc9x00_fabric_qos_cfg[DC9X00_QOS_NUM_DEVS] = {
-	[DC9X00_QOS_FABHBW] = { .dev_name = "fabhbw-freq", .active_min_khz = 480000 },
-	[DC9X00_QOS_MEMSS] = { .dev_name = "memss-freq", .active_min_khz = 466000 },
-	[DC9X00_QOS_GMC] = { .dev_name = "gmc-freq", .active_min_khz = 1536000 },
-};
-
-static void dc9x00_update_fabric_qos(struct dc9x00_drm *priv)
+/*
+ * Without per-plane bandwidth hints an output needs its frame at 120 Hz in
+ * 32 bits per pixel, plus margins for the peak and the real-time share.
+ * The core clock must cover the pixel rate at 60 Hz with 15% headroom
+ * and the peak read bandwidth.
+ */
+static void dc9x00_pipe_requirements(struct dc9x00_pipe *pipe,
+				     const struct drm_display_mode *mode)
 {
-	bool active;
-	unsigned int i;
+	const struct dc9x00_variant *v = pipe->priv->variant;
+	u64 pixels = (u64)mode->hdisplay * mode->vdisplay;
+	u32 frame, margin;
 
-	mutex_lock(&priv->qos_lock);
-	active = READ_ONCE(priv->active_mask) != 0;
+	frame = DIV_ROUND_UP_ULL(pixels * 120 * 4, 1000000);
+	margin = frame * 110 / 100;
 
-	for (i = 0; i < DC9X00_QOS_NUM_DEVS; i++) {
-		s32 target_khz = active ? dc9x00_fabric_qos_cfg[i].active_min_khz :
-					  PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE;
-		struct device *qdev = priv->qos_devs[i];
-		int ret;
-
-		if (!qdev) {
-			if (!active)
-				continue;
-			qdev = bus_find_device_by_name(&platform_bus_type, NULL,
-						       dc9x00_fabric_qos_cfg[i].dev_name);
-			if (!qdev)
-				continue;
-			ret = dev_pm_qos_add_request(qdev, &priv->qos_reqs[i],
-						     DEV_PM_QOS_MIN_FREQUENCY,
-						     target_khz);
-			if (ret < 0) {
-				dev_warn(priv->dev, "failed PM QoS add on %s: %d\n",
-					 dc9x00_fabric_qos_cfg[i].dev_name, ret);
-				put_device(qdev);
-				continue;
-			}
-			priv->qos_devs[i] = qdev;
-			continue;
-		}
-
-		if (dev_pm_qos_request_active(&priv->qos_reqs[i])) {
-			ret = dev_pm_qos_update_request(&priv->qos_reqs[i], target_khz);
-			if (ret < 0)
-				dev_warn_ratelimited(priv->dev,
-						     "failed PM QoS update on %s: %d\n",
-						     dc9x00_fabric_qos_cfg[i].dev_name,
-						     ret);
-		}
-	}
-	mutex_unlock(&priv->qos_lock);
+	pipe->bw.avg = frame;
+	pipe->bw.peak = margin * (100 + v->bw_peak_pct) / 100;
+	pipe->bw.rt = max_t(u32, v->bw_rt_min_mbps,
+			    margin * (100 + v->bw_rt_pct) / 100);
+	pipe->core_min_hz = max_t(u64, div_u64(pixels * 60 * 115, 100),
+				  (u64)(100 * pipe->bw.peak / 2240) * HZ_PER_MHZ);
 }
 
-static void dc9x00_release_fabric_qos(void *data)
+static int dc9x00_vote_bw(struct dc9x00_drm *priv, const struct dc9x00_bw *bw)
 {
-	struct dc9x00_drm *priv = data;
-	unsigned int i;
+	int ret;
 
-	mutex_lock(&priv->qos_lock);
-	for (i = 0; i < DC9X00_QOS_NUM_DEVS; i++) {
-		if (dev_pm_qos_request_active(&priv->qos_reqs[i]))
-			dev_pm_qos_remove_request(&priv->qos_reqs[i]);
-		if (priv->qos_devs[i]) {
-			put_device(priv->qos_devs[i]);
-			priv->qos_devs[i] = NULL;
-		}
+	if (bw->avg != priv->bw_voted.avg || bw->peak != priv->bw_voted.peak) {
+		ret = icc_set_bw(priv->icc_read, MBps_to_icc(bw->avg),
+				 MBps_to_icc(bw->peak));
+		if (ret)
+			return ret;
+		priv->bw_voted.avg = bw->avg;
+		priv->bw_voted.peak = bw->peak;
 	}
-	mutex_unlock(&priv->qos_lock);
+
+	if (bw->rt != priv->bw_voted.rt) {
+		ret = icc_set_bw(priv->icc_read_rt, 0, MBps_to_icc(bw->rt));
+		if (ret)
+			return ret;
+		priv->bw_voted.rt = bw->rt;
+	}
+
+	return 0;
+}
+
+/*
+ * Vote the summed bandwidth and the highest core clock of the active
+ * outputs. Every share that grows is raised first; shares only shrink
+ * once all raises have succeeded.
+ */
+static void dc9x00_update_votes(struct dc9x00_drm *priv)
+{
+	struct dc9x00_bw want = { }, step;
+	unsigned long core_hz = 0;
+	unsigned int i;
+	int ret;
+
+	lockdep_assert_held(&priv->hw_lock);
+	if (!priv->variant)
+		return;
+
+	for (i = 0; i < priv->num_pipes; i++) {
+		const struct dc9x00_pipe *pipe = &priv->pipes[i];
+
+		if (!READ_ONCE(pipe->active))
+			continue;
+		want.avg += pipe->bw.avg;
+		want.peak += pipe->bw.peak;
+		want.rt += pipe->bw.rt;
+		core_hz = max(core_hz, pipe->core_min_hz);
+	}
+
+	step.avg = max(want.avg, priv->bw_voted.avg);
+	step.peak = max(want.peak, priv->bw_voted.peak);
+	step.rt = max(want.rt, priv->bw_voted.rt);
+
+	ret = dc9x00_vote_bw(priv, &step);
+	if (!ret)
+		ret = dc9x00_vote_bw(priv, &want);
+	if (ret)
+		dev_warn_ratelimited(priv->dev, "bandwidth vote failed: %d\n", ret);
+
+	ret = clk_set_rate(priv->core_clk, core_hz);
+	if (ret)
+		dev_warn_ratelimited(priv->dev, "core clock vote failed: %d\n", ret);
 }
 
 static inline struct dc9x00_drm *to_dc9x00(struct drm_device *drm)
@@ -920,10 +945,13 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 		 FIELD_PREP(DC9X00_URGENT_VALUE_MASK, 3);
 	writel(urgent, priv->base + DC9X00_SH_OUTPUT_URGENT_VALUE(id));
 
+	if (priv->variant)
+		dc9x00_pipe_requirements(pipe, mode);
 	WRITE_ONCE(pipe->active, true);
 	WRITE_ONCE(priv->active_mask, priv->active_mask | BIT(id));
 
-	dc9x00_update_fabric_qos(priv);
+	/* Votes must hold before the output starts fetching. */
+	dc9x00_update_votes(priv);
 
 	/* The command engine keeps TE interrupts on while this pipe is active. */
 	drm_crtc_vblank_on_config(crtc, &vblank_config);
@@ -1003,7 +1031,7 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 		dc9x00_put_scanout_buffers(pipe);
 	pm_runtime_put_sync(priv->dev);
 
-	dc9x00_update_fabric_qos(priv);
+	dc9x00_update_votes(priv);
 
 	/* An active-to-active modeset presents its event on the new frame. */
 	if (!cstate->active)
@@ -1703,6 +1731,29 @@ static int dc9x00_identify(struct dc9x00_drm *priv)
 	return 0;
 }
 
+static int dc9x00_get_votes(struct dc9x00_drm *priv)
+{
+	struct device *dev = priv->dev;
+
+	priv->icc_read = devm_of_icc_get(dev, "read");
+	if (IS_ERR(priv->icc_read))
+		return dev_err_probe(dev, PTR_ERR(priv->icc_read),
+				     "failed to get read interconnect\n");
+	priv->icc_read_rt = devm_of_icc_get(dev, "read-rt");
+	if (IS_ERR(priv->icc_read_rt))
+		return dev_err_probe(dev, PTR_ERR(priv->icc_read_rt),
+				     "failed to get real-time read interconnect\n");
+	/* A missing path would silently drop the votes. */
+	if (!priv->icc_read || !priv->icc_read_rt)
+		return dev_err_probe(dev, -ENODEV, "missing interconnects\n");
+
+	priv->core_clk = devm_clk_get(dev, "core");
+	if (IS_ERR(priv->core_clk))
+		return dev_err_probe(dev, PTR_ERR(priv->core_clk),
+				     "failed to get core clock\n");
+	return 0;
+}
+
 static int dc9x00_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1743,11 +1794,7 @@ static int dc9x00_probe(struct platform_device *pdev)
 	priv->dev = dev;
 	INIT_WORK(&priv->recovery_work, dc9x00_recover_outputs);
 	mutex_init(&priv->hw_lock);
-	mutex_init(&priv->qos_lock);
 	spin_lock_init(&priv->intr_lock);
-	ret = devm_add_action_or_reset(dev, dc9x00_release_fabric_qos, priv);
-	if (ret)
-		return ret;
 	priv->pipes[0].bridge = bridge0;
 	priv->num_pipes = 1;
 	if (bridge1) {
@@ -1782,6 +1829,10 @@ static int dc9x00_probe(struct platform_device *pdev)
 	pm_runtime_enable(dev);
 
 	ret = dc9x00_identify(priv);
+	if (ret)
+		goto err_pm;
+
+	ret = dc9x00_get_votes(priv);
 	if (ret)
 		goto err_pm;
 
