@@ -1009,9 +1009,12 @@ static int lga_aoc_playback_teardown(struct lga_aoc_stream *st)
  */
 static int lga_aoc_capture_teardown(struct lga_aoc_stream *st)
 {
-	int ret;
 	struct lga_aoc_audio *audio = st->audio;
+	u64 begin = ktime_get_boottime_ns();
+	int ret;
 
+	if ((st->active_in_aoc || st->powered_mics) && begin >= st->zero_deadline)
+		duplex_error(st, -ETIMEDOUT);
 	if (atomic_read(&st->failed))
 		duplex_error(st, -EIO);
 	if (st->active_in_aoc) {
@@ -1037,8 +1040,8 @@ static int lga_aoc_capture_teardown(struct lga_aoc_stream *st)
 
 		if (now >= st->zero_deadline + 500 * NSEC_PER_MSEC)
 			duplex_error(st, -ETIMEDOUT);
-		dev_info(audio->dev, "duplex stop at=%llu limit=%llu pending=%u mics=%u rc=%d\n",
-			 now, st->zero_deadline + 500 * NSEC_PER_MSEC,
+		dev_info(audio->dev, "duplex stop begin=%llu at=%llu limit=%llu pending=%u mics=%u rc=%d\n",
+			 begin, now, st->zero_deadline + 500 * NSEC_PER_MSEC,
 			 st->active_in_aoc, st->powered_mics, st->stop_error);
 	}
 	st->configured = false;
@@ -1052,11 +1055,12 @@ static void duplex_expire(struct work_struct *work)
 {
 	struct lga_aoc_stream *st = container_of(to_delayed_work(work),
 						 struct lga_aoc_stream, expire);
-
 	bool xrun;
 
-	atomic_set(&st->failed, 1);
 	scoped_guard(mutex, &st->cap_lock) {
+		if (!st->active_in_aoc && !st->powered_mics)
+			return;
+		atomic_set(&st->failed, 1);
 		xrun = atomic_xchg(&st->running, 0);
 		duplex_error(st, -ETIMEDOUT);
 		lga_aoc_capture_teardown(st);
