@@ -666,6 +666,15 @@ static int lga_aoc_parse_ep_index(const char *svc_name)
 	return -EINVAL;
 }
 
+/* Floor to whole ticks, including on K2 (HZ=250). */
+static unsigned long duplex_start_wait(u64 now, u64 end)
+{
+	if (now >= end)
+		return 0;
+	return min_t(unsigned long, msecs_to_jiffies(LGA_AOC_AUDIO_CMD_TIMEOUT_MS),
+		     nsecs_to_jiffies64(end - now));
+}
+
 static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 			     u16 cmd_id, void *cmd_buf, size_t cmd_len,
 			     void *rsp_buf, size_t rsp_len)
@@ -677,7 +686,13 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 	unsigned long deadline;
 	ssize_t ret;
 	int i;
-	u8 seq;
+	u8 seq = 0;
+	u64 begin = 0;
+	ssize_t tx = 0, rx = 0;
+	int response_id = -1, response_seq = -1, response_len = -1, status = 0;
+	int mic = -1;
+	unsigned long wait;
+	bool start = is_input && cmd_id == LGA_AOC_CMD_IN_AP_START;
 	bool off = !is_input && cmd_id == LGA_AOC_CMD_OUT_SOURCE &&
 		   cmd_len == sizeof(struct lga_aoc_cmd_out_source) &&
 		   !((struct lga_aoc_cmd_out_source *)cmd_buf)->on;
@@ -690,25 +705,36 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 			 (cmd_id == LGA_AOC_CMD_OUT_SINK2 &&
 			  ((struct lga_aoc_cmd_out_sink2 *)cmd_buf)->mode == LGA_AOC_SINK_MODE_IDLE)));
 
+	if (is_input) {
+		begin = ktime_get_boottime_ns();
+		if ((cmd_id == LGA_AOC_CMD_IN_MIC_PWR_OFF ||
+		     cmd_id == LGA_AOC_CMD_IN_MIC_PWR_ON) &&
+		    cmd_len == sizeof(struct lga_aoc_cmd_in_mic_pwr))
+			mic = ((struct lga_aoc_cmd_in_mic_pwr *)cmd_buf)->mic_index;
+	}
+
+	ret = -ENODEV;
 	if (!lga_aoc_is_online(audio->aoc_dev))
-		return -ENODEV;
+		goto report;
 
 	if (is_input) {
 		if (!audio->have_in_ctrl)
-			return -ENODEV;
+			goto report;
 		ctrl = &audio->in_ctrl;
 		lock = &audio->in_cmd_lock;
 		rx_buf = audio->in_rsp_buf;
 	} else {
 		if (!audio->have_out_ctrl)
-			return -ENODEV;
+			goto report;
 		ctrl = &audio->out_ctrl;
 		lock = &audio->out_cmd_lock;
 		rx_buf = audio->out_rsp_buf;
 	}
 
-	if (cmd_len < sizeof(*hdr) || cmd_len > ctrl->down_size)
-		return -EINVAL;
+	if (cmd_len < sizeof(*hdr) || cmd_len > ctrl->down_size) {
+		ret = -EINVAL;
+		goto report;
+	}
 
 	mutex_lock(lock);
 	if (is_input && cmd_id != LGA_AOC_CMD_IN_AP_STOP &&
@@ -754,6 +780,7 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 	ret = lga_aoc_ipc_write_timeout(audio->aoc_dev, ctrl->index,
 					cmd_buf, cmd_len,
 					msecs_to_jiffies(is_input ? 20 : LGA_AOC_AUDIO_TX_TIMEOUT_MS));
+	tx = ret;
 	if (ret < 0) {
 		dev_warn(audio->dev, "cmd tx [%s] id=%u failed: %zd\n",
 			 ctrl->name, cmd_id, ret);
@@ -765,7 +792,13 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		ret = -EPROTO;
 		goto out_unlock;
 	}
-	deadline = jiffies + msecs_to_jiffies(is_input ? 50 : LGA_AOC_AUDIO_CMD_TIMEOUT_MS);
+	/* Stock AP input setup can take longer than one shutdown RPC.
+	 * Never borrow from the cleanup reserve or extend the capture epoch.
+	 */
+	wait = msecs_to_jiffies(is_input && !start ? 50 : LGA_AOC_AUDIO_CMD_TIMEOUT_MS);
+	if (start)
+		wait = duplex_start_wait(ktime_get_boottime_ns(), audio->cap.zero_deadline);
+	deadline = jiffies + wait;
 	for (;;) {
 		struct lga_aoc_audio_hdr *rhdr;
 		long rem = deadline - jiffies;
@@ -782,6 +815,7 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		ret = lga_aoc_ipc_read_timeout(audio->aoc_dev, ctrl->index,
 					       rx_buf, LGA_AOC_AUDIO_RSP_MAX,
 					       rem);
+		rx = ret;
 		if (ret < 0) {
 			if (off || ret != -EINTR)
 				dev_warn(audio->dev,
@@ -824,6 +858,12 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		 */
 		rhdr = (struct lga_aoc_audio_hdr *)rx_buf;
 		rx_id = le16_to_cpu(rhdr->id);
+		if (is_input) {
+			response_id = rx_id;
+			response_seq = rhdr->cntr;
+			response_len = le16_to_cpu(rhdr->len);
+			status = (s16)le16_to_cpu(rhdr->reply);
+		}
 		if (strict && (rx_id != cmd_id || rhdr->cntr != seq ||
 			       le16_to_cpu(rhdr->len) != ret || ret != cmd_len)) {
 			ret = -EPROTO;
@@ -869,6 +909,17 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 
 out_unlock:
 	mutex_unlock(lock);
+report:
+	if (is_input) {
+		u64 end = ktime_get_boottime_ns();
+
+		if (start && !ret && end >= audio->cap.zero_deadline)
+			ret = -ETIMEDOUT;
+		dev_info(audio->dev,
+			 "duplex ipc id=%u mic=%d seq=%u tx=%zd rx=%zd id_rx=%d seq_rx=%d hdr=%d reply=%d begin=%llu end=%llu rc=%zd\n",
+			 cmd_id, mic, seq, tx, rx, response_id, response_seq, response_len,
+			 status, begin, end, ret);
+	}
 	return ret;
 }
 
