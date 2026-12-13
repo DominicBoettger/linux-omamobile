@@ -2912,7 +2912,7 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 		goto err_queue;
 
 	/* Apply the Rango component defaults before the first firmware load. */
-	ret = prot_peak_init(cs35l43) ?:
+	ret = prot_cold_peak(cs35l43) ?:
 	      regmap_update_bits(cs35l43->regmap, CS35L43_ASP_CONTROL3, 3, 3) ?:
 	      regmap_update_bits(cs35l43->regmap, CS35L43_NG_CONFIG, 0x3f00, 0x3f00);
 	if (ret)

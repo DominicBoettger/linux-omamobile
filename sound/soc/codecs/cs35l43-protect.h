@@ -548,6 +548,41 @@ static int prot_peak_init(struct cs35l43_private *amp)
 	return ret ?: prot_peak_check(amp);
 }
 
+/*
+ * M2 reset samples show GLOBAL=0 but BLOCK=0x3321. Establish the
+ * quiescent block image before touching peak current, with no attempt
+ * to recover a live output or to retry a lost write.
+ */
+static int prot_cold_peak(struct cs35l43_private *amp)
+{
+	struct regmap *map = amp->regmap;
+	const char *step = "initial GLOBAL";
+	int ret;
+
+	ret = prot_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0);
+	if (ret)
+		goto fail;
+	step = "BLOCK write";
+	ret = regmap_write(map, CS35L43_BLOCK_ENABLES, 0x20);
+	if (ret)
+		goto fail;
+	step = "BLOCK readback";
+	ret = prot_expect(map, CS35L43_BLOCK_ENABLES, U32_MAX, 0x20);
+	if (ret)
+		goto fail;
+	step = "GLOBAL recheck";
+	ret = prot_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0);
+	if (ret)
+		goto fail;
+	step = "peak init";
+	ret = prot_peak_init(amp);
+	if (!ret)
+		return 0;
+fail:
+	dev_err(amp->dev, "cold setup %s failed: %d\n", step, ret);
+	return ret;
+}
+
 /* Keep the stock writes. Only bits 29:0 of IRQ bank 2 have sources. */
 static int prot_set_mask(struct regmap *map, u32 reg, u32 value)
 {
@@ -1232,7 +1267,6 @@ static int prot_init(struct cs35l43_private *amp)
 	p->spi = spi;
 	INIT_DELAYED_WORK(&p->monitor, prot_monitor);
 	if (prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ||
-	    regmap_write(amp->regmap, CS35L43_BLOCK_ENABLES, 0x20) ||
 	    prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x20) ||
 	    prot_expect(amp->regmap, CS35L43_DSP1_WDT_CONTROL, BIT(0), 0) ||
 	    prot_expect(amp->regmap, CS35L43_DSP1_CCM_CORE_CONTROL, BIT(0), 0) ||
