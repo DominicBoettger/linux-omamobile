@@ -1571,11 +1571,33 @@ static bool cs35l43_trial_clean(void)
 
 static int cs35l43_trial_finish(int ret)
 {
+	int i;
+
 	guard(mutex)(&rango_irq_lock);
 	ret = ret ?: atomic_read(&rango_irq_error);
-	if (!ret && cs35l43_trial_clean() && cs35l43_cutoff_armed())
+	if (ret || !cs35l43_trial_clean() || !cs35l43_cutoff_armed())
+		goto fail;
+
+	/*
+	 * The threaded IRQ may be late or absent. Sample the live latches
+	 * after both PAUSEs and final off checks, before releasing reset
+	 * protection. PLL unlock after intentional PDN is expected here.
+	 */
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		struct regmap *map = rango_amps[i]->regmap;
+
+		ret = prot_expect(map, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ?:
+		      prot_expect(map, CS35L43_IRQ1_EINT_3, 0x400c1, 0);
+		if (ret) {
+			cs35l43_irq_trip(ret);
+			return ret;
+		}
+	}
+	/* STOP can invalidate the generation while the bus sleeps. */
+	if (cs35l43_trial_clean() && cs35l43_cutoff_armed())
 		return cs35l43_cutoff_disarm();
 
+fail:
 	cs35l43_cutoff_fire("unverified trial");
 	return ret ?: -ECANCELED;
 }
