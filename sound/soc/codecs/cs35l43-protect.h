@@ -56,7 +56,7 @@ struct cs35l43_protection {
 	struct cs_dsp dsp;
 	struct spi_device *spi;
 	struct delayed_work monitor;
-	u64 zero_deadline;
+	u64 zero_deadline, epoch;
 	bool pup_pending, pause_attempted;
 	int off_error;
 	u32 play_state;
@@ -831,12 +831,7 @@ static int prot_audio_sample(struct cs35l43_protection *p)
 	u32 state;
 	int ret;
 
-	if (!p->active_count) {
-		ret = prot_window_read(p, &p->trace.active);
-		state = p->trace.active.state;
-	} else {
-		ret = regmap_read_bypassed(p->dsp.regmap, 0x280105c, &state);
-	}
+	ret = regmap_read_bypassed(p->dsp.regmap, 0x280105c, &state);
 	if (ret) {
 		p->active_rc = ret;
 		return ret;
@@ -978,6 +973,8 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		if (ret)
 			goto fail;
 		/* Even a failed PLAY may have reached the device. */
+		if (atomic64_read(&zero_generation) != p->epoch)
+			return -ECANCELED;
 		p->zero_deadline = ktime_get_boottime_ns() + 5ULL * NSEC_PER_SEC;
 		p->play_attempted = true;
 		p->pause_attempted = false;
@@ -1055,6 +1052,8 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		ret = t->rc;
 		if (ret)
 			goto fail;
+		if (atomic64_read(&zero_generation) != p->epoch)
+			return -ECANCELED;
 		phase = "media delta";
 		t->delta = ktime_get_boottime_ns();
 		ret = prot_coeff(&p->dsp, p->delta, true, PROT_WRITE);
@@ -1067,9 +1066,6 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 	}
 	phase = "post-delta waiting";
 	ret = prot_live(p) ?: prot_window_read(p, &t->active);
-	p->active_count = 1;
-	p->active_state[0] = t->active.state;
-	p->active_last = t->active.state;
 	if (!ret && (t->active.state != 1 || t->active.last != 1))
 		ret = -EPROTO;
 	if (ret)

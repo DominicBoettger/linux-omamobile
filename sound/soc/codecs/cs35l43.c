@@ -57,7 +57,7 @@ static const char * const cs35l43_supplies[] = {
 
 static int cs35l43_exit_hibernate(struct cs35l43_private *cs35l43);
 static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43);
-static int cs35l43_log_status(struct cs35l43_private *cs35l43);
+static atomic64_t zero_generation = ATOMIC64_INIT(1);
 
 /* The first protected build deliberately retains the daily ceiling. */
 #define CS35L43_CAP_GAIN	6
@@ -1011,32 +1011,6 @@ static const struct reg_sequence cs35l43_pdn_patch[] = {
 	{0x00000040, 0x00000033},
 };
 
-static int cs35l43_log_status(struct cs35l43_private *amp)
-{
-	struct regmap *map = amp->protection->dsp.regmap;
-	u32 pm, audio, input, gain, ctrl, irq;
-
-	if (regmap_read(map, 0x2800370, &pm) ||
-	    regmap_read(map, 0x280105c, &audio))
-		return prot_error(amp->protection, -EIO);
-	amp->protection->status_state = audio;
-	amp->protection->status_sampled = true;
-	if (audio != 2 || regmap_read(map, CS35L43_DACPCM1_INPUT, &input) ||
-	    regmap_read(map, CS35L43_AMP_GAIN, &gain) ||
-	    regmap_read(map, CS35L43_AMP_CTRL, &ctrl) ||
-	    regmap_read(map, CS35L43_IRQ1_EINT_1, &irq) ||
-	    (irq & GENMASK(29, 18)) || prot_route(amp))
-		return prot_error(amp->protection, -EIO);
-
-	dev_info(amp->dev, "cs35l43_log_status\n");
-	dev_info(amp->dev, "PM_STATE: 0x%x\tAUDIO_STATE: 0x%x\n", pm, audio);
-	dev_info(amp->dev, "DACPCM1_INPUT: 0x%x\n", input);
-	dev_info(amp->dev, "AMP_GAIN: 0x%x\n", gain);
-	dev_info(amp->dev, "AMP_CTRL: 0x%x\n", ctrl);
-	dev_info(amp->dev, "IRQ1_EINT1: 0x%x\n", irq);
-	return 0;
-}
-
 static int cs35l43_enter_hibernate(struct cs35l43_private *cs35l43)
 {
 	if (cs35l43->hibernate_state != CS35L43_HIBERNATE_AWAKE)
@@ -1349,11 +1323,6 @@ static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 	return fault ?: ret;
 }
 
-static int cs35l43_output_check(struct cs35l43_private *amp)
-{
-	return prot_power(amp) ?: prot_route(amp) ?: prot_active(amp->protection);
-}
-
 static int cs35l43_tdm_check(struct cs35l43_private *amp, unsigned int side)
 {
 	/* DSP_A, normal polarity, 48 kHz, S32_LE. ASPRX1 feeds both DSP inputs. */
@@ -1377,51 +1346,88 @@ static int cs35l43_arm_fallback(void)
 	return -EOPNOTSUPP;
 }
 
-static int cs35l43_pair_sample(const char *phase, u64 end, bool *running)
-{
-	struct cs35l43_private *a;
-	struct prot_window w = {};
-	unsigned int sts;
-	int i, ret;
+struct cs35l43_observation {
+	struct prot_window window;
+	const char *phase;
+	u32 sts, en;
+};
 
-	if (running)
-		*running = true;
+struct cs35l43_trial {
+	struct cs35l43_observation samples[8][2];
+	bool locked[2], running[2];
+	unsigned int count;
+	u64 end;
+};
+
+static int cs35l43_trial_valid(u64 end)
+{
+	u64 epoch = atomic64_read(&zero_generation);
+	int i;
+
 	for (i = 0; i < 2; i++) {
-		a = rango_amps[i];
-		ret = prot_levels(a) ?: prot_route(a) ?: prot_live(a->protection) ?:
-		      regmap_read_bypassed(a->regmap, CS35L43_IRQ1_STS_2, &sts) ?:
-		      prot_window_read(a->protection, &w);
-		if (ret)
-			return ret;
-		prot_print_window(a->protection, phase, &w);
-		dev_info(a->dev, "zero %s STS2=%08x\n", phase, sts);
-		if (ktime_get_boottime_ns() >= end)
-			return -ETIMEDOUT;
-		if (w.last != 1 || (w.state != 1 && (!running || w.state != 2)))
-			return -EPROTO;
-		if (running && (w.state != 2 || (sts & 0x107) != 7))
-			*running = false;
+		struct cs35l43_private *a = rango_amps[i];
+
+		if (!a->clock_ready || !a->amp_requested ||
+		    a->protection->epoch != epoch)
+			return -ECANCELED;
 	}
-	return 0;
+	return ktime_get_boottime_ns() >= end ? -ETIMEDOUT : 0;
 }
 
-static int cs35l43_stage_a(void)
+static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
+{
+	struct cs35l43_observation *s;
+	struct cs35l43_private *a;
+	int i, ret;
+
+	if (t->count == ARRAY_SIZE(t->samples))
+		return -ETIMEDOUT;
+	s = t->samples[t->count++];
+	for (i = 0; i < 2; i++, s++) {
+		struct prot_window *w = &s->window;
+		bool lock;
+
+		a = rango_amps[i];
+		ret = cs35l43_trial_valid(t->end) ?: prot_levels(a) ?: prot_route(a) ?:
+		      prot_live(a->protection) ?:
+		      regmap_read_bypassed(a->regmap, CS35L43_IRQ1_STS_2, &s->sts) ?:
+		      regmap_read_bypassed(a->protection->dsp.regmap, 0x02801030, &s->en) ?:
+		      prot_window_read(a->protection, w);
+		if (ret)
+			return ret;
+		s->phase = phase;
+		if (s->en > 0xffffff || w->last != 1)
+			return -EPROTO;
+		if (!a->amp_powered) {
+			if (w->state != 1)
+				return -EPROTO;
+			continue;
+		}
+		lock = (s->sts & 0x107) == 7;
+		if (t->locked[i] && !lock)
+			return -ENOLINK;
+		if (w->state != 2 && (w->state != 1 || t->running[i]))
+			return -EPROTO;
+		t->locked[i] = lock;
+		t->running[i] = w->state == 2;
+	}
+	return cs35l43_trial_valid(t->end);
+}
+
+static int cs35l43_stage_a(struct cs35l43_trial *t)
 {
 	struct cs35l43_private *a;
-	bool running;
-	u64 end;
 	int i, ret;
 
 	ret = cs35l43_arm_fallback();
 	if (ret)
 		return ret;
-	end = ktime_get_boottime_ns() + 10 * NSEC_PER_MSEC;
+	t->end = ktime_get_boottime_ns() + 10 * NSEC_PER_MSEC;
+	for (i = 0; i < 2; i++)
+		t->end = min(t->end, rango_amps[i]->protection->zero_deadline);
+
 	for (i = 0; i < 2; i++) {
-		a = rango_amps[i];
-		end = min(end, a->protection->zero_deadline);
-	}
-	for (i = 0; i < 2; i++) {
-		ret = cs35l43_pair_sample("pre-pup", end, NULL);
+		ret = cs35l43_pair_sample(t, "pre-pup");
 		if (ret)
 			return ret;
 		a = rango_amps[i];
@@ -1430,37 +1436,36 @@ static int cs35l43_stage_a(void)
 		if (ret)
 			return ret;
 	}
-	ret = cs35l43_pair_sample("post-pup", end, NULL);
+	ret = cs35l43_pair_sample(t, "post-pup");
 	if (ret)
 		return ret;
 	for (i = 0; i < 2; i++) {
 		a = rango_amps[i];
-		if (ktime_get_boottime_ns() >= end)
-			return -ETIMEDOUT;
-		/* Track a possible GLOBAL write even if the transfer fails. */
+		ret = cs35l43_trial_valid(t->end);
+		if (ret)
+			return ret;
 		a->amp_powered = true;
 		ret = regmap_write(a->regmap, CS35L43_GLOBAL_ENABLES, 1);
 		if (ret)
 			return ret;
-		ret = cs35l43_pair_sample(i ? "global-both" : "global-left", end, &running);
+		ret = cs35l43_pair_sample(t, i ? "global-both" : "global-left");
 		if (ret)
 			return ret;
 	}
-	while (!running) {
-		if (ktime_get_boottime_ns() >= end)
-			return -ETIMEDOUT;
+	while (!t->running[0] || !t->running[1] || !t->locked[0] || !t->locked[1]) {
 		usleep_range(100, 150);
-		ret = cs35l43_pair_sample("global-check", end, &running);
+		ret = cs35l43_pair_sample(t, "global-check");
 		if (ret)
 			return ret;
 	}
-	return 0;
+	return cs35l43_pair_sample(t, "confirm");
 }
 
 static int cs35l43_amp_sync(struct cs35l43_private *amp)
 {
 	struct cs35l43_private *a;
-	int i, ret;
+	struct cs35l43_trial t = {};
+	int i, j, ret;
 
 	lockdep_assert_held(&rango_lock);
 	if (!amp->amp_requested || !amp->clock_ready)
@@ -1502,22 +1507,26 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 			if (ret)
 				goto fail;
 		}
-		ret = cs35l43_stage_a();
-		if (ret)
-			goto fail;
+		ret = cs35l43_stage_a(&t);
+	} else {
+		ret = -EALREADY;
 	}
-	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
-		a = rango_amps[i];
-		ret = cs35l43_log_status(a) ?: cs35l43_output_check(a);
-		if (ret)
-			goto fail;
-		dev_info(a->dev, "digital PLAY verified, GLOBAL=1 AMP=0\n");
-		mod_delayed_work(system_wq, &a->protection->monitor, msecs_to_jiffies(200));
-	}
-	return 0;
 fail:
-	dev_err(amp->dev, "digital check failed: %d\n", ret);
-	return cs35l43_pair_off(amp, ret);
+	/* No dwell. Disclose the observations only after paired shutdown. */
+	ret = cs35l43_pair_off(amp, ret);
+	for (i = 0; i < t.count; i++) {
+		for (j = 0; j < 2; j++) {
+			struct cs35l43_observation *s = &t.samples[i][j];
+
+			if (!s->phase)
+				continue;
+			a = rango_amps[j];
+			prot_print_window(a->protection, s->phase, &s->window);
+			dev_info(a->dev, "zero %s STS2=%08x EN=%06x\n",
+				 s->phase, s->sts, s->en);
+		}
+	}
+	return ret;
 }
 
 static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
@@ -1549,8 +1558,10 @@ int cs35l43_zero_tdm_clock(struct snd_soc_component *component, bool running)
 {
 	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
 
-	if (!running)
+	if (!running) {
+		atomic64_inc(&zero_generation);
 		cancel_delayed_work_sync(&cs35l43->clock_work);
+	}
 
 	guard(mutex)(&rango_lock);
 	if (!running) {
@@ -1561,6 +1572,7 @@ int cs35l43_zero_tdm_clock(struct snd_soc_component *component, bool running)
 	    !cs35l43->component || cs35l43->amp_powered || cs35l43->clock_ready)
 		return cs35l43_pair_off(cs35l43, -EBUSY);
 
+	cs35l43->protection->epoch = atomic64_read(&zero_generation);
 	/* Retain the media delay. No PLL lock claim with GLOBAL clear. */
 	if (!schedule_delayed_work(&cs35l43->clock_work, msecs_to_jiffies(3000)))
 		return cs35l43_pair_off(cs35l43, -EBUSY);
@@ -2162,125 +2174,79 @@ static int cs35l43_irq_gpio_config(struct cs35l43_private *cs35l43)
 	return irq_pol;
 }
 
-static int cs35l43_set_pdata(struct cs35l43_private *cs35l43)
+static int cs35l43_set_pdata(struct cs35l43_private *amp)
 {
-	if (cs35l43->pdata.bst_vctrl)
-		regmap_update_bits(cs35l43->regmap, CS35L43_VBST_CTL_1,
-				CS35L43_BST_CTL_MASK, cs35l43->pdata.bst_vctrl);
+	const struct cs35l43_platform_data *pd = &amp->pdata;
+	const struct {
+		u32 reg;
+		u32 mask;
+		u32 setting;
+	} fields[] = {
+		{ CS35L43_VBST_CTL_1, CS35L43_BST_CTL_MASK, pd->bst_vctrl },
+		{ CS35L43_VBST_CTL_2, CS35L43_BST_CTL_SEL_MASK,
+		  pd->classh_disable ? CS35L43_VALID_PDATA : 0 },
+		{ CS35L43_VBST_CTL_2, CS35L43_BST_CTL_LIM_EN_MASK,
+		  !pd->classh_disable && pd->bst_vctrl },
+		{ CS35L43_MIXER_NGATE_CH1_CFG, CS35L43_AUX_NGATE_CH1_EN_MASK,
+		  pd->dsp_ng_enable },
+		{ CS35L43_MIXER_NGATE_CH2_CFG, CS35L43_AUX_NGATE_CH2_EN_MASK,
+		  pd->dsp_ng_enable },
+		{ CS35L43_MIXER_NGATE_CH1_CFG, CS35L43_AUX_NGATE_CH1_THR_MASK,
+		  pd->dsp_ng_enable ? pd->dsp_ng_pcm_thld : 0 },
+		{ CS35L43_MIXER_NGATE_CH2_CFG, CS35L43_AUX_NGATE_CH2_THR_MASK,
+		  pd->dsp_ng_enable ? pd->dsp_ng_pcm_thld : 0 },
+		{ CS35L43_MIXER_NGATE_CH1_CFG, CS35L43_AUX_NGATE_CH1_HOLD_MASK,
+		  pd->dsp_ng_enable ? pd->dsp_ng_delay : 0 },
+		{ CS35L43_MIXER_NGATE_CH2_CFG, CS35L43_AUX_NGATE_CH2_HOLD_MASK,
+		  pd->dsp_ng_enable ? pd->dsp_ng_delay : 0 },
+		{ CS35L43_ASP_CONTROL3, CS35L41_ASP_DOUT_HIZ_CTRL_MASK, pd->asp_sdout_hiz },
+		{ CS35L43_NG_CONFIG, CS35L43_NG_EN_SEL_MASK, pd->hw_ng_sel },
+		{ CS35L43_NG_CONFIG, CS35L43_NG_PCM_THLD_MASK, pd->hw_ng_thld },
+		{ CS35L43_NG_CONFIG, CS35L43_NG_DELAY_MASK, pd->hw_ng_delay },
+		{ CS35L43_VPBR_CONFIG, CS35L43_VPBR_REL_RATE_MASK, pd->vpbr_rel_rate },
+		{ CS35L43_VPBR_CONFIG, CS35L43_VPBR_WAIT_MASK, pd->vpbr_wait },
+		{ CS35L43_VPBR_CONFIG, CS35L43_VPBR_ATK_RATE_MASK, pd->vpbr_atk_rate },
+		{ CS35L43_VPBR_CONFIG, CS35L43_VPBR_ATK_VOL_MASK, pd->vpbr_atk_vol },
+		{ CS35L43_VPBR_CONFIG, CS35L43_VPBR_MAX_ATT_MASK, pd->vpbr_max_att },
+		{ CS35L43_VPBR_CONFIG, CS35L43_VPBR_THLD1_MASK, pd->vpbr_thld },
+		{ CS35L43_BLOCK_ENABLES2, CS35L43_VPBR_EN_MASK, pd->vpbr_enable },
+	};
+	unsigned int i;
+	int ret;
 
-	if (cs35l43->pdata.classh_disable)
-		regmap_update_bits(cs35l43->regmap, CS35L43_VBST_CTL_2,
-				CS35L43_BST_CTL_SEL_MASK, 0);
-	else {
-		if (cs35l43->pdata.bst_vctrl)
-			regmap_update_bits(cs35l43->regmap, CS35L43_VBST_CTL_2,
-				CS35L43_BST_CTL_LIM_EN_MASK,
-				CS35L43_BST_CTL_LIM_EN_MASK);
+	lockdep_assert_held(&rango_lock);
+	for (i = 0; i < ARRAY_SIZE(fields); i++) {
+		u32 mask = fields[i].mask;
+		u32 value = fields[i].setting & ~CS35L43_VALID_PDATA;
+
+		if (value > (mask >> __ffs(mask)))
+			return -ERANGE;
 	}
 
-	if (cs35l43->pdata.dsp_ng_enable) {
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_MIXER_NGATE_CH1_CFG,
-				CS35L43_AUX_NGATE_CH1_EN_MASK,
-				CS35L43_AUX_NGATE_CH1_EN_MASK);
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_MIXER_NGATE_CH2_CFG,
-				CS35L43_AUX_NGATE_CH2_EN_MASK,
-				CS35L43_AUX_NGATE_CH2_EN_MASK);
+	for (i = 0; i < ARRAY_SIZE(fields); i++) {
+		u32 mask = fields[i].mask;
+		u32 value = fields[i].setting & ~CS35L43_VALID_PDATA;
 
-		if (cs35l43->pdata.dsp_ng_pcm_thld) {
-			regmap_update_bits(cs35l43->regmap,
-				CS35L43_MIXER_NGATE_CH1_CFG,
-				CS35L43_AUX_NGATE_CH1_THR_MASK,
-				cs35l43->pdata.dsp_ng_pcm_thld);
-			regmap_update_bits(cs35l43->regmap,
-				CS35L43_MIXER_NGATE_CH2_CFG,
-				CS35L43_AUX_NGATE_CH2_THR_MASK,
-				cs35l43->pdata.dsp_ng_pcm_thld);
-		}
-
-		if (cs35l43->pdata.dsp_ng_delay) {
-			regmap_update_bits(cs35l43->regmap,
-				CS35L43_MIXER_NGATE_CH1_CFG,
-				CS35L43_AUX_NGATE_CH1_HOLD_MASK,
-				cs35l43->pdata.dsp_ng_delay <<
-				CS35L43_AUX_NGATE_CH1_HOLD_SHIFT);
-			regmap_update_bits(cs35l43->regmap,
-				CS35L43_MIXER_NGATE_CH2_CFG,
-				CS35L43_AUX_NGATE_CH2_HOLD_MASK,
-				cs35l43->pdata.dsp_ng_delay <<
-				CS35L43_AUX_NGATE_CH2_HOLD_SHIFT);
-		}
+		/* Preserve the distinction between absent and explicitly zero. */
+		if (!fields[i].setting)
+			continue;
+		value <<= __ffs(mask);
+		ret = regmap_update_bits(amp->regmap, fields[i].reg, mask, value);
+		if (ret)
+			return ret;
 	}
 
-	if (cs35l43->pdata.asp_sdout_hiz)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_ASP_CONTROL3,
-				CS35L41_ASP_DOUT_HIZ_CTRL_MASK,
-				cs35l43->pdata.asp_sdout_hiz);
+	/* A cached RMW can succeed without issuing a bus transaction. */
+	for (i = 0; i < ARRAY_SIZE(fields); i++) {
+		u32 mask = fields[i].mask;
+		u32 value = fields[i].setting & ~CS35L43_VALID_PDATA;
 
-	if (cs35l43->pdata.hw_ng_sel)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_NG_CONFIG,
-				CS35L43_NG_EN_SEL_MASK,
-				cs35l43->pdata.hw_ng_sel <<
-				CS35L43_NG_EN_SEL_SHIFT);
-
-	if (cs35l43->pdata.hw_ng_thld)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_NG_CONFIG,
-				CS35L43_NG_PCM_THLD_MASK,
-				cs35l43->pdata.hw_ng_thld <<
-				CS35L43_NG_PCM_THLD_SHIFT);
-
-	if (cs35l43->pdata.hw_ng_delay)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_NG_CONFIG,
-				CS35L43_NG_DELAY_MASK,
-				cs35l43->pdata.hw_ng_delay <<
-				CS35L43_NG_DELAY_SHIFT);
-
-	if (cs35l43->pdata.vpbr_rel_rate)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_VPBR_CONFIG,
-				CS35L43_VPBR_REL_RATE_MASK,
-				cs35l43->pdata.vpbr_rel_rate <<
-				CS35L43_VPBR_REL_RATE_SHIFT);
-	if (cs35l43->pdata.vpbr_wait)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_VPBR_CONFIG,
-				CS35L43_VPBR_WAIT_MASK,
-				cs35l43->pdata.vpbr_wait <<
-				CS35L43_VPBR_WAIT_SHIFT);
-	if (cs35l43->pdata.vpbr_atk_rate)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_VPBR_CONFIG,
-				CS35L43_VPBR_ATK_RATE_MASK,
-				cs35l43->pdata.vpbr_atk_rate <<
-				CS35L43_VPBR_ATK_RATE_SHIFT);
-	if (cs35l43->pdata.vpbr_atk_vol)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_VPBR_CONFIG,
-				CS35L43_VPBR_ATK_VOL_MASK,
-				cs35l43->pdata.vpbr_atk_vol <<
-				CS35L43_VPBR_ATK_VOL_SHIFT);
-	if (cs35l43->pdata.vpbr_max_att)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_VPBR_CONFIG,
-				CS35L43_VPBR_MAX_ATT_MASK,
-				cs35l43->pdata.vpbr_max_att <<
-				CS35L43_VPBR_MAX_ATT_SHIFT);
-	if (cs35l43->pdata.vpbr_thld)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_VPBR_CONFIG,
-				CS35L43_VPBR_THLD1_MASK,
-				cs35l43->pdata.vpbr_thld <<
-				CS35L43_VPBR_THLD1_SHIFT);
-	if (cs35l43->pdata.vpbr_enable)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_BLOCK_ENABLES2,
-				CS35L43_VPBR_EN_MASK,
-				CS35L43_VPBR_EN_MASK);
+		if (!fields[i].setting)
+			continue;
+		ret = prot_expect(amp->regmap, fields[i].reg, mask, value << __ffs(mask));
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }
@@ -2370,14 +2336,29 @@ static int cs35l43_handle_of_data(struct device *dev,
 }
 
 
+/* Component removal alone must not undo a failed limit check. */
+static int cs35l43_bind_limits(struct cs35l43_private *amp)
+{
+	int ret;
+
+	guard(mutex)(&rango_lock);
+	if (!amp->protection->ready)
+		return cs35l43_pair_off(amp, 0) ?: -ESHUTDOWN;
+	ret = prot_preloaded(amp->protection) ?:
+	      cs35l43_set_pdata(amp) ?:
+	      prot_peak_check(amp) ?:
+	      cs35l43_apply_cap(amp);
+
+	return ret ? cs35l43_pair_off(amp, ret) : 0;
+}
+
 static int cs35l43_component_probe(struct snd_soc_component *component)
 {
 	int ret = 0;
 	struct cs35l43_private *cs35l43 =
 		snd_soc_component_get_drvdata(component);
 
-	cs35l43_set_pdata(cs35l43);
-	ret = prot_peak_check(cs35l43) ?: cs35l43_apply_cap(cs35l43);
+	ret = cs35l43_bind_limits(cs35l43);
 	if (ret)
 		return ret;
 
@@ -2611,6 +2592,7 @@ static void cs35l43_pair_leave(struct cs35l43_private *amp)
 {
 	unsigned int side = spi_get_chipselect(amp->protection->spi, 0);
 
+	atomic64_inc(&zero_generation);
 	guard(mutex)(&rango_lock);
 	if (rango_amps[side] == amp) {
 		amp->clock_ready = false;
