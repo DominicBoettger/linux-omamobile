@@ -24,6 +24,7 @@
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/gpio/consumer.h>
+#include <linux/gpio/driver.h>
 #include <linux/of_device.h>
 #include <linux/regmap.h>
 #include <linux/pm_runtime.h>
@@ -2575,6 +2576,133 @@ static int cs35l43_protect_irqs(struct regmap *map)
 	return 0;
 }
 
+/*
+ * Both Rango children share a physical reset. An unrelated GPIO owner
+ * must never be treated as the other amplifier. Retain one descriptor
+ * until the last participant leaves, regardless of probe/remove order.
+ * Only the first participant can pulse the line.
+ */
+static DEFINE_MUTEX(rango_reset_lock);
+static struct {
+	struct spi_controller *bus;
+	struct gpio_desc *gpio;
+	struct of_phandle_args spec;
+	unsigned long members;
+} rango_reset;
+
+static int cs35l43_reset_sample(struct gpio_desc *gpio, int high)
+{
+	int ret;
+
+	ret = gpiod_get_direction(gpio);
+	if (ret < 0)
+		return ret;
+	if (ret != GPIO_LINE_DIRECTION_OUT)
+		return -EIO;
+
+	ret = gpiod_get_raw_value_cansleep(gpio);
+	if (ret < 0)
+		return ret;
+	return ret == high ? 0 : -EIO;
+}
+
+static int cs35l43_reset_pulse(struct gpio_desc *gpio, const struct of_phandle_args *spec)
+{
+	struct gpio_device *provider = gpiod_to_gpio_device(gpio);
+	int ret;
+
+	if (gpiod_is_shared(gpio) || gpiod_is_active_low(gpio) ||
+	    gpiod_hwgpio(gpio) != spec->args[0] ||
+	    !device_match_fwnode(gpio_device_to_device(provider), of_fwnode_handle(spec->np)))
+		return -EINVAL;
+	ret = gpiod_direction_output_raw(gpio, 0);
+	if (ret)
+		return ret;
+	usleep_range(2000, 2100);
+	ret = cs35l43_reset_sample(gpio, 0);
+	if (ret)
+		return ret;
+	ret = gpiod_set_raw_value_cansleep(gpio, 1);
+	if (ret)
+		return ret;
+	usleep_range(2000, 2100);
+
+	return cs35l43_reset_sample(gpio, 1);
+}
+
+static void cs35l43_reset_put(void *data)
+{
+	struct spi_device *spi = data;
+
+	guard(mutex)(&rango_reset_lock);
+	rango_reset.members &= ~BIT(spi_get_chipselect(spi, 0));
+	if (!rango_reset.members) {
+		gpiod_put(rango_reset.gpio);
+		of_node_put(rango_reset.spec.np);
+		memset(&rango_reset, 0, sizeof(rango_reset));
+	}
+}
+
+static int cs35l43_reset_join(struct spi_device *spi, struct of_phandle_args *spec)
+{
+	unsigned int side = spi_get_chipselect(spi, 0);
+	struct gpio_desc *gpio;
+	int ret;
+
+	guard(mutex)(&rango_reset_lock);
+	if (rango_reset.members) {
+		if (rango_reset.bus != spi->controller ||
+		    !of_phandle_args_equal(&rango_reset.spec, spec))
+			return -EINVAL;
+		if (rango_reset.members & BIT(side))
+			return -EBUSY;
+		ret = cs35l43_reset_sample(rango_reset.gpio, 1);
+		if (ret)
+			return ret;
+	} else {
+		gpio = gpiod_get(&spi->dev, "reset", GPIOD_ASIS);
+		if (IS_ERR(gpio))
+			return PTR_ERR(gpio);
+		ret = cs35l43_reset_pulse(gpio, spec);
+		if (ret) {
+			gpiod_put(gpio);
+			return ret;
+		}
+		rango_reset.bus = spi->controller;
+		rango_reset.gpio = gpio;
+		rango_reset.spec = *spec;
+		of_node_get(spec->np);
+	}
+	rango_reset.members |= BIT(side);
+
+	return 0;
+}
+
+static int cs35l43_reset_get(struct device *dev)
+{
+	struct spi_device *spi = to_spi_device(dev);
+	struct of_phandle_args spec;
+	int ret;
+
+	if (!dev->of_node || spi_get_chipselect(spi, 0) >= ARRAY_SIZE(rango_amps) ||
+	    of_count_phandle_with_args(dev->of_node, "reset-gpios", "#gpio-cells") != 1)
+		return -EINVAL;
+
+	ret = of_parse_phandle_with_args_map(dev->of_node, "reset-gpios", "gpio", 0, &spec);
+	if (ret)
+		return ret;
+	/* This board describes the pad as a non-inverted push-pull GPIO. */
+	if (spec.args_count != 2 || spec.args[1])
+		ret = -EINVAL;
+	else
+		ret = cs35l43_reset_join(spi, &spec);
+	of_node_put(spec.np);
+	if (ret)
+		return ret;
+
+	return devm_add_action_or_reset(dev, cs35l43_reset_put, spi);
+}
+
 int cs35l43_probe(struct cs35l43_private *cs35l43,
 				struct cs35l43_platform_data *pdata)
 {
@@ -2614,28 +2742,11 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 		return ret;
 	}
 
-	/* returning NULL can be an option if in stereo mode */
-	cs35l43->reset_gpio = devm_gpiod_get_optional(cs35l43->dev, "reset",
-							GPIOD_OUT_LOW);
-	if (IS_ERR(cs35l43->reset_gpio)) {
-		ret = PTR_ERR(cs35l43->reset_gpio);
-		cs35l43->reset_gpio = NULL;
-		if (ret == -EBUSY) {
-			dev_info(cs35l43->dev,
-				 "Reset line busy, assuming shared reset\n");
-		} else {
-			dev_err(cs35l43->dev,
-				"Failed to get reset GPIO: %d\n", ret);
-			goto err;
-		}
+	ret = cs35l43_reset_get(cs35l43->dev);
+	if (ret) {
+		dev_err_probe(cs35l43->dev, ret, "Cannot verify shared reset\n");
+		goto err;
 	}
-	if (cs35l43->reset_gpio) {
-		/* satisfy minimum reset pulse width spec */
-		usleep_range(2000, 2100);
-		gpiod_set_value_cansleep(cs35l43->reset_gpio, 1);
-	}
-
-	usleep_range(2000, 2100);
 
 	ret = regmap_read(cs35l43->regmap, CS35L43_DEVID, &regid);
 	if (ret < 0) {
