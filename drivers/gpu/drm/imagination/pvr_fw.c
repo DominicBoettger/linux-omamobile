@@ -1302,9 +1302,15 @@ pvr_fw_object_create_and_map_common(struct pvr_device *pvr_dev, size_t size,
 	}
 	if (IS_ERR(fw_obj->gem)) {
 		err = PTR_ERR(fw_obj->gem);
-		fw_obj->gem = NULL;
-		goto err_put_object;
+		kfree(fw_obj);
+		return ERR_PTR(err);
 	}
+
+	/* The Laguna shared heap is DRM-managed; a GEM object's dev pointer
+	 * alone does not hold a device reference.
+	 */
+	if (pvr_dev->laguna)
+		drm_dev_get(from_pvr_device(pvr_dev));
 
 	err = pvr_fw_object_fw_map(pvr_dev, fw_obj, dev_addr);
 	if (err)
@@ -1461,10 +1467,10 @@ void pvr_fw_object_destroy(struct pvr_fw_object *fw_obj)
 			return;
 	}
 
-	if (fw_obj->gem)
-		pvr_gem_object_put(fw_obj->gem);
-
+	pvr_gem_object_put(fw_obj->gem);
 	kfree(fw_obj);
+	if (pvr_dev->laguna)
+		drm_dev_put(from_pvr_device(pvr_dev));
 }
 
 /**
