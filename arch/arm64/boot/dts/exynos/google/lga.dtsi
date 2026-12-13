@@ -884,6 +884,14 @@
 		google,lpcm-id = <0xb>;
 	};
 
+	dpu_core_clk: dpu-core-clock {
+		compatible = "google,lga-pf-state-clock";
+		#clock-cells = <0>;
+		mboxes = <&goog_mba_cpm_iface>;
+		google,domain-name = "dpu";
+		google,lpcm-id = <0x23>;
+	};
+
 	da9188mfd: pmic {
 		compatible = "google,da9188mfd";
 
