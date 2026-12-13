@@ -70,6 +70,7 @@ struct pvr_vm_context {
 	refcount_t close_users;
 	bool close_requested;
 	struct work_struct close_work;
+	struct pvr_laguna_mmu_retirement retire;
 
 	/**
 	 * @dummy_gem: GEM object to enable VM reservation. All private BOs
@@ -203,10 +204,35 @@ enum pvr_vm_bind_type {
 	PVR_VM_BIND_TYPE_UNMAP,
 };
 
+struct pvr_vm_removed_mappings {
+	struct pvr_laguna_mmu_retirement retire;
+	struct list_head vas;
+	struct pvr_mmu_op_context *mmu_op;
+	struct pvr_gem_object *input;
+};
+
+static void pvr_vm_release_removed(struct pvr_laguna_mmu_retirement *retire)
+{
+	struct pvr_vm_removed_mappings *removed =
+		container_of(retire, struct pvr_vm_removed_mappings, retire);
+	struct drm_gpuva *va, *next;
+
+	list_for_each_entry_safe(va, next, &removed->vas, gem.entry) {
+		list_del(&va->gem.entry);
+		drm_gem_object_put(va->gem.obj);
+		kfree(to_pvr_vm_gpuva(va));
+	}
+	pvr_mmu_free_finished_op(removed->mmu_op);
+	if (removed->input)
+		pvr_gem_object_put(removed->input);
+	kfree(removed);
+}
+
 /**
  * struct pvr_vm_bind_op - Context of a map/unmap operation.
  */
 struct pvr_vm_bind_op {
+	struct pvr_vm_removed_mappings *removed;
 	/** @type: Map or unmap. */
 	enum pvr_vm_bind_type type;
 
@@ -285,6 +311,12 @@ static int pvr_vm_bind_op_exec(struct pvr_vm_bind_op *bind_op)
 			if (va->gem.obj && !hlist_empty(&to_pvr_vm_gpuva(va)->pm_ranges))
 				return -EBUSY;
 		}
+		if (vm_ctx->fw_mem_ctx_obj) {
+			bind_op->removed = kzalloc_obj(*bind_op->removed);
+			if (!bind_op->removed)
+				return -ENOMEM;
+			INIT_LIST_HEAD(&bind_op->removed->vas);
+		}
 	}
 
 	switch (bind_op->type) {
@@ -318,6 +350,31 @@ static int pvr_vm_bind_op_exec(struct pvr_vm_bind_op *bind_op)
 	 */
 	WARN_ON(1);
 	return -EINVAL;
+}
+
+/* Called before dropping the VM and BO reservation locks, even if a later
+ * step of a multi-mapping replacement failed. Keep the input BO as well:
+ * a failed MAP can have installed and then unwound part of its page table.
+ */
+static void pvr_vm_publish_edit(struct pvr_vm_bind_op *op)
+{
+	struct pvr_vm_removed_mappings *removed = op->removed;
+	bool detached;
+
+	if (!removed)
+		return;
+	detached = pvr_mmu_finish_laguna_edit(op->mmu_op_ctx);
+	if (detached || !list_empty(&removed->vas)) {
+		removed->mmu_op = op->mmu_op_ctx;
+		op->mmu_op_ctx = NULL;
+		removed->input = op->pvr_obj;
+		op->pvr_obj = NULL;
+		pvr_laguna_mmu_retire(op->vm_ctx->pvr_dev, &removed->retire,
+				      pvr_vm_release_removed);
+	} else {
+		kfree(removed);
+	}
+	op->removed = NULL;
 }
 
 static void pvr_vm_bind_op_fini(struct pvr_vm_bind_op *bind_op)
@@ -471,6 +528,21 @@ pvr_vm_gpuva_map(struct drm_gpuva_op *op, void *op_ctx)
 	return 0;
 }
 
+static void pvr_vm_unlink_va(struct pvr_vm_bind_op *op, struct drm_gpuva *va)
+{
+	if (op->removed) {
+		/* Unlink can drop the last vm_bo. Preserve the backing before
+		 * that put, including the attachment of an imported dma-buf.
+		 */
+		drm_gem_object_get(va->gem.obj);
+		drm_gpuva_unlink(va);
+		list_add_tail(&va->gem.entry, &op->removed->vas);
+	} else {
+		drm_gpuva_unlink(va);
+		kfree(to_pvr_vm_gpuva(va));
+	}
+}
+
 /**
  * pvr_vm_gpuva_unmap() - Remove a mapping from a memory context.
  * @op: gpuva op containing the unmap details.
@@ -495,8 +567,7 @@ pvr_vm_gpuva_unmap(struct drm_gpuva_op *op, void *op_ctx)
 		return err;
 
 	drm_gpuva_unmap(&op->unmap);
-	drm_gpuva_unlink(op->unmap.va);
-	kfree(to_pvr_vm_gpuva(op->unmap.va));
+	pvr_vm_unlink_va(ctx, op->unmap.va);
 
 	return 0;
 }
@@ -545,8 +616,7 @@ pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 		ctx->next_va = NULL;
 	}
 
-	drm_gpuva_unlink(op->remap.unmap->va);
-	kfree(to_pvr_vm_gpuva(op->remap.unmap->va));
+	pvr_vm_unlink_va(ctx, op->remap.unmap->va);
 
 	return 0;
 }
@@ -637,6 +707,23 @@ fw_mem_context_init(void *cpu_ptr, void *priv)
 	}
 }
 
+/* Stop acquiring client memory while there is no proof that previous
+ * translations have retired. libdrm retries EAGAIN inside drmIoctl().
+ */
+static int pvr_vm_client_allocation_status(struct pvr_device *dev)
+{
+	if (!dev->laguna)
+		return 0;
+	if (drm_dev_is_unplugged(from_pvr_device(dev)))
+		return -ENODEV;
+	if (READ_ONCE(dev->lost) || pvr_laguna_is_wedged(dev))
+		return -EIO;
+	if (READ_ONCE(dev->laguna->mmu_retire_failed))
+		return -EBUSY;
+
+	return 0;
+}
+
 /**
  * pvr_vm_create_context() - Create a new VM context.
  * @pvr_dev: Target PowerVR device.
@@ -674,6 +761,15 @@ pvr_vm_create_context(struct pvr_device *pvr_dev, bool is_userspace_context)
 		drm_err(drm_dev,
 			"Device has unsupported virtual address space size\n");
 		return ERR_PTR(-EINVAL);
+	}
+
+	/* Keep failed retirement bounded to resources already owned by
+	 * clients. Unmaps and closes can still give those resources back.
+	 */
+	if (is_userspace_context) {
+		err = pvr_vm_client_allocation_status(pvr_dev);
+		if (err)
+			return ERR_PTR(err);
 	}
 
 	vm_ctx = kzalloc_obj(*vm_ctx);
@@ -724,6 +820,36 @@ err_free:
 	return ERR_PTR(err);
 }
 
+static void pvr_vm_release_detached_tree(struct pvr_laguna_mmu_retirement *retire)
+{
+	struct pvr_vm_context *vm_ctx = container_of(retire, struct pvr_vm_context, retire);
+	struct drm_gpuva *va, *next;
+
+	/* All contexts, jobs and PM range leases released their VM references
+	 * before the catalogue was detached. No further VM edit is possible.
+	 */
+	drm_gpuvm_for_each_va_safe(va, next, &vm_ctx->gpuvm_mgr) {
+		struct drm_gem_object *obj = va->gem.obj;
+
+		if (!obj)
+			continue;
+		WARN_ON_ONCE(!hlist_empty(&to_pvr_vm_gpuva(va)->pm_ranges));
+		drm_gem_object_get(obj);
+		dma_resv_lock(obj->resv, NULL);
+		drm_gpuva_remove(va);
+		drm_gpuva_unlink(va);
+		dma_resv_unlock(obj->resv);
+		drm_gem_object_put(obj);
+		kfree(to_pvr_vm_gpuva(va));
+	}
+
+	pvr_mmu_free_detached_tree(vm_ctx->mmu_ctx);
+	pvr_fw_object_destroy(vm_ctx->fw_mem_ctx_obj);
+	drm_gem_private_object_fini(&vm_ctx->dummy_gem);
+	mutex_destroy(&vm_ctx->lock);
+	drm_gpuvm_put(&vm_ctx->gpuvm_mgr);
+}
+
 /**
  * pvr_vm_context_release() - Teardown a VM context.
  * @ref_count: Pointer to reference counter of the VM context.
@@ -737,6 +863,12 @@ pvr_vm_context_release(struct kref *ref_count)
 	struct pvr_vm_context *vm_ctx =
 		container_of(ref_count, struct pvr_vm_context, ref_count);
 
+	if (vm_ctx->pvr_dev->laguna && vm_ctx->fw_mem_ctx_obj) {
+		pvr_mmu_clear_root(vm_ctx->mmu_ctx);
+		pvr_laguna_mmu_retire(vm_ctx->pvr_dev, &vm_ctx->retire,
+				      pvr_vm_release_detached_tree);
+		return;
+	}
 	if (vm_ctx->fw_mem_ctx_obj)
 		pvr_fw_object_destroy(vm_ctx->fw_mem_ctx_obj);
 
@@ -869,10 +1001,15 @@ pvr_vm_map(struct pvr_vm_context *vm_ctx, struct pvr_gem_object *pvr_obj,
 		},
 	};
 
-	int err = pvr_vm_bind_op_map_init(&bind_op, vm_ctx, pvr_obj,
-					  pvr_obj_offset, device_addr,
-					  size);
+	int err;
 
+	if (vm_ctx->fw_mem_ctx_obj) {
+		err = pvr_vm_client_allocation_status(vm_ctx->pvr_dev);
+		if (err)
+			return err;
+	}
+	err = pvr_vm_bind_op_map_init(&bind_op, vm_ctx, pvr_obj, pvr_obj_offset,
+				      device_addr, size);
 	if (err)
 		return err;
 
@@ -884,6 +1021,7 @@ pvr_vm_map(struct pvr_vm_context *vm_ctx, struct pvr_gem_object *pvr_obj,
 		goto err_cleanup;
 
 	err = pvr_vm_bind_op_exec(&bind_op);
+	pvr_vm_publish_edit(&bind_op);
 
 	drm_gpuvm_exec_unlock(&vm_exec);
 
@@ -940,6 +1078,7 @@ pvr_vm_unmap_obj_locked(struct pvr_vm_context *vm_ctx,
 		goto err_cleanup;
 
 	err = pvr_vm_bind_op_exec(&bind_op);
+	pvr_vm_publish_edit(&bind_op);
 
 	drm_gpuvm_exec_unlock(&vm_exec);
 

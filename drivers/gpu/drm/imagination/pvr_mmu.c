@@ -1432,6 +1432,8 @@ struct pvr_page_table_ptr {
  * device-virtual mapping operations. Intended for use with a VM bind operation.
  */
 struct pvr_mmu_op_context {
+	bool removed_pages;
+
 	/** @mmu_ctx: The MMU context associated with the owning VM context. */
 	struct pvr_mmu_context *mmu_ctx;
 
@@ -1883,6 +1885,37 @@ void pvr_mmu_context_destroy(struct pvr_mmu_context *ctx)
 {
 	pvr_page_table_l2_fini(&ctx->page_table_l2);
 	kfree(ctx);
+}
+
+/* Final client VM release has exclusive ownership. Disconnect all children
+ * from the device-visible catalogue without allocating another unmap op.
+ * Keep its host-side tree intact until the full invalidate is acknowledged.
+ */
+void pvr_mmu_clear_root(struct pvr_mmu_context *ctx)
+{
+	struct pvr_page_table_l2 *root = &ctx->page_table_l2;
+	struct pvr_page_table_l2_raw *raw = pvr_page_table_l2_get_raw(root);
+
+	memset(raw, 0, sizeof(*raw));
+	pvr_page_table_l2_sync(root);
+}
+
+void pvr_mmu_free_detached_tree(struct pvr_mmu_context *ctx)
+{
+	struct pvr_page_table_l2 *root = &ctx->page_table_l2;
+
+	for (size_t i = 0; i < ARRAY_SIZE(root->entries); i++) {
+		struct pvr_page_table_l1 *l1 = root->entries[i];
+
+		if (!l1)
+			continue;
+		for (size_t j = 0; j < ARRAY_SIZE(l1->entries); j++) {
+			if (l1->entries[j])
+				pvr_page_table_l0_free(l1->entries[j]);
+		}
+		pvr_page_table_l1_free(l1);
+	}
+	pvr_mmu_context_destroy(ctx);
 }
 
 /**
@@ -2356,9 +2389,21 @@ pvr_page_destroy(struct pvr_mmu_op_context *op_ctx)
 	}
 
 	/* Clear the parent L0 page table entry. */
+	op_ctx->removed_pages = true;
 	pvr_page_table_l0_remove(op_ctx);
 
 	pvr_mmu_op_context_require_sync(op_ctx, PVR_MMU_SYNC_LEVEL_0);
+}
+
+/* Publish the last table edits while the VM mutex still protects curr_page.
+ * A replacement MAP may have removed PTEs even if the operation also has an
+ * input SG table, or an earlier partial sync reset sync_level_required.
+ */
+bool pvr_mmu_finish_laguna_edit(struct pvr_mmu_op_context *op_ctx)
+{
+	pvr_mmu_op_context_sync(op_ctx);
+	return op_ctx->removed_pages || op_ctx->unmap.l0_free_tables ||
+	       op_ctx->unmap.l1_free_tables;
 }
 
 /**
@@ -2376,6 +2421,12 @@ void pvr_mmu_op_context_destroy(struct pvr_mmu_op_context *op_ctx)
 	if (flush_caches && !op_ctx->map.sgt)
 		pvr_mmu_flush_exec(op_ctx->mmu_ctx->pvr_dev, true);
 
+	pvr_mmu_free_finished_op(op_ctx);
+}
+
+/* No access to mmu_ctx: its owner may already have released the VM. */
+void pvr_mmu_free_finished_op(struct pvr_mmu_op_context *op_ctx)
+{
 	while (op_ctx->map.l0_prealloc_tables) {
 		struct pvr_page_table_l0 *tmp = op_ctx->map.l0_prealloc_tables;
 

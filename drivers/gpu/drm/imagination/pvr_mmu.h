@@ -92,12 +92,16 @@ void pvr_mmu_flush_request_all(struct pvr_device *pvr_dev);
 int pvr_mmu_flush_exec(struct pvr_device *pvr_dev, bool wait);
 
 struct pvr_mmu_context *pvr_mmu_context_create(struct pvr_device *pvr_dev);
+void pvr_mmu_clear_root(struct pvr_mmu_context *ctx);
+void pvr_mmu_free_detached_tree(struct pvr_mmu_context *ctx);
 void pvr_mmu_context_destroy(struct pvr_mmu_context *ctx);
 
 dma_addr_t pvr_mmu_get_root_table_dma_addr(struct pvr_mmu_context *ctx);
 void pvr_mmu_dump_va(struct pvr_mmu_context *ctx, u64 device_addr,
 		     const char *tag);
 
+bool pvr_mmu_finish_laguna_edit(struct pvr_mmu_op_context *op_ctx);
+void pvr_mmu_free_finished_op(struct pvr_mmu_op_context *op_ctx);
 void pvr_mmu_op_context_destroy(struct pvr_mmu_op_context *op_ctx);
 struct pvr_mmu_op_context *
 pvr_mmu_op_context_create(struct pvr_mmu_context *ctx,
