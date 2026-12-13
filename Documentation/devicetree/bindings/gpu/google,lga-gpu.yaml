@@ -16,24 +16,15 @@ properties:
       - const: img,img-volcanic
 
   reg:
-    minItems: 8
+    minItems: 7
     maxItems: 12
 
   reg-names:
-    minItems: 8
-    items:
-      - const: rgx
-      - const: pfsm
-      - const: req_pbha_lut
-      - const: ra_lut_0
-      - const: ra_lut_1
-      - const: ra_lut_2
-      - const: mba_glue
-      - const: mba_client
-      - const: gpu_control
-      - const: pvtc
-      - const: pvtc_pwroff
-      - const: dts
+    minItems: 7
+    maxItems: 12
+
+  "#cooling-cells":
+    const: 2
 
   interrupts:
     maxItems: 1
@@ -72,6 +63,50 @@ required:
   - power-domains
   - memory-region
 
+if:
+  required:
+    - clocks
+then:
+  required:
+    - clock-names
+  properties:
+    reg:
+      maxItems: 11
+    reg-names:
+      minItems: 7
+      items:
+        - const: rgx
+        - const: req_pbha_lut
+        - const: ra_lut_0
+        - const: ra_lut_1
+        - const: ra_lut_2
+        - const: mba_glue
+        - const: mba_client
+        - const: gpu_control
+        - const: pvtc
+        - const: pvtc_pwroff
+        - const: dts
+else:
+  properties:
+    clock-names: false
+    reg:
+      minItems: 8
+    reg-names:
+      minItems: 8
+      items:
+        - const: rgx
+        - const: pfsm
+        - const: req_pbha_lut
+        - const: ra_lut_0
+        - const: ra_lut_1
+        - const: ra_lut_2
+        - const: mba_glue
+        - const: mba_client
+        - const: gpu_control
+        - const: pvtc
+        - const: pvtc_pwroff
+        - const: dts
+
 additionalProperties: false
 
 examples:
@@ -80,18 +115,18 @@ examples:
 
     gpu@34f00000 {
         compatible = "google,lga-gpu", "img,img-volcanic";
-        reg = <0x0 0x34f00000 0x0 0x100000>,
-              <0x0 0x34813000 0x0 0xc>,
-              <0x0 0x34e08000 0x0 0x1000>,
-              <0x0 0x34900200 0x0 0x200>,
-              <0x0 0x34901200 0x0 0x200>,
-              <0x0 0x34902200 0x0 0x200>,
-              <0x0 0x34e40000 0x0 0x48>,
-              <0x0 0x34ea0000 0x0 0x4000>;
+        reg = <0x34f00000 0x100000>,
+              <0x34813000 0xc>,
+              <0x34e08000 0x1000>,
+              <0x34900200 0x200>,
+              <0x34901200 0x200>,
+              <0x34902200 0x200>,
+              <0x34e40000 0x48>,
+              <0x34ea0000 0x4000>;
         reg-names = "rgx", "pfsm", "req_pbha_lut",
                     "ra_lut_0", "ra_lut_1", "ra_lut_2",
                     "mba_glue", "mba_client";
-        interrupts = <GIC_SPI 130 IRQ_TYPE_LEVEL_HIGH 0>;
+        interrupts = <GIC_SPI 130 IRQ_TYPE_LEVEL_HIGH>;
         power-domains = <&sswrp_gpu_pd>;
         iommus = <&gpu_smmu 0>, <&gpu_smmu 1>;
         iommu-idmapped;
