@@ -134,8 +134,8 @@ examples:
   - |
     aoc@9000000 {
         compatible = "google,lga-aoc";
-        reg = <0x0 0x09000000 0x0 0x02000000>,
-              <0x0 0x0b4c0000 0x0 0x0000be28>;
+        reg = <0x09000000 0x02000000>,
+              <0x0b4c0000 0x0000be28>;
         reg-names = "blk_aoc", "lcpm";
         iommus = <&amb_smmu 0x8300>, <&amb_smmu 0x8309>;
         memory-region = <&aoc_rmem>;
