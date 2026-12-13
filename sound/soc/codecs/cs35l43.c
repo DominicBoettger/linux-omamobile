@@ -2002,125 +2002,79 @@ static int cs35l43_irq_gpio_config(struct cs35l43_private *cs35l43)
 	return irq_pol;
 }
 
-static int cs35l43_set_pdata(struct cs35l43_private *cs35l43)
+static int cs35l43_set_pdata(struct cs35l43_private *amp)
 {
-	if (cs35l43->pdata.bst_vctrl)
-		regmap_update_bits(cs35l43->regmap, CS35L43_VBST_CTL_1,
-				CS35L43_BST_CTL_MASK, cs35l43->pdata.bst_vctrl);
+	const struct cs35l43_platform_data *pd = &amp->pdata;
+	const struct {
+		u32 reg;
+		u32 mask;
+		u32 setting;
+	} fields[] = {
+		{ CS35L43_VBST_CTL_1, CS35L43_BST_CTL_MASK, pd->bst_vctrl },
+		{ CS35L43_VBST_CTL_2, CS35L43_BST_CTL_SEL_MASK,
+		  pd->classh_disable ? CS35L43_VALID_PDATA : 0 },
+		{ CS35L43_VBST_CTL_2, CS35L43_BST_CTL_LIM_EN_MASK,
+		  !pd->classh_disable && pd->bst_vctrl },
+		{ CS35L43_MIXER_NGATE_CH1_CFG, CS35L43_AUX_NGATE_CH1_EN_MASK,
+		  pd->dsp_ng_enable },
+		{ CS35L43_MIXER_NGATE_CH2_CFG, CS35L43_AUX_NGATE_CH2_EN_MASK,
+		  pd->dsp_ng_enable },
+		{ CS35L43_MIXER_NGATE_CH1_CFG, CS35L43_AUX_NGATE_CH1_THR_MASK,
+		  pd->dsp_ng_enable ? pd->dsp_ng_pcm_thld : 0 },
+		{ CS35L43_MIXER_NGATE_CH2_CFG, CS35L43_AUX_NGATE_CH2_THR_MASK,
+		  pd->dsp_ng_enable ? pd->dsp_ng_pcm_thld : 0 },
+		{ CS35L43_MIXER_NGATE_CH1_CFG, CS35L43_AUX_NGATE_CH1_HOLD_MASK,
+		  pd->dsp_ng_enable ? pd->dsp_ng_delay : 0 },
+		{ CS35L43_MIXER_NGATE_CH2_CFG, CS35L43_AUX_NGATE_CH2_HOLD_MASK,
+		  pd->dsp_ng_enable ? pd->dsp_ng_delay : 0 },
+		{ CS35L43_ASP_CONTROL3, CS35L41_ASP_DOUT_HIZ_CTRL_MASK, pd->asp_sdout_hiz },
+		{ CS35L43_NG_CONFIG, CS35L43_NG_EN_SEL_MASK, pd->hw_ng_sel },
+		{ CS35L43_NG_CONFIG, CS35L43_NG_PCM_THLD_MASK, pd->hw_ng_thld },
+		{ CS35L43_NG_CONFIG, CS35L43_NG_DELAY_MASK, pd->hw_ng_delay },
+		{ CS35L43_VPBR_CONFIG, CS35L43_VPBR_REL_RATE_MASK, pd->vpbr_rel_rate },
+		{ CS35L43_VPBR_CONFIG, CS35L43_VPBR_WAIT_MASK, pd->vpbr_wait },
+		{ CS35L43_VPBR_CONFIG, CS35L43_VPBR_ATK_RATE_MASK, pd->vpbr_atk_rate },
+		{ CS35L43_VPBR_CONFIG, CS35L43_VPBR_ATK_VOL_MASK, pd->vpbr_atk_vol },
+		{ CS35L43_VPBR_CONFIG, CS35L43_VPBR_MAX_ATT_MASK, pd->vpbr_max_att },
+		{ CS35L43_VPBR_CONFIG, CS35L43_VPBR_THLD1_MASK, pd->vpbr_thld },
+		{ CS35L43_BLOCK_ENABLES2, CS35L43_VPBR_EN_MASK, pd->vpbr_enable },
+	};
+	unsigned int i;
+	int ret;
 
-	if (cs35l43->pdata.classh_disable)
-		regmap_update_bits(cs35l43->regmap, CS35L43_VBST_CTL_2,
-				CS35L43_BST_CTL_SEL_MASK, 0);
-	else {
-		if (cs35l43->pdata.bst_vctrl)
-			regmap_update_bits(cs35l43->regmap, CS35L43_VBST_CTL_2,
-				CS35L43_BST_CTL_LIM_EN_MASK,
-				CS35L43_BST_CTL_LIM_EN_MASK);
+	lockdep_assert_held(&rango_lock);
+	for (i = 0; i < ARRAY_SIZE(fields); i++) {
+		u32 mask = fields[i].mask;
+		u32 value = fields[i].setting & ~CS35L43_VALID_PDATA;
+
+		if (value > (mask >> __ffs(mask)))
+			return -ERANGE;
 	}
 
-	if (cs35l43->pdata.dsp_ng_enable) {
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_MIXER_NGATE_CH1_CFG,
-				CS35L43_AUX_NGATE_CH1_EN_MASK,
-				CS35L43_AUX_NGATE_CH1_EN_MASK);
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_MIXER_NGATE_CH2_CFG,
-				CS35L43_AUX_NGATE_CH2_EN_MASK,
-				CS35L43_AUX_NGATE_CH2_EN_MASK);
+	for (i = 0; i < ARRAY_SIZE(fields); i++) {
+		u32 mask = fields[i].mask;
+		u32 value = fields[i].setting & ~CS35L43_VALID_PDATA;
 
-		if (cs35l43->pdata.dsp_ng_pcm_thld) {
-			regmap_update_bits(cs35l43->regmap,
-				CS35L43_MIXER_NGATE_CH1_CFG,
-				CS35L43_AUX_NGATE_CH1_THR_MASK,
-				cs35l43->pdata.dsp_ng_pcm_thld);
-			regmap_update_bits(cs35l43->regmap,
-				CS35L43_MIXER_NGATE_CH2_CFG,
-				CS35L43_AUX_NGATE_CH2_THR_MASK,
-				cs35l43->pdata.dsp_ng_pcm_thld);
-		}
-
-		if (cs35l43->pdata.dsp_ng_delay) {
-			regmap_update_bits(cs35l43->regmap,
-				CS35L43_MIXER_NGATE_CH1_CFG,
-				CS35L43_AUX_NGATE_CH1_HOLD_MASK,
-				cs35l43->pdata.dsp_ng_delay <<
-				CS35L43_AUX_NGATE_CH1_HOLD_SHIFT);
-			regmap_update_bits(cs35l43->regmap,
-				CS35L43_MIXER_NGATE_CH2_CFG,
-				CS35L43_AUX_NGATE_CH2_HOLD_MASK,
-				cs35l43->pdata.dsp_ng_delay <<
-				CS35L43_AUX_NGATE_CH2_HOLD_SHIFT);
-		}
+		/* Preserve the distinction between absent and explicitly zero. */
+		if (!fields[i].setting)
+			continue;
+		value <<= __ffs(mask);
+		ret = regmap_update_bits(amp->regmap, fields[i].reg, mask, value);
+		if (ret)
+			return ret;
 	}
 
-	if (cs35l43->pdata.asp_sdout_hiz)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_ASP_CONTROL3,
-				CS35L41_ASP_DOUT_HIZ_CTRL_MASK,
-				cs35l43->pdata.asp_sdout_hiz);
+	/* A cached RMW can succeed without issuing a bus transaction. */
+	for (i = 0; i < ARRAY_SIZE(fields); i++) {
+		u32 mask = fields[i].mask;
+		u32 value = fields[i].setting & ~CS35L43_VALID_PDATA;
 
-	if (cs35l43->pdata.hw_ng_sel)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_NG_CONFIG,
-				CS35L43_NG_EN_SEL_MASK,
-				cs35l43->pdata.hw_ng_sel <<
-				CS35L43_NG_EN_SEL_SHIFT);
-
-	if (cs35l43->pdata.hw_ng_thld)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_NG_CONFIG,
-				CS35L43_NG_PCM_THLD_MASK,
-				cs35l43->pdata.hw_ng_thld <<
-				CS35L43_NG_PCM_THLD_SHIFT);
-
-	if (cs35l43->pdata.hw_ng_delay)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_NG_CONFIG,
-				CS35L43_NG_DELAY_MASK,
-				cs35l43->pdata.hw_ng_delay <<
-				CS35L43_NG_DELAY_SHIFT);
-
-	if (cs35l43->pdata.vpbr_rel_rate)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_VPBR_CONFIG,
-				CS35L43_VPBR_REL_RATE_MASK,
-				cs35l43->pdata.vpbr_rel_rate <<
-				CS35L43_VPBR_REL_RATE_SHIFT);
-	if (cs35l43->pdata.vpbr_wait)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_VPBR_CONFIG,
-				CS35L43_VPBR_WAIT_MASK,
-				cs35l43->pdata.vpbr_wait <<
-				CS35L43_VPBR_WAIT_SHIFT);
-	if (cs35l43->pdata.vpbr_atk_rate)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_VPBR_CONFIG,
-				CS35L43_VPBR_ATK_RATE_MASK,
-				cs35l43->pdata.vpbr_atk_rate <<
-				CS35L43_VPBR_ATK_RATE_SHIFT);
-	if (cs35l43->pdata.vpbr_atk_vol)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_VPBR_CONFIG,
-				CS35L43_VPBR_ATK_VOL_MASK,
-				cs35l43->pdata.vpbr_atk_vol <<
-				CS35L43_VPBR_ATK_VOL_SHIFT);
-	if (cs35l43->pdata.vpbr_max_att)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_VPBR_CONFIG,
-				CS35L43_VPBR_MAX_ATT_MASK,
-				cs35l43->pdata.vpbr_max_att <<
-				CS35L43_VPBR_MAX_ATT_SHIFT);
-	if (cs35l43->pdata.vpbr_thld)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_VPBR_CONFIG,
-				CS35L43_VPBR_THLD1_MASK,
-				cs35l43->pdata.vpbr_thld <<
-				CS35L43_VPBR_THLD1_SHIFT);
-	if (cs35l43->pdata.vpbr_enable)
-		regmap_update_bits(cs35l43->regmap,
-				CS35L43_BLOCK_ENABLES2,
-				CS35L43_VPBR_EN_MASK,
-				CS35L43_VPBR_EN_MASK);
+		if (!fields[i].setting)
+			continue;
+		ret = prot_expect(amp->regmap, fields[i].reg, mask, value << __ffs(mask));
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }
