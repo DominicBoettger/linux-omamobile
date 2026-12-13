@@ -230,8 +230,6 @@ static_assert(PAGE_SIZE >= PVR_MMU_BACKING_PAGE_SIZE);
  *                              table of any level.
  * @dma_addr: DMA address of this page.
  * @host_ptr: CPU address of this page.
- * @pvr_dev: The PowerVR device to which this page is associated. **For
- *           internal use only.**
  */
 struct pvr_mmu_backing_page {
 	dma_addr_t dma_addr;
@@ -1410,6 +1408,7 @@ struct pvr_page_table_ptr {
  * device-virtual mapping operations. Intended for use with a VM bind operation.
  */
 struct pvr_mmu_op_context {
+	/** @removed_pages: At least one page mapping was removed by this operation. */
 	bool removed_pages;
 
 	/** @mmu_ctx: The MMU context associated with the owning VM context. */
@@ -1418,24 +1417,24 @@ struct pvr_mmu_op_context {
 	/** @map: Data specifically for map operations. */
 	struct {
 		/**
-		 * @sgt: Scatter gather table containing pages pinned for use by
+		 * @map.sgt: Scatter gather table containing pages pinned for use by
 		 * this context - these are currently pinned when initialising
 		 * the VM bind operation.
 		 */
 		struct sg_table *sgt;
 
-		/** @sgt_offset: Byte offset in the backing scatter-gather table. */
+		/** @map.sgt_offset: Byte offset in the backing scatter-gather table. */
 		u64 sgt_offset;
 
 		/**
-		 * @l1_prealloc_tables: Preallocated l1 page table objects
+		 * @map.l1_prealloc_tables: Preallocated l1 page table objects
 		 * use by this context when creating a page mapping. Linked list
 		 * fully created during initialisation.
 		 */
 		struct pvr_page_table_l1 *l1_prealloc_tables;
 
 		/**
-		 * @l0_prealloc_tables: Preallocated l0 page table objects
+		 * @map.l0_prealloc_tables: Preallocated l0 page table objects
 		 * use by this context when creating a page mapping. Linked list
 		 * fully created during initialisation.
 		 */
@@ -1445,13 +1444,13 @@ struct pvr_mmu_op_context {
 	/** @unmap: Data specifically for unmap operations. */
 	struct {
 		/**
-		 * @l1_free_tables: Collects page table objects freed by unmap
+		 * @unmap.l1_free_tables: Collects page table objects freed by unmap
 		 * ops. Linked list empty at creation.
 		 */
 		struct pvr_page_table_l1 *l1_free_tables;
 
 		/**
-		 * @l0_free_tables: Collects page table objects freed by unmap
+		 * @unmap.l0_free_tables: Collects page table objects freed by unmap
 		 * ops. Linked list empty at creation.
 		 */
 		struct pvr_page_table_l0 *l0_free_tables;

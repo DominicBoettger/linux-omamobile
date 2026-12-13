@@ -63,13 +63,17 @@ struct pvr_vm_context {
 	/** @ref_count: Reference count of object. */
 	struct kref ref_count;
 
-	/* Laguna client VM: one file-close sentinel and one user for each
+	/**
+	 * @close_users: One file-close sentinel and one user for each
 	 * job that can still publish or has not yet retired. Fence owners
 	 * may keep the VM alive independently of these execution users.
 	 */
 	refcount_t close_users;
+	/** @close_requested: Whether a closer has claimed the file-close sentinel. */
 	bool close_requested;
+	/** @close_work: Tear down mappings after the last execution user leaves. */
 	struct work_struct close_work;
+	/** @retire: Keep detached page tables alive until invalidation completes. */
 	struct pvr_laguna_mmu_retirement retire;
 
 	/**
@@ -193,7 +197,7 @@ struct pvr_vm_gpuva {
 	/** @base: The wrapped drm_gpuva object. */
 	struct drm_gpuva base;
 
-	/* PM ranges are protected by the owning VM lock. */
+	/** @pm_ranges: PM ranges protected by the owning VM lock. */
 	struct hlist_head pm_ranges;
 };
 
@@ -232,6 +236,7 @@ static void pvr_vm_release_removed(struct pvr_laguna_mmu_retirement *retire)
  * struct pvr_vm_bind_op - Context of a map/unmap operation.
  */
 struct pvr_vm_bind_op {
+	/** @removed: Detached mappings retained until the MMU flush completes. */
 	struct pvr_vm_removed_mappings *removed;
 	/** @type: Map or unmap. */
 	enum pvr_vm_bind_type type;

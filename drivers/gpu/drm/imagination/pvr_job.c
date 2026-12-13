@@ -901,11 +901,12 @@ struct pvr_job_data {
 	/** @sync_op_count: Number of members of @sync_ops. */
 	u32 sync_op_count;
 
-	/* Previous users of this HWRT slice in the current submission. */
+	/** @previous_geom: Previous geometry job on this HWRT slice in this submission. */
 	struct pvr_job *previous_geom;
+	/** @previous_frag: Previous fragment job on this HWRT slice in this submission. */
 	struct pvr_job *previous_frag;
 
-	/* The last user reserves space for all fences published on this HWRT. */
+	/** @hwrt_fences: Fences to reserve on this HWRT, counted on its last user. */
 	u32 hwrt_fences;
 };
 

@@ -510,7 +510,7 @@ struct pvr_kccb_fence {
 	/** @node: Node used to insert the fence in the pvr_device::kccb::waiters list. */
 	struct list_head node;
 
-	/* Protected by kccb.ccb.lock until the job consumes the reservation. */
+	/** @reserved: Slot granted under kccb.ccb.lock and not yet consumed by the job. */
 	bool reserved;
 };
 
