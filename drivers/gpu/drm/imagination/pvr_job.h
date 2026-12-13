@@ -59,6 +59,9 @@ struct pvr_job {
 	 */
 	struct pvr_job *group_full;
 
+	/** @group_submitted: Geometry published both fragment jobs before geom.scheduled. */
+	bool group_submitted;
+
 	/** @cccb_fence: Fence used to wait for CCCB space. */
 	struct dma_fence *cccb_fence;
 
