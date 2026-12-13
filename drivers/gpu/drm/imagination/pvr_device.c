@@ -910,6 +910,7 @@ bool
 pvr_device_has_uapi_quirk(struct pvr_device *pvr_dev, u32 quirk)
 {
 	switch (quirk) {
+	case PVR_LAGUNA_QUIRK_D24S8:
 	case PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS:
 		return IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) &&
 		       pvr_dev->laguna &&
