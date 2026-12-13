@@ -16,6 +16,7 @@
 
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/interconnect/google,lga-irm.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/spmi/spmi.h>
@@ -2995,6 +2996,15 @@
 			arm,instdata-override;
 			arm,max-sid-bits = <8>;
 			status = "disabled";
+		};
+
+		/* IRM client window of the display controller (DPU). */
+		irm_dpu: interconnect@5361080 {
+			compatible = "google,lga-irm";
+			reg = <0x0 0x05361080 0x0 0x44>;
+			mboxes = <&goog_mba_cpm_iface>;
+			google,ack-bit = <1>;
+			#interconnect-cells = <2>;
 		};
 
 		gpu_pf_state: clock-controller@34813000 {
