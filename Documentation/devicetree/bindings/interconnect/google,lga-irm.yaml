@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/interconnect/google,lga-irm.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Tensor G5 (Laguna) IRM Bandwidth Voting
+
+maintainers:
+  - Dominic Böttger <dominic.boettger@inspirationlabs.com>
+
+description: |
+  Memory clients on Google Tensor G5 (Laguna) request bandwidth by writing
+  their needs into a client window of the IRM block and committing it.
+  Firmware arbitrates the votes of all clients and confirms each commit
+  with a message from the Central Power Manager (CPM). A node describes
+  one client window. Its interconnect has a read and a write master
+  towards memory; the first cell of a path endpoint selects the node
+  (dt-bindings/interconnect/google,lga-irm.h), the second the path tag
+  (0 default, 1 real-time).
+
+properties:
+  compatible:
+    const: google,lga-irm
+
+  reg:
+    maxItems: 1
+    description: The client window, including its control register.
+
+  mboxes:
+    maxItems: 1
+    description: Mailbox channel to the Google CPM interface
+
+  google,ack-bit:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 31
+    description: Bit of this client in the CPM commit completion mask.
+
+  '#interconnect-cells':
+    const: 2
+
+required:
+  - compatible
+  - reg
+  - mboxes
+  - google,ack-bit
+  - '#interconnect-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        interconnect@5361080 {
+            compatible = "google,lga-irm";
+            reg = <0x0 0x05361080 0x0 0x44>;
+            mboxes = <&goog_mba_cpm_iface>;
+            google,ack-bit = <1>;
+            #interconnect-cells = <2>;
+        };
+    };
