@@ -326,8 +326,15 @@ struct lga_aoc_cap_cfg {
 	u8 mic_mask;
 };
 
-/* Diagnostic ABI: four LE64 fields, no PCM payload. */
+/*
+ * Diagnostic ABI: four LE64 fields, no PCM payload. Kinds: 1 EP1 read
+ * (bytes consumed), 2 silence and 4 tone publication (bytes published so
+ * far), 3 microphone delivery (bytes so far), 5 open and 6 close of a
+ * stream of the run (bytes: 0 playback, 1 capture).
+ */
 #define DUPLEX_RECORDS 8192
+#define DUPLEX_OPEN	5
+#define DUPLEX_CLOSE	6
 struct duplex_record {
 	__le64 kind, before, commit, bytes;
 };
@@ -2128,9 +2135,12 @@ static int lga_aoc_pcm_open(struct snd_soc_component *component,
 	if (ret)
 		return ret;
 	ret = lga_aoc_stream_open(audio, st, substream);
-	if (ret)
+	if (ret) {
 		lga_aoc_run_leave(audio);
-	return ret;
+		return ret;
+	}
+	duplex_log(st, DUPLEX_OPEN, ktime_get_boottime_ns(), st == &audio->cap);
+	return 0;
 }
 
 static int lga_aoc_pcm_close(struct snd_soc_component *component,
@@ -2158,6 +2168,7 @@ static int lga_aoc_pcm_close(struct snd_soc_component *component,
 		memzero_explicit(st->scratch, LGA_AOC_AUDIO_PUMP_CHUNK_MAX);
 	}
 	st->substream = NULL;
+	duplex_log(st, DUPLEX_CLOSE, ktime_get_boottime_ns(), st == &audio->cap);
 	lga_aoc_run_leave(audio);
 	return ret;
 }
