@@ -747,21 +747,24 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 					 reply, ret);
 		}
 
+		/*
+		 * Compare the complete EP1 off packet before copying any reply.
+		 * An echo cannot establish the physical state of the source.
+		 */
+		if (off) {
+			const struct lga_aoc_cmd_out_source *stop = cmd_buf;
+			bool echo = clean && exact_tx && seq && stop->source == 1 &&
+				    ret == cmd_len && !memcmp(rx_buf, cmd_buf, cmd_len);
+
+			dev_info(audio->dev,
+				 "digital SOURCE off ep=%u clean=%u tx=%u seq=%u rx_id=%u rx_seq=%u reply=%d rx_type=%u rx_len=%zd hdr_len=%u echo_1_0=%u\n",
+				 stop->source, clean, exact_tx, seq, rx_id, rhdr->cntr,
+				 reply, rhdr->type, ret, le16_to_cpu(rhdr->len), echo);
+		}
+
 		if (rsp_buf && rsp_len)
 			memcpy(rsp_buf, rx_buf,
 			       min_t(size_t, ret, rsp_len));
-
-		/*
-		 * Never infer SOURCE-off from a balanced queue. Record only
-		 * metadata from this transaction before releasing the lock.
-		 * Preserve the existing transport semantics for forwarded IDs.
-		 */
-		if (off)
-			dev_info(audio->dev,
-				 "digital SOURCE off ep=%u clean=%u tx=%u seq=%u rx_id=%u rx_seq=%u reply=%d rx_type=%u rx_len=%zd hdr_len=%u\n",
-				 ((struct lga_aoc_cmd_out_source *)cmd_buf)->source,
-				 clean, exact_tx, seq, rx_id, rhdr->cntr, reply,
-				 rhdr->type, ret, le16_to_cpu(rhdr->len));
 
 		ret = reply < 0 ? -EREMOTEIO : 0;
 		goto out_unlock;
