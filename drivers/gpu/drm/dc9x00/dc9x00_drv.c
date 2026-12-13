@@ -863,10 +863,12 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	dc9x00_program_te_counters(pipe, mode);
 
+	/* Command mode sets only the urgent level; the enable bit belongs to
+	 * the video mode path and keeps its current value.
+	 */
 	urgent = readl(priv->base + DC9X00_SH_OUTPUT_URGENT_VALUE(id));
 	urgent = (urgent & ~DC9X00_URGENT_VALUE_MASK) |
-		 FIELD_PREP(DC9X00_URGENT_VALUE_MASK, 3) |
-		 DC9X00_URGENT_ENABLE;
+		 FIELD_PREP(DC9X00_URGENT_VALUE_MASK, 3);
 	writel(urgent, priv->base + DC9X00_SH_OUTPUT_URGENT_VALUE(id));
 
 	WRITE_ONCE(pipe->active, true);
