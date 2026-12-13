@@ -102,6 +102,43 @@ static void bin_load_with_unknown_blocks(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, readback, payload_data, payload_size_bytes);
 }
 
+static void bin_err_write_failed(struct kunit *test)
+{
+	const struct cs_dsp_mock_alg_def *alg = &cs_dsp_bin_err_test_mock_algs[0];
+	struct cs_dsp_test *priv = test->priv;
+	struct cs_dsp_test_local *local = priv->local;
+	struct wmfw_coeff_hdr *header;
+	struct wmfw_coeff_item *block;
+	struct firmware *bin;
+	u32 initial = 0, payload = 1, readback;
+	unsigned int reg;
+	int ret;
+
+	reg = cs_dsp_mock_base_addr_for_mem(priv, WMFW_ADSP2_YM);
+	KUNIT_ASSERT_EQ(test, regmap_raw_write(priv->dsp->regmap, reg, &initial,
+					       sizeof(initial)), 0);
+
+	cs_dsp_mock_bin_add_raw_block(local->bin_builder, alg->id, alg->ver,
+				      WMFW_ADSP2_XM, 0, 0, &payload, sizeof(payload));
+	cs_dsp_mock_bin_add_raw_block(local->bin_builder, alg->id, alg->ver,
+				      WMFW_ADSP2_YM, 0, 0, &payload, sizeof(payload));
+
+	bin = cs_dsp_mock_bin_get_firmware(local->bin_builder);
+	/* Keep the padding, but give regmap less than one register. */
+	header = (struct wmfw_coeff_hdr *)bin->data;
+	block = (struct wmfw_coeff_item *)&bin->data[le32_to_cpu(header->len)];
+	block->len = cpu_to_le32(1);
+
+	ret = cs_dsp_power_up(priv->dsp, local->wmfw, "wmfw", bin, "bin", "misc");
+	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+	KUNIT_EXPECT_FALSE(test, priv->dsp->booted);
+
+	/* The loader must stop before the following valid block. */
+	KUNIT_ASSERT_EQ(test, regmap_raw_read(priv->dsp->regmap, reg, &readback,
+					      sizeof(readback)), 0);
+	KUNIT_EXPECT_EQ(test, readback, initial);
+}
+
 /* Load a bin that doesn't have a valid magic marker. */
 static void bin_err_wrong_magic(struct kunit *test)
 {
@@ -571,6 +608,7 @@ KUNIT_ARRAY_PARAM(bin_test_block_types,
 
 static struct kunit_case cs_dsp_bin_err_test_cases[] = {
 	KUNIT_CASE(bin_load_with_unknown_blocks),
+	KUNIT_CASE(bin_err_write_failed),
 	KUNIT_CASE(bin_err_wrong_magic),
 	KUNIT_CASE(bin_err_too_short_for_header),
 	KUNIT_CASE(bin_err_bad_header_length),
