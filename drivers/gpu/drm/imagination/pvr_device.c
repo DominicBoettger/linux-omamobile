@@ -835,9 +835,6 @@ pvr_device_init(struct pvr_device *pvr_dev)
 	struct device *dev = drm_dev->dev;
 	int err;
 
-	/* Get the platform-specific data based on the compatible string. */
-	pvr_dev->device_data = of_device_get_match_data(dev);
-
 	/* Enable and initialize clocks required for the device to operate. */
 	err = pvr_device_clk_init(pvr_dev);
 	if (err)
