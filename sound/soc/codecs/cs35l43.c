@@ -1294,7 +1294,8 @@ static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 {
 	struct cs35l43_private *side[2] = { amp };
 	struct cs35l43_protection *p;
-	bool pdn = false;
+	bool pdn = false, pdn_side[2] = {};
+	unsigned int eint;
 	int n, i, ret = 0, err;
 
 	lockdep_assert_held(&rango_lock);
@@ -1320,12 +1321,27 @@ static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 	for (i = 0; i < n; i++) {
 		if (!side[i]->protection->pup_pending)
 			continue;
-		pdn = true;
+		pdn = pdn_side[i] = true;
 		err = cs35l43_patch(side[i], false, 0);
+		ret = ret ?: err;
+		/* Graphene cs35l43.c:1645: clear PDN_DONE, then expect it set. */
+		err = regmap_write(side[i]->regmap, CS35L43_IRQ1_EINT_1,
+				   CS35L43_MSM_PDN_DONE_EINT1_MASK);
 		ret = ret ?: err;
 	}
 	if (pdn)
 		usleep_range(1000, 1100);
+	/* A lost clear would let a stale bit pass below; GLOBAL goes off anyway. */
+	for (i = 0; i < n; i++) {
+		if (!pdn_side[i])
+			continue;
+		err = regmap_read_bypassed(side[i]->regmap, CS35L43_IRQ1_EINT_1, &eint);
+		if (!err && (eint & CS35L43_MSM_PDN_DONE_EINT1_MASK)) {
+			dev_err(side[i]->dev, "power-down: PDN_DONE set before GLOBAL clear\n");
+			err = -EIO;
+		}
+		ret = ret ?: err;
+	}
 	for (i = 0; i < n; i++) {
 		if (!pdn) {
 			err = prot_expect(side[i]->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0);
@@ -1336,8 +1352,19 @@ static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 		err = regmap_write(side[i]->regmap, CS35L43_GLOBAL_ENABLES, 0);
 		ret = ret ?: err;
 	}
+	if (pdn)
+		usleep_range(1000, 1100);
 	for (i = 0; i < n; i++) {
 		err = cs35l43_verify_off(side[i]->regmap);
+		ret = ret ?: err;
+		if (!pdn_side[i])
+			continue;
+		/* No AMP_CTRL retry: a missing PDN_DONE is an unverified shutdown. */
+		err = regmap_read_bypassed(side[i]->regmap, CS35L43_IRQ1_EINT_1, &eint);
+		if (!err && !(eint & CS35L43_MSM_PDN_DONE_EINT1_MASK)) {
+			dev_err(side[i]->dev, "power-down incomplete: PDN_DONE clear\n");
+			err = -EIO;
+		}
 		ret = ret ?: err;
 	}
 	for (i = 0; i < n; i++) {
@@ -1364,8 +1391,10 @@ static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 			p->pup_pending = false;
 		}
 	}
-	if (ret)
+	if (ret) {
 		dev_err(amp->dev, "stereo shutdown unverified: %d\n", ret);
+		cs35l43_cutoff_trip("unverified shutdown");
+	}
 	return fault ?: ret;
 }
 
