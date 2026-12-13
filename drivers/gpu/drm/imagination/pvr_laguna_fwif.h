@@ -59,7 +59,9 @@ static_assert(offsetof(struct pvr_laguna_cmd_ta, pr_fence) == 0xa0);
 struct pvr_laguna_cmd_3d {
 	struct rogue_fwif_cmd_geom_frag_shared shared;
 	u32 pipe_width;
-	u32 words_14[10];
+	u32 words_14[8];
+	u32 depth_clear;
+	u32 background_control;
 	u32 isp_view[2];
 	u32 isp_control[2];
 	u32 tiles_control[2];
