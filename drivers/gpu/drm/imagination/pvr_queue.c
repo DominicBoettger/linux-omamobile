@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright (c) 2023 Imagination Technologies Ltd. */
 
+#include <drm/drm_drv.h>
 #include <drm/drm_managed.h>
+#include <drm/drm_print.h>
 #include <drm/gpu_scheduler.h>
 #include <linux/overflow.h>
 
@@ -10,6 +12,7 @@
 #include "pvr_device.h"
 #include "pvr_drv.h"
 #include "pvr_job.h"
+#include "pvr_laguna.h"
 #include "pvr_queue.h"
 #include "pvr_trace.h"
 #include "pvr_vm.h"
@@ -22,6 +25,13 @@
 #define CTX_COMPUTE_CCCB_SIZE_LOG2 15
 #define CTX_FRAG_CCCB_SIZE_LOG2 15
 #define CTX_GEOM_CCCB_SIZE_LOG2 15
+
+/* An exported fence can drop its last context reference after platform
+ * remove. That release can also be the last DRM put on this very queue,
+ * so a DRM-managed action cannot synchronously destroy it either.
+ */
+static DEFINE_MUTEX(laguna_sched_lock);
+static struct workqueue_struct *laguna_sched_wq;
 #define CTX_TRANSFER_CCCB_SIZE_LOG2 15
 
 static int get_xfer_ctx_state_size(struct pvr_device *pvr_dev)
@@ -75,12 +85,23 @@ static int get_ctx_state_size(struct pvr_device *pvr_dev, enum drm_pvr_job_type 
 {
 	switch (type) {
 	case DRM_PVR_JOB_TYPE_GEOMETRY:
+		if (pvr_dev->laguna)
+			return sizeof(struct pvr_laguna_fwif_geomctx_state);
 		return sizeof(struct rogue_fwif_geom_ctx_state);
 	case DRM_PVR_JOB_TYPE_FRAGMENT:
+		if (pvr_dev->laguna)
+			return sizeof(struct pvr_laguna_fwif_fragctx_state);
 		return get_frag_ctx_state_size(pvr_dev);
 	case DRM_PVR_JOB_TYPE_COMPUTE:
+		if (pvr_dev->laguna)
+			return sizeof(struct pvr_laguna_fwif_computectx_state);
 		return sizeof(struct rogue_fwif_compute_ctx_state);
 	case DRM_PVR_JOB_TYPE_TRANSFER_FRAG:
+		/* A Laguna TDM context has no context state: the firmware's
+		 * TDM context is the common context alone.
+		 */
+		if (pvr_dev->laguna)
+			return 0;
 		return get_xfer_ctx_state_size(pvr_dev);
 	}
 
@@ -88,8 +109,26 @@ static int get_ctx_state_size(struct pvr_device *pvr_dev, enum drm_pvr_job_type 
 	return -EINVAL;
 }
 
-static u32 get_ctx_offset(enum drm_pvr_job_type type)
+static u32 get_ctx_offset(struct pvr_device *pvr_dev, enum drm_pvr_job_type type)
 {
+	if (pvr_dev->laguna) {
+		switch (type) {
+		case DRM_PVR_JOB_TYPE_GEOMETRY:
+			return offsetof(struct pvr_laguna_fwif_fwrendercontext,
+					geom_context);
+		case DRM_PVR_JOB_TYPE_FRAGMENT:
+			return offsetof(struct pvr_laguna_fwif_fwrendercontext,
+					frag_context);
+		case DRM_PVR_JOB_TYPE_COMPUTE:
+			return offsetof(struct pvr_laguna_fwif_fwcomputecontext,
+					cdm_context);
+		case DRM_PVR_JOB_TYPE_TRANSFER_FRAG:
+			return offsetof(struct pvr_laguna_fwif_fwtransfercontext,
+					tdm_context);
+		}
+		return 0;
+	}
+
 	switch (type) {
 	case DRM_PVR_JOB_TYPE_GEOMETRY:
 		return offsetof(struct rogue_fwif_fwrendercontext, geom_context);
@@ -305,7 +344,7 @@ pvr_queue_fence_init(struct dma_fence *f,
 	INIT_WORK(&fence->release_work, pvr_queue_fence_release_work);
 	dma_fence_init(&fence->base, fence_ops,
 		       &fence_ctx->lock, fence_ctx->id,
-		       atomic_inc_return(&fence_ctx->seqno));
+		       atomic64_inc_return(&fence_ctx->seqno));
 }
 
 /**
@@ -353,36 +392,56 @@ pvr_queue_fence_ctx_init(struct pvr_queue_fence_ctx *fence_ctx)
 {
 	spin_lock_init(&fence_ctx->lock);
 	fence_ctx->id = dma_fence_context_alloc(1);
-	atomic_set(&fence_ctx->seqno, 0);
+	atomic64_set(&fence_ctx->seqno, 0);
 }
 
-static u32 ufo_cmds_size(u32 elem_count)
+static u32 ufo_cmds_size(const struct pvr_cccb *cccb, u32 elem_count)
 {
 	/* We can pass at most ROGUE_FWIF_CCB_CMD_MAX_UFOS per UFO-related command. */
 	u32 full_cmd_count = elem_count / ROGUE_FWIF_CCB_CMD_MAX_UFOS;
 	u32 remaining_elems = elem_count % ROGUE_FWIF_CCB_CMD_MAX_UFOS;
 	u32 size = full_cmd_count *
-		   pvr_cccb_get_size_of_cmd_with_hdr(ROGUE_FWIF_CCB_CMD_MAX_UFOS *
-						     sizeof(struct rogue_fwif_ufo));
+		   pvr_cccb_get_size_of_cmd_with_hdr_for(cccb,
+							 ROGUE_FWIF_CCB_CMD_MAX_UFOS *
+							 sizeof(struct rogue_fwif_ufo));
 
 	if (remaining_elems) {
-		size += pvr_cccb_get_size_of_cmd_with_hdr(remaining_elems *
-							  sizeof(struct rogue_fwif_ufo));
+		size += pvr_cccb_get_size_of_cmd_with_hdr_for(cccb,
+							      remaining_elems *
+							      sizeof(struct rogue_fwif_ufo));
 	}
 
 	return size;
 }
 
-static u32 job_cmds_size(struct pvr_job *job, u32 ufo_wait_count)
+static bool uses_laguna_abi41(const struct pvr_cccb *cccb)
 {
+	return IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) && cccb->laguna;
+}
+
+static u32 job_cmds_size(const struct pvr_cccb *cccb, struct pvr_job *job, u32 ufo_wait_count)
+{
+	u32 pr_fence_size = 0;
+	u32 full_size = 0;
+
+	if (job->group_full)
+		full_size = pvr_cccb_get_size_of_cmd_with_hdr_for(cccb, job->group_full->cmd_len) +
+			    ufo_cmds_size(cccb, 1);
+
+	if (job->paired_job && job->type == DRM_PVR_JOB_TYPE_FRAGMENT) {
+		if (uses_laguna_abi41(cccb))
+			pr_fence_size = ufo_cmds_size(cccb, 1);
+		else
+			ufo_wait_count++;
+	}
+
 	/*
-	 * One UFO command per native fence this job will be waiting on (unless any are
-	 * signaled by the time the job is submitted), plus a command for the job itself,
-	 * plus one UFO command for the fence signaling.
+	 * Batch ordinary waits, then reserve the job payload and its completion update.
+	 * ABI 41 puts the paired geometry wait in a separate PR command.
 	 */
-	return ufo_cmds_size(ufo_wait_count) +
-	       pvr_cccb_get_size_of_cmd_with_hdr(job->cmd_len) +
-	       ufo_cmds_size(1);
+	return ufo_cmds_size(cccb, ufo_wait_count) + pr_fence_size + full_size +
+	       pvr_cccb_get_size_of_cmd_with_hdr_for(cccb, job->cmd_len) +
+	       ufo_cmds_size(cccb, 1);
 }
 
 static bool
@@ -394,41 +453,47 @@ is_paired_job_fence(struct dma_fence *fence, struct pvr_job *job)
 	       &job->paired_job->base.s_fence->scheduled == fence;
 }
 
-/**
- * job_count_remaining_native_deps() - Count the number of non-signaled native dependencies.
- * @job: Job to operate on.
- *
- * Returns: Number of non-signaled native deps remaining.
+/* A scheduled native dependency may still need a wait in the client ring.
+ * Keep the first hardware fence in case these waits themselves prevent the
+ * sequence fitting. The job owns the dependencies throughout this check.
  */
-static unsigned long job_count_remaining_native_deps(struct pvr_job *job)
+static bool pvr_queue_job_fits(struct pvr_queue *queue, struct pvr_job *job,
+			       struct dma_fence **wait)
 {
-	unsigned long remaining_count = 0;
-	struct dma_fence *fence = NULL;
+	struct dma_fence *first = NULL, *fence;
 	unsigned long index;
+	u32 waits = 0, bytes;
 
 	xa_for_each(&job->base.dependencies, index, fence) {
-		struct pvr_queue_fence *jfence;
+		struct pvr_queue_fence *native;
 
-		if (is_paired_job_fence(fence, job)) {
-			/*
-			 * A fence between paired jobs won't resolve to a pvr_queue_fence (i.e.
-			 * be backed by a UFO) until the jobs have been submitted, together.
-			 * The submitting code will insert a partial render fence command for this.
-			 */
-			WARN_ON(dma_fence_is_signaled(fence));
-			remaining_count++;
-			continue;
-		}
-
-		jfence = to_pvr_queue_job_fence(fence);
-		if (!jfence)
+		if (is_paired_job_fence(fence, job))
 			continue;
 
-		if (!dma_fence_is_signaled(&jfence->base))
-			remaining_count++;
+		native = to_pvr_queue_job_fence(fence);
+		if (!native || dma_fence_is_signaled(&native->base))
+			continue;
+
+		if (!first)
+			first = &native->base;
+		/* Even the UFO payload alone would exceed the ring. */
+		if (++waits > queue->cccb.size / sizeof(struct rogue_fwif_ufo))
+			break;
 	}
 
-	return remaining_count;
+	bytes = job_cmds_size(&queue->cccb, job, waits);
+	if (pvr_cccb_cmdseq_fits(&queue->cccb, bytes)) {
+		job->cccb_bytes = bytes;
+		return true;
+	}
+
+	/* Do not wait for space in an empty ring when wrapping this many
+	 * native waits could exhaust it. Wait for one of the source jobs
+	 * instead. The next prepare will omit its completed UFO.
+	 */
+	if (wait && first && !pvr_cccb_cmdseq_can_fit(&queue->cccb, bytes))
+		*wait = dma_fence_get(first);
+	return false;
 }
 
 /**
@@ -447,23 +512,22 @@ static struct dma_fence *
 pvr_queue_get_job_cccb_fence(struct pvr_queue *queue, struct pvr_job *job)
 {
 	struct pvr_queue_fence *cccb_fence;
-	unsigned int native_deps_remaining;
-
-	/* If the fence is NULL, that means we already checked that we had
-	 * enough space in the cccb for our job.
-	 */
-	if (!job->cccb_fence)
-		return NULL;
+	struct dma_fence *wait = NULL;
 
 	mutex_lock(&queue->cccb_fence_ctx.job_lock);
+	/* An IRQ may already have admitted the job and dropped this fence. */
+	if (!job->cccb_fence)
+		goto out_unlock;
 
 	/* Count remaining native dependencies and check if the job fits in the CCCB. */
-	native_deps_remaining = job_count_remaining_native_deps(job);
-	if (pvr_cccb_cmdseq_fits(&queue->cccb, job_cmds_size(job, native_deps_remaining))) {
+	if (pvr_queue_job_fits(queue, job, &wait)) {
 		pvr_queue_fence_put(job->cccb_fence);
 		job->cccb_fence = NULL;
 		goto out_unlock;
 	}
+
+	if (wait)
+		goto out_unlock;
 
 	/* There should be no job attached to the CCCB fence context:
 	 * drm_sched_entity guarantees that jobs are submitted one at a time.
@@ -477,43 +541,12 @@ pvr_queue_get_job_cccb_fence(struct pvr_queue *queue, struct pvr_job *job)
 	cccb_fence = container_of(job->cccb_fence, struct pvr_queue_fence, base);
 	if (!WARN_ON(cccb_fence->queue))
 		pvr_queue_cccb_fence_init(job->cccb_fence, queue);
+	wait = dma_fence_get(job->cccb_fence);
 
 out_unlock:
 	mutex_unlock(&queue->cccb_fence_ctx.job_lock);
 
-	return dma_fence_get(job->cccb_fence);
-}
-
-/**
- * pvr_queue_get_job_kccb_fence() - Get the KCCB fence attached to a job.
- * @queue: The queue this job will be submitted to.
- * @job: The job to get the KCCB fence on.
- *
- * The KCCB fence is a synchronization primitive allowing us to delay job
- * submission until there's enough space in the KCCB to submit the job.
- *
- * Return:
- *  * NULL if there's enough space in the KCCB to submit this job, or
- *  * A valid dma_fence object otherwise.
- */
-static struct dma_fence *
-pvr_queue_get_job_kccb_fence(struct pvr_queue *queue, struct pvr_job *job)
-{
-	struct pvr_device *pvr_dev = queue->ctx->pvr_dev;
-	struct dma_fence *kccb_fence = NULL;
-
-	/* If the fence is NULL, that means we already checked that we had
-	 * enough space in the KCCB for our job.
-	 */
-	if (!job->kccb_fence)
-		return NULL;
-
-	if (!WARN_ON(job->kccb_fence->ops)) {
-		kccb_fence = pvr_kccb_reserve_slot(pvr_dev, job->kccb_fence);
-		job->kccb_fence = NULL;
-	}
-
-	return kccb_fence;
+	return wait;
 }
 
 static struct dma_fence *
@@ -546,8 +579,26 @@ pvr_queue_get_paired_frag_job_dep(struct pvr_job *job)
 
 	/* Initialize the paired fragment job's done_fence, so we can signal it. */
 	pvr_queue_job_fence_init(frag_job->done_fence, frag_queue);
+	if (frag_job->group_full)
+		pvr_queue_job_fence_init(frag_job->group_full->done_fence, frag_queue);
 
 	return pvr_queue_get_job_cccb_fence(frag_queue, frag_job);
+}
+
+/* Entity kill also signals geom.scheduled, even if geometry never ran.
+ * Give an unsubmitted fragment a valid failed fence before job_begin
+ * exposes it to the IRQ's pending-list walk. Keep an earlier PM error.
+ */
+static void pvr_laguna_prepare_companion(struct pvr_job *job, struct pvr_queue *queue)
+{
+	if (READ_ONCE(job->paired_job->group_submitted))
+		return;
+
+	pvr_queue_job_fence_init(job->done_fence, queue);
+	if (!dma_fence_is_signaled(job->done_fence)) {
+		dma_fence_set_error(job->done_fence, -ECANCELED);
+		dma_fence_signal(job->done_fence);
+	}
 }
 
 /**
@@ -565,15 +616,13 @@ pvr_queue_prepare_job(struct drm_sched_job *sched_job,
 	struct pvr_job *job = container_of(sched_job, struct pvr_job, base);
 	struct pvr_queue *queue = container_of(s_entity, struct pvr_queue, entity);
 	struct dma_fence *internal_dep = NULL;
+	int idx;
 
 	if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT && job->paired_job) {
-		/*
-		 * This will be called on a paired fragment job after being submitted
-		 * to the firmware as part of the paired geometry job's submission.
-		 * We can tell if this is the case and bail early from whether run_job()
-		 * has been called on the geometry job, which would issue a pm ref on
-		 * this job as well.
-		 */
+		if (uses_laguna_abi41(&queue->cccb)) {
+			pvr_laguna_prepare_companion(job, queue);
+			return NULL;
+		}
 		if (job->has_pm_ref)
 			return NULL;
 	}
@@ -588,25 +637,24 @@ pvr_queue_prepare_job(struct drm_sched_job *sched_job,
 	/* CCCB fence is used to make sure we have enough space in the CCCB to
 	 * submit our commands.
 	 */
+	/* Unplug drains prepare as well as run_job: no new waiter can be
+	 * installed after the disconnect sweep, and no ring is read after fini.
+	 */
+	if (job->pvr_dev->laguna && !drm_dev_enter(from_pvr_device(job->pvr_dev), &idx))
+		return NULL;
 	internal_dep = pvr_queue_get_job_cccb_fence(queue, job);
 
-	/* KCCB fence is used to make sure we have a KCCB slot to queue our
-	 * CMD_KICK.
-	 */
-	if (!internal_dep)
-		internal_dep = pvr_queue_get_job_kccb_fence(queue, job);
-
-	/* Any extra internal dependency should be added here, using the following
-	 * pattern:
-	 *
-	 *	if (!internal_dep)
-	 *		internal_dep = pvr_queue_get_job_xxxx_fence(queue, job);
-	 */
-
-	/* The paired job fence should come last, when everything else is ready. */
 	if (!internal_dep)
 		internal_dep = pvr_queue_get_paired_frag_job_dep(job);
 
+	/* Claim one kernel-ring slot per kick, after both client rings and
+	 * the paired fragment's dependencies are ready.
+	 */
+	if (!internal_dep && job->kccb_fence)
+		internal_dep = pvr_kccb_reserve_slot(job->pvr_dev, job->kccb_fence);
+
+	if (job->pvr_dev->laguna)
+		drm_dev_exit(idx);
 	return internal_dep;
 }
 
@@ -614,7 +662,7 @@ pvr_queue_prepare_job(struct drm_sched_job *sched_job,
  * pvr_queue_update_active_state_locked() - Update the queue active state.
  * @queue: Queue to update the state on.
  *
- * Locked version of pvr_queue_update_active_state(). Must be called with
+ * Must be called with
  * pvr_device::queue::lock held.
  */
 static void pvr_queue_update_active_state_locked(struct pvr_queue *queue)
@@ -636,26 +684,16 @@ static void pvr_queue_update_active_state_locked(struct pvr_queue *queue)
 		list_move_tail(&queue->node, &pvr_dev->queues.active);
 }
 
-/**
- * pvr_queue_update_active_state() - Update the queue active state.
- * @queue: Queue to update the state on.
- *
- * Active state is based on the in_flight_job_count value.
- *
- * Updating the active state implies moving the queue in or out of the
- * active queue list, which also defines whether the queue is checked
- * or not when a FW event is received.
- *
- * This function should be called any time a job is submitted or it done
- * fence is signaled.
- */
-static void pvr_queue_update_active_state(struct pvr_queue *queue)
+static void pvr_queue_write_job_update(struct pvr_queue *queue, struct pvr_job *job)
 {
-	struct pvr_device *pvr_dev = queue->ctx->pvr_dev;
+	struct rogue_fwif_ufo update;
 
-	mutex_lock(&pvr_dev->queues.lock);
-	pvr_queue_update_active_state_locked(queue);
-	mutex_unlock(&pvr_dev->queues.lock);
+	pvr_cccb_write_command_with_header(&queue->cccb, job->fw_ccb_cmd_type,
+					   job->cmd_len, job->cmd, job->id, job->id);
+	pvr_fw_object_get_fw_addr(queue->timeline_ufo.fw_obj, &update.addr);
+	update.value = job->done_fence->seqno;
+	pvr_cccb_write_command_with_header(&queue->cccb, ROGUE_FWIF_CCB_CMD_TYPE_UPDATE,
+					   sizeof(update), &update, 0, 0);
 }
 
 static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
@@ -663,19 +701,21 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 	struct pvr_queue *queue = container_of(job->base.sched, struct pvr_queue, scheduler);
 	struct rogue_fwif_ufo ufos[ROGUE_FWIF_CCB_CMD_MAX_UFOS];
 	struct pvr_cccb *cccb = &queue->cccb;
+	bool laguna_abi41 = uses_laguna_abi41(cccb);
+	u32 wait_cmd = laguna_abi41 ? ROGUE_FWIF_CCB_CMD_TYPE_FENCE :
+				      ROGUE_FWIF_CCB_CMD_TYPE_FENCE_PR;
 	struct pvr_queue_fence *jfence;
 	struct dma_fence *fence;
 	unsigned long index;
 	u32 ufo_count = 0;
 
-	/* We need to add the queue to the active list before updating the CCCB,
-	 * otherwise we might miss the FW event informing us that something
-	 * happened on this queue.
-	 */
-	atomic_inc(&queue->in_flight_job_count);
-	pvr_queue_update_active_state(queue);
+	if (cccb->laguna)
+		pvr_cccb_begin_cmdseq(cccb, job->cccb_bytes);
 
 	xa_for_each(&job->base.dependencies, index, fence) {
+		if (is_paired_job_fence(fence, job))
+			continue;
+
 		jfence = to_pvr_queue_job_fence(fence);
 		if (!jfence)
 			continue;
@@ -689,13 +729,21 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 		ufos[ufo_count++].value = jfence->base.seqno;
 
 		if (ufo_count == ARRAY_SIZE(ufos)) {
-			pvr_cccb_write_command_with_header(cccb, ROGUE_FWIF_CCB_CMD_TYPE_FENCE_PR,
+			pvr_cccb_write_command_with_header(cccb, wait_cmd,
 							   sizeof(ufos), ufos, 0, 0);
 			ufo_count = 0;
 		}
 	}
 
 	if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT && job->paired_job) {
+		/* The ABI-41 PR fence has exactly one UFO in the 3D CCB. */
+		if (laguna_abi41 && ufo_count) {
+			pvr_cccb_write_command_with_header(cccb, wait_cmd,
+							   sizeof(ufos[0]) * ufo_count,
+							   ufos, 0, 0);
+			ufo_count = 0;
+		}
+		wait_cmd = ROGUE_FWIF_CCB_CMD_TYPE_FENCE_PR;
 		/*
 		 * The loop above will only process dependencies backed by a UFO i.e. with
 		 * a valid parent fence assigned, but the paired job dependency won't have
@@ -711,40 +759,144 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 	}
 
 	if (ufo_count) {
-		pvr_cccb_write_command_with_header(cccb, ROGUE_FWIF_CCB_CMD_TYPE_FENCE_PR,
+		pvr_cccb_write_command_with_header(cccb, wait_cmd,
 						   sizeof(ufos[0]) * ufo_count, ufos, 0, 0);
 	}
 
 	if (job->type == DRM_PVR_JOB_TYPE_GEOMETRY && job->paired_job) {
-		struct rogue_fwif_cmd_geom *cmd = job->cmd;
+		struct rogue_fwif_ufo *pr_fence;
 
-		/* Reference value for the partial render test is the current queue fence
-		 * seqno minus one.
-		 */
-		pvr_fw_object_get_fw_addr(queue->timeline_ufo.fw_obj,
-					  &cmd->partial_render_geom_frag_fence.addr);
-		cmd->partial_render_geom_frag_fence.value = job->done_fence->seqno - 1;
+		if (laguna_abi41) {
+			struct pvr_laguna_cmd_ta *cmd = job->cmd;
+
+			pr_fence = &cmd->pr_fence;
+		} else {
+			struct rogue_fwif_cmd_geom *cmd = job->cmd;
+
+			pr_fence = &cmd->partial_render_geom_frag_fence;
+		}
+
+		/* The paired FENCE_PR waits for the next value of this same UFO. */
+		pvr_fw_object_get_fw_addr(queue->timeline_ufo.fw_obj, &pr_fence->addr);
+		pr_fence->value = job->done_fence->seqno - 1;
 	}
 
-	/* Submit job to FW */
-	pvr_cccb_write_command_with_header(cccb, job->fw_ccb_cmd_type, job->cmd_len, job->cmd,
-					   job->id, job->id);
+	pvr_queue_write_job_update(queue, job);
+	if (job->group_full)
+		pvr_queue_write_job_update(queue, job->group_full);
+}
 
-	/* Update command to signal the job fence. */
-	pvr_fw_object_get_fw_addr(queue->timeline_ufo.fw_obj, &ufos[0].addr);
-	ufos[0].value = job->done_fence->seqno;
-	pvr_cccb_write_command_with_header(cccb, ROGUE_FWIF_CCB_CMD_TYPE_UPDATE,
-					   sizeof(ufos[0]), ufos, 0, 0);
+/* queues.lock serializes the IRQ and a paired job catching up in run_job.
+ * The reset path takes the queue off the active/idle lists before taking
+ * exclusive ownership of pending jobs.
+ */
+static bool pvr_queue_complete_job(struct pvr_queue *queue, struct pvr_job *job, u32 seqno)
+{
+	if (!job->fw_published || (s32)(seqno - lower_32_bits(job->done_fence->seqno)) < 0)
+		return false;
+
+	if (!dma_fence_is_signaled(job->done_fence)) {
+		if (queue->ctx->pvr_dev->laguna) {
+			if (job->done_fence->seqno > queue->host_signaled_seqno)
+				WRITE_ONCE(job->fw_retired, true);
+			else
+				dma_fence_set_error(job->done_fence, -EIO);
+			/* The firmware skipped or reset this job's work. */
+			if (queue->reset_error_seqno &&
+			    job->done_fence->seqno >= queue->reset_error_seqno)
+				dma_fence_set_error(job->done_fence, -EIO);
+		}
+		dma_fence_signal(job->done_fence);
+		pvr_job_release_pm_ref(job);
+		atomic_dec(&queue->in_flight_job_count);
+	}
+	return true;
+}
+
+static void pvr_laguna_check_paired_completion(struct pvr_job *job)
+{
+	struct pvr_device *dev = job->pvr_dev;
+	struct pvr_queue *queue = job->ctx->queues.fragment;
+
+	/* The combined kick can finish before drm_sched_job_begin() puts
+	 * this fragment on pending_list. The only completion IRQ may have
+	 * already inspected that list. Check the same FW timeline again.
+	 */
+	mutex_lock(&dev->queues.lock);
+	if (!list_empty(&queue->node)) {
+		pvr_queue_complete_job(queue, job, READ_ONCE(*queue->timeline_ufo.value));
+		pvr_queue_update_active_state_locked(queue);
+	}
+	mutex_unlock(&dev->queues.lock);
+}
+
+/*
+ * The client woff is private to the queue writer until the KCCB kick
+ * publishes it. A rejected kick can therefore discard the entire group,
+ * including wrap padding. G waits for the preceding fragment's scheduled
+ * fence (signaled after run_job returns). The paired fragment in turn waits
+ * for G.scheduled and blocks later writes from its entity until then.
+ */
+static int pvr_queue_publish_jobs(struct pvr_job *job)
+{
+	struct pvr_device *dev = job->pvr_dev;
+	struct pvr_queue *queue = container_of(job->base.sched, struct pvr_queue, scheduler);
+	struct pvr_job *frag = job->paired_job;
+	struct pvr_queue *frag_queue = frag ? job->ctx->queues.fragment : NULL;
+	u32 saved_woff = queue->cccb.write_offset;
+	u32 saved_frag_woff = frag ? frag_queue->cccb.write_offset : 0;
+	u32 ctx_addr = pvr_context_get_fw_addr(job->ctx);
+	int err;
+
+	pvr_queue_submit_job_to_cccb(job);
+	if (frag)
+		pvr_queue_submit_job_to_cccb(frag);
+
+	/* An IRQ may arrive as soon as the doorbell is written. Pair the
+	 * publication with active-list insertion before it can inspect jobs.
+	 */
+	mutex_lock(&dev->queues.lock);
+	if (frag)
+		err = pvr_cccb_send_kccb_combined_kick(dev, &queue->cccb, &frag_queue->cccb,
+						       ctx_addr + queue->ctx_offset,
+						       ctx_addr + frag_queue->ctx_offset,
+						       job->hwrt, !frag->group_full &&
+						       frag->fw_ccb_cmd_type ==
+						       ROGUE_FWIF_CCB_CMD_TYPE_FRAG_PR, &job->kick_epoch);
+	else
+		err = pvr_cccb_send_kccb_kick(dev, &queue->cccb, ctx_addr + queue->ctx_offset,
+					      job->hwrt, &job->kick_epoch);
+	if (err) {
+		queue->cccb.write_offset = saved_woff;
+		if (frag)
+			frag_queue->cccb.write_offset = saved_frag_woff;
+	} else {
+		job->fw_published = true;
+		atomic_inc(&queue->in_flight_job_count);
+		pvr_queue_update_active_state_locked(queue);
+		if (frag) {
+			frag->fw_published = true;
+			frag->kick_epoch = job->kick_epoch;
+			if (frag->group_full) {
+				frag->group_full->fw_published = true;
+				frag->group_full->kick_epoch = job->kick_epoch;
+			}
+			atomic_add(frag->group_full ? 2 : 1, &frag_queue->in_flight_job_count);
+			pvr_queue_update_active_state_locked(frag_queue);
+		}
+	}
+	mutex_unlock(&dev->queues.lock);
+	return err;
 }
 
 /**
- * pvr_queue_run_job() - Submit a job to the FW.
+ * pvr_queue_submit_job() - Submit a job to the FW.
  * @sched_job: The job to submit.
  *
  * This function is called when all non-native dependencies have been met and
  * when the commands resulting from this job are guaranteed to fit in the CCCB.
  */
-static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
+static struct dma_fence *pvr_queue_submit_job(struct drm_sched_job *sched_job)
 {
 	struct pvr_job *job = container_of(sched_job, struct pvr_job, base);
 	struct pvr_device *pvr_dev = job->pvr_dev;
@@ -756,6 +908,11 @@ static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
 	 */
 	if (job->paired_job && job->type == DRM_PVR_JOB_TYPE_FRAGMENT &&
 	    job->done_fence->ops) {
+		if (pvr_dev->laguna && IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) &&
+		    !READ_ONCE(job->paired_job->group_submitted))
+			return ERR_PTR(job->done_fence->error ?: -ECANCELED);
+		if (pvr_dev->laguna)
+			pvr_laguna_check_paired_completion(job);
 		return dma_fence_get(job->done_fence);
 	}
 
@@ -771,55 +928,172 @@ static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
 		return ERR_PTR(-EINVAL);
 
 	err = pvr_job_get_pm_ref(job);
-	if (WARN_ON(err))
-		return ERR_PTR(err);
+	if (err)
+		goto err_cancel_slot;
 
 	if (job->paired_job) {
 		err = pvr_job_get_pm_ref(job->paired_job);
-		if (WARN_ON(err))
-			return ERR_PTR(err);
+		if (err) {
+			pvr_job_release_pm_ref(job);
+			goto err_cancel_slot;
+		}
 	}
 
-	/* Submit our job to the CCCB */
-	pvr_queue_submit_job_to_cccb(job);
+	if (job->paired_job && job->paired_job->group_full) {
+		err = pvr_job_get_pm_ref(job->paired_job->group_full);
+		if (err) {
+			pvr_job_release_pm_ref(job->paired_job);
+			pvr_job_release_pm_ref(job);
+			goto err_cancel_slot;
+		}
+	}
 
+	/* The reserved send below consumes the slot. */
+	pvr_kccb_fence_put(job->kccb_fence);
+	job->kccb_fence = NULL;
+
+	if (job->paired_job && job->paired_job->group_full)
+		pvr_laguna_demand_hint(pvr_dev);
+
+	err = pvr_queue_publish_jobs(job);
+	if (err) {
+		pvr_job_release_pm_ref(job);
+		if (job->paired_job) {
+			pvr_job_release_pm_ref(job->paired_job);
+			if (job->paired_job->group_full)
+				pvr_job_release_pm_ref(job->paired_job->group_full);
+		}
+		goto err_companions;
+	}
+
+	trace_pvr_job_submit_fw(job);
 	if (job->paired_job) {
-		struct pvr_job *geom_job = job;
-		struct pvr_job *frag_job = job->paired_job;
-		struct pvr_queue *geom_queue = job->ctx->queues.geometry;
-		struct pvr_queue *frag_queue = job->ctx->queues.fragment;
+		struct pvr_job *full = job->paired_job->group_full;
 
-		/* Submit the fragment job along the geometry job and send a combined kick. */
-		pvr_queue_submit_job_to_cccb(frag_job);
-		pvr_cccb_send_kccb_combined_kick(pvr_dev,
-						 &geom_queue->cccb, &frag_queue->cccb,
-						 pvr_context_get_fw_addr(geom_job->ctx) +
-						 geom_queue->ctx_offset,
-						 pvr_context_get_fw_addr(frag_job->ctx) +
-						 frag_queue->ctx_offset,
-						 job->hwrt,
-						 frag_job->fw_ccb_cmd_type ==
-						 ROGUE_FWIF_CCB_CMD_TYPE_FRAG_PR);
+		trace_pvr_job_submit_fw(job->paired_job);
+		if (full) {
+			struct pvr_context *ctx = job->ctx;
 
-		trace_pvr_job_submit_fw(geom_job);
-		trace_pvr_job_submit_fw(frag_job);
-	} else {
-		struct pvr_queue *queue = container_of(job->base.sched,
-						       struct pvr_queue, scheduler);
-
-		pvr_cccb_send_kccb_kick(pvr_dev, &queue->cccb,
-					pvr_context_get_fw_addr(job->ctx) + queue->ctx_offset,
-					job->hwrt);
-
-		trace_pvr_job_submit_fw(job);
+			dma_fence_put(ctx->last_group_scheduled);
+			ctx->last_group_scheduled = dma_fence_get(&full->base.s_fence->scheduled);
+			WRITE_ONCE(job->group_submitted, true);
+			trace_pvr_job_submit_fw(full);
+		}
 	}
 
 	return dma_fence_get(job->done_fence);
+
+err_cancel_slot:
+	pvr_kccb_cancel_job_slot(pvr_dev, job->kccb_fence);
+	job->kccb_fence = NULL;
+err_companions:
+	if (job->paired_job) {
+		/* The paired scheduler takes this fence as its parent. There
+		 * will be no fragment interrupt for an unsubmitted kick.
+		 */
+		dma_fence_set_error(job->paired_job->done_fence, err);
+		dma_fence_signal(job->paired_job->done_fence);
+		if (job->paired_job->group_full) {
+			struct dma_fence *done = job->paired_job->group_full->done_fence;
+
+			dma_fence_set_error(done, err);
+			dma_fence_signal(done);
+		}
+	}
+	return ERR_PTR(err);
+}
+
+static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
+{
+	struct pvr_job *job = container_of(sched_job, struct pvr_job, base);
+	struct pvr_device *dev = job->pvr_dev;
+	struct dma_fence *f;
+	int idx;
+
+	if (!dev->laguna)
+		return pvr_queue_submit_job(sched_job);
+	if (drm_dev_enter(from_pvr_device(dev), &idx)) {
+		f = pvr_queue_submit_job(sched_job);
+		drm_dev_exit(idx);
+		return f;
+	}
+
+	/* A combined kick may already own the companion's PM reference
+	 * and in-flight count. Its IRQ or timeout still owns completion.
+	 */
+	if (job->fw_published)
+		return dma_fence_get(job->done_fence);
+	pvr_kccb_cancel_job_slot(dev, job->kccb_fence);
+	job->kccb_fence = NULL;
+	return ERR_PTR(-ENODEV);
+}
+
+/* Return the CCCB waiter's reference to be put outside queues.lock. */
+static struct pvr_job *pvr_queue_disconnect_waiter(struct pvr_queue *queue)
+{
+	struct pvr_job *job;
+
+	mutex_lock(&queue->cccb_fence_ctx.job_lock);
+	job = queue->cccb_fence_ctx.job;
+	if (job) {
+		queue->cccb_fence_ctx.job = NULL;
+		dma_fence_set_error(job->cccb_fence, -ENODEV);
+		dma_fence_signal(job->cccb_fence);
+		pvr_queue_fence_put(job->cccb_fence);
+		job->cccb_fence = NULL;
+	}
+	mutex_unlock(&queue->cccb_fence_ctx.job_lock);
+	return job;
+}
+
+static void pvr_queue_disconnect_list(struct list_head *queues, struct list_head *cancelled)
+{
+	struct pvr_queue *queue;
+
+	list_for_each_entry(queue, queues, node) {
+		struct pvr_job *job = pvr_queue_disconnect_waiter(queue);
+
+		/* The waiter reference prevents final put from using retire_node. */
+		if (job)
+			list_add_tail(&job->retire_node, cancelled);
+	}
+}
+
+void pvr_queue_device_unplug(struct pvr_device *dev)
+{
+	struct pvr_job *job, *next;
+	LIST_HEAD(cancelled);
+
+	drm_dev_unplug(from_pvr_device(dev));
+	pvr_laguna_demand_pause(dev, true);
+	pvr_kccb_disconnect_waiters(dev);
+
+	mutex_lock(&dev->queues.lock);
+	pvr_queue_disconnect_list(&dev->queues.active, &cancelled);
+	pvr_queue_disconnect_list(&dev->queues.idle, &cancelled);
+	mutex_unlock(&dev->queues.lock);
+
+	list_for_each_entry_safe(job, next, &cancelled, retire_node) {
+		list_del_init(&job->retire_node);
+		pvr_job_put(job);
+	}
 }
 
 static void pvr_queue_stop(struct pvr_queue *queue, struct pvr_job *bad_job)
 {
 	drm_sched_stop(&queue->scheduler, bad_job ? &bad_job->base : NULL);
+}
+
+/* Do not mistake a host-forced update for firmware retirement, including
+ * at the 32-bit wire wrap or for a companion not yet on pending_list.
+ */
+static void pvr_queue_force_timeline_locked(struct pvr_queue *queue)
+{
+	u64 seqno = atomic64_read(&queue->job_fence_ctx.seqno);
+
+	lockdep_assert_held(&queue->ctx->pvr_dev->queues.lock);
+	queue->host_signaled_seqno = seqno;
+	WRITE_ONCE(*queue->timeline_ufo.value, lower_32_bits(seqno));
 }
 
 static void pvr_queue_start(struct pvr_queue *queue)
@@ -829,7 +1103,7 @@ static void pvr_queue_start(struct pvr_queue *queue)
 	/* Make sure we CPU-signal the UFO object, so other queues don't get
 	 * blocked waiting on it.
 	 */
-	*queue->timeline_ufo.value = atomic_read(&queue->job_fence_ctx.seqno);
+	pvr_queue_force_timeline_locked(queue);
 
 	list_for_each_entry(job, &queue->scheduler.pending_list, base.list) {
 		if (dma_fence_is_signaled(job->done_fence)) {
@@ -890,6 +1164,47 @@ pvr_queue_timedout_job(struct drm_sched_job *s_job)
 	mutex_unlock(&pvr_dev->queues.lock);
 
 	drm_sched_stop(sched, s_job);
+
+	if (pvr_dev->laguna) {
+		int idx;
+
+		if (drm_dev_enter(from_pvr_device(pvr_dev), &idx)) {
+			pvr_laguna_dump_fw_state(pvr_dev, "job-timeout");
+			drm_dev_exit(idx);
+		}
+		atomic_set(&queue->ctx->faulty, 1);
+		mutex_lock(&pvr_dev->queues.lock);
+		pvr_queue_force_timeline_locked(queue);
+		mutex_unlock(&pvr_dev->queues.lock);
+
+		list_for_each_entry(job, &sched->pending_list, base.list) {
+			if (!dma_fence_is_signaled(job->done_fence)) {
+				dma_fence_set_error(job->done_fence, -ETIMEDOUT);
+				dma_fence_signal(job->done_fence);
+				if (job->fw_published) {
+					pvr_job_release_pm_ref(job);
+					atomic_dec(&queue->in_flight_job_count);
+				}
+			}
+			job->base.s_fence->parent = dma_fence_get(job->done_fence);
+		}
+
+		mutex_lock(&pvr_dev->queues.lock);
+		list_move_tail(&queue->node, &pvr_dev->queues.idle);
+		/* The queue was invisible to the unplug sweep during TDR. */
+		job = drm_dev_is_unplugged(from_pvr_device(pvr_dev)) ?
+			pvr_queue_disconnect_waiter(queue) : NULL;
+		mutex_unlock(&pvr_dev->queues.lock);
+		pvr_job_put(job);
+
+		drm_sched_start(sched, 0);
+		if (drm_dev_enter(from_pvr_device(pvr_dev), &idx)) {
+			if (pvr_laguna_needs_reset(pvr_dev))
+				pvr_laguna_schedule_restart(pvr_dev);
+			drm_dev_exit(idx);
+		}
+		return DRM_GPU_SCHED_STAT_RESET;
+	}
 
 	/* Re-assign job parent fences. */
 	list_for_each_entry(job, &sched->pending_list, base.list) {
@@ -975,16 +1290,12 @@ pvr_queue_signal_done_fences(struct pvr_queue *queue)
 	u32 cur_seqno;
 
 	spin_lock(&queue->scheduler.job_list_lock);
-	cur_seqno = *queue->timeline_ufo.value;
+	cur_seqno = READ_ONCE(*queue->timeline_ufo.value);
 	list_for_each_entry_safe(job, tmp_job, &queue->scheduler.pending_list, base.list) {
-		if ((int)(cur_seqno - lower_32_bits(job->done_fence->seqno)) < 0)
+		if (!job->fw_published)
+			continue;
+		if (!pvr_queue_complete_job(queue, job, cur_seqno))
 			break;
-
-		if (!dma_fence_is_signaled(job->done_fence)) {
-			dma_fence_signal(job->done_fence);
-			pvr_job_release_pm_ref(job);
-			atomic_dec(&queue->in_flight_job_count);
-		}
 	}
 	spin_unlock(&queue->scheduler.job_list_lock);
 }
@@ -1001,7 +1312,6 @@ static void
 pvr_queue_check_job_waiting_for_cccb_space(struct pvr_queue *queue)
 {
 	struct pvr_queue_fence *cccb_fence;
-	u32 native_deps_remaining;
 	struct pvr_job *job;
 
 	mutex_lock(&queue->cccb_fence_ctx.job_lock);
@@ -1028,8 +1338,7 @@ pvr_queue_check_job_waiting_for_cccb_space(struct pvr_queue *queue)
 	 * If the job fits, signal the CCCB fence, this should unblock
 	 * the drm_sched_entity.
 	 */
-	native_deps_remaining = job_count_remaining_native_deps(job);
-	if (!pvr_cccb_cmdseq_fits(&queue->cccb, job_cmds_size(job, native_deps_remaining))) {
+	if (!pvr_queue_job_fits(queue, job, NULL)) {
 		job = NULL;
 		goto out_unlock;
 	}
@@ -1090,6 +1399,11 @@ static void init_fw_context(struct pvr_queue *queue, void *fw_ctx_map)
 	struct pvr_fw_object *fw_mem_ctx_obj = pvr_vm_get_fw_mem_context(ctx->vm_ctx);
 	struct rogue_fwif_fwcommoncontext *cctx_fw;
 	struct pvr_cccb *cccb = &queue->cccb;
+
+	if (ctx->pvr_dev->laguna) {
+		pvr_laguna_init_fw_common_context(queue, fw_ctx_map);
+		return;
+	}
 
 	cctx_fw = fw_ctx_map + queue->ctx_offset;
 	cctx_fw->ccbctl_fw_addr = cccb->ctrl_fw_addr;
@@ -1152,7 +1466,8 @@ int pvr_queue_job_init(struct pvr_job *job, u64 drm_client_id)
 	if (!queue)
 		return -EINVAL;
 
-	if (!pvr_cccb_cmdseq_can_fit(&queue->cccb, job_cmds_size(job, min_native_dep_count)))
+	if (!pvr_cccb_cmdseq_can_fit(&queue->cccb,
+				     job_cmds_size(&queue->cccb, job, min_native_dep_count)))
 		return -E2BIG;
 
 	err = drm_sched_job_init(&job->base, &queue->entity, 1, THIS_MODULE, drm_client_id);
@@ -1200,7 +1515,7 @@ void pvr_queue_job_cleanup(struct pvr_job *job)
 {
 	pvr_queue_fence_put(job->done_fence);
 	pvr_queue_fence_put(job->cccb_fence);
-	pvr_kccb_fence_put(job->kccb_fence);
+	pvr_kccb_cancel_job_slot(job->pvr_dev, job->kccb_fence);
 
 	if (job->base.s_fence)
 		drm_sched_job_cleanup(&job->base);
@@ -1234,7 +1549,8 @@ static void reg_state_init(void *cpu_ptr, void *priv)
 {
 	struct pvr_queue *queue = priv;
 
-	if (queue->type == DRM_PVR_JOB_TYPE_GEOMETRY) {
+	/* Laguna starts with zeroed DCE suspend registers. */
+	if (queue->type == DRM_PVR_JOB_TYPE_GEOMETRY && !queue->ctx->pvr_dev->laguna) {
 		struct rogue_fwif_geom_ctx_state *geom_ctx_state_fw = cpu_ptr;
 
 		geom_ctx_state_fw->geom_core[0].geom_reg_vdm_call_stack_pointer_init =
@@ -1328,7 +1644,7 @@ struct pvr_queue *pvr_queue_create(struct pvr_context *ctx,
 		return ERR_PTR(-ENOMEM);
 
 	queue->type = type;
-	queue->ctx_offset = get_ctx_offset(type);
+	queue->ctx_offset = get_ctx_offset(pvr_dev, type);
 	queue->ctx = ctx;
 	queue->callstack_addr = args->callstack_addr;
 	sched = &queue->scheduler;
@@ -1341,11 +1657,13 @@ struct pvr_queue *pvr_queue_create(struct pvr_context *ctx,
 	if (err)
 		goto err_free_queue;
 
-	err = pvr_fw_object_create(pvr_dev, ctx_state_size,
-				   PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
-				   reg_state_init, queue, &queue->reg_state_obj);
-	if (err)
-		goto err_cccb_fini;
+	if (ctx_state_size) {
+		err = pvr_fw_object_create(pvr_dev, ctx_state_size,
+					   pvr_dev->laguna ? 0 : PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
+					   reg_state_init, queue, &queue->reg_state_obj);
+		if (err)
+			goto err_cccb_fini;
+	}
 
 	init_fw_context(queue, fw_ctx_map);
 
@@ -1388,7 +1706,8 @@ err_release_ufo:
 	pvr_fw_object_unmap_and_destroy(queue->timeline_ufo.fw_obj);
 
 err_release_reg_state:
-	pvr_fw_object_destroy(queue->reg_state_obj);
+	if (queue->reg_state_obj)
+		pvr_fw_object_destroy(queue->reg_state_obj);
 
 err_cccb_fini:
 	pvr_cccb_fini(&queue->cccb);
@@ -1422,6 +1741,133 @@ void pvr_queue_device_post_reset(struct pvr_device *pvr_dev)
 	list_for_each_entry(queue, &pvr_dev->queues.idle, node)
 		pvr_queue_start(queue);
 	mutex_unlock(&pvr_dev->queues.lock);
+}
+
+/* First unsignaled published job at or after @from in @queue, or NULL. */
+static struct pvr_job *
+pvr_queue_first_unsignaled(struct pvr_queue *queue, struct pvr_job *from)
+{
+	struct pvr_job *job;
+	bool seen = !from;
+
+	list_for_each_entry(job, &queue->scheduler.pending_list, base.list) {
+		seen |= job == from;
+		if (seen && job->fw_published && !dma_fence_is_signaled(job->done_fence))
+			return job;
+	}
+	return NULL;
+}
+
+static struct pvr_job *pvr_queue_find_job_ref(struct pvr_queue *queue, u32 job_ref)
+{
+	struct pvr_job *job;
+
+	list_for_each_entry(job, &queue->scheduler.pending_list, base.list) {
+		if (job->fw_published && job->id == job_ref)
+			return job;
+	}
+	return NULL;
+}
+
+/* Mark @queue's jobs from the done-fence seqno @seqno on. Keep an earlier mark. */
+static void pvr_queue_mark_reset_locked(struct pvr_queue *queue, u64 seqno)
+{
+	lockdep_assert_held(&queue->ctx->pvr_dev->queues.lock);
+	if (seqno && (!queue->reset_error_seqno || seqno < queue->reset_error_seqno))
+		queue->reset_error_seqno = seqno;
+}
+
+/**
+ * pvr_queue_context_reset() - Record a guilty firmware reset of a context.
+ * @ctx: The context the firmware reset.
+ * @job_ref: Job reference from the reset notification (the job's id).
+ *
+ * The firmware skips the guilty command and keeps processing the context's
+ * client CCB, so every job's update UFO is still written and the jobs are
+ * retired on the normal timeline path. Only record where the errors start:
+ * the guilty job and every later job of the context end with -EIO when the
+ * timeline reaches them. Nothing is signalled here.
+ *
+ * In the guilty job's queue the errors start at that job. In the other
+ * queues of a render context they start at the job paired with it in a
+ * combined kick: for a guilty geometry job its fragment job, for a guilty
+ * fragment job the next geometry job after its partner. If the reference
+ * matches no job in flight, every job of the context still in flight is
+ * marked.
+ */
+void pvr_queue_context_reset(struct pvr_context *ctx, u32 job_ref)
+{
+	struct pvr_device *pvr_dev = ctx->pvr_dev;
+	/* queues is a union: geometry is also the compute or transfer queue. */
+	struct pvr_queue *geom = ctx->type == DRM_PVR_CTX_TYPE_RENDER ? ctx->queues.geometry : NULL;
+	struct pvr_queue *frag = ctx->type == DRM_PVR_CTX_TYPE_RENDER ? ctx->queues.fragment : NULL;
+	struct pvr_queue *queues[] = { ctx->queues.geometry, frag };
+	struct pvr_queue *guilty_queue = NULL;
+	struct pvr_job *guilty = NULL, *job;
+
+	mutex_lock(&pvr_dev->queues.lock);
+	for (u32 i = 0; i < ARRAY_SIZE(queues) && !guilty; i++) {
+		if (!queues[i])
+			continue;
+		spin_lock(&queues[i]->scheduler.job_list_lock);
+		guilty = pvr_queue_find_job_ref(queues[i], job_ref);
+		if (guilty) {
+			guilty_queue = queues[i];
+			pvr_queue_mark_reset_locked(guilty_queue, guilty->done_fence->seqno);
+		}
+		spin_unlock(&queues[i]->scheduler.job_list_lock);
+	}
+
+	for (u32 i = 0; i < ARRAY_SIZE(queues); i++) {
+		struct pvr_queue *queue = queues[i];
+
+		if (!queue || queue == guilty_queue)
+			continue;
+		spin_lock(&queue->scheduler.job_list_lock);
+		if (!guilty) {
+			job = pvr_queue_first_unsignaled(queue, NULL);
+		} else if (queue == frag && guilty_queue == geom) {
+			/* Not paired: the fragment work waits on the geometry
+			 * job and is not marked.
+			 */
+			job = guilty->paired_job;
+			if (job && (!job->fw_published || dma_fence_is_signaled(job->done_fence)))
+				job = NULL;
+		} else if (queue == geom && guilty_queue == frag) {
+			/* A fragment job (or ABI-41 full render) points at its
+			 * geometry job. The marks start after it; if it already
+			 * left the list, at the first geometry job in flight.
+			 */
+			struct pvr_job *partner = NULL;
+
+			list_for_each_entry(job, &queue->scheduler.pending_list, base.list) {
+				if (job == guilty->paired_job) {
+					partner = job;
+					break;
+				}
+			}
+			if (!partner)
+				job = pvr_queue_first_unsignaled(queue, NULL);
+			else if (list_is_last(&partner->base.list, &queue->scheduler.pending_list))
+				job = NULL;
+			else
+				job = pvr_queue_first_unsignaled(queue,
+								 list_next_entry(partner, base.list));
+		} else {
+			job = NULL;
+		}
+		if (job)
+			pvr_queue_mark_reset_locked(queue, job->done_fence->seqno);
+		spin_unlock(&queue->scheduler.job_list_lock);
+	}
+	mutex_unlock(&pvr_dev->queues.lock);
+
+	/* queues is a union: geometry is also the compute or transfer queue. */
+	drm_info(from_pvr_device(pvr_dev),
+		 "Laguna guilty reset ctx=%u type=%u job_ref=%u %s: -EIO from seqno %llu/%llu\n",
+		 ctx->ctx_id, ctx->type, job_ref, guilty ? "in flight" : "not in flight",
+		 ctx->queues.geometry ? ctx->queues.geometry->reset_error_seqno : 0,
+		 frag ? frag->reset_error_seqno : 0);
 }
 
 /**
@@ -1467,7 +1913,8 @@ void pvr_queue_destroy(struct pvr_queue *queue, bool cleanup_queue_entity)
 	pvr_queue_cleanup_fw_context(queue);
 
 	pvr_fw_object_unmap_and_destroy(queue->timeline_ufo.fw_obj);
-	pvr_fw_object_destroy(queue->reg_state_obj);
+	if (queue->reg_state_obj)
+		pvr_fw_object_destroy(queue->reg_state_obj);
 	pvr_cccb_fini(&queue->cccb);
 	mutex_destroy(&queue->cccb_fence_ctx.job_lock);
 	kfree(queue);
@@ -1493,7 +1940,16 @@ int pvr_queue_device_init(struct pvr_device *pvr_dev)
 	if (err)
 		return err;
 
-	pvr_dev->sched_wq = alloc_workqueue("powervr-sched", WQ_UNBOUND, 0);
+	if (pvr_dev->device_data->is_laguna) {
+		mutex_lock(&laguna_sched_lock);
+		if (!laguna_sched_wq)
+			laguna_sched_wq = alloc_workqueue("powervr-laguna",
+							  WQ_UNBOUND | WQ_FREEZABLE, 0);
+		pvr_dev->sched_wq = laguna_sched_wq;
+		mutex_unlock(&laguna_sched_lock);
+	} else {
+		pvr_dev->sched_wq = alloc_workqueue("powervr-sched", WQ_UNBOUND, 0);
+	}
 	if (!pvr_dev->sched_wq)
 		return -ENOMEM;
 
@@ -1508,5 +1964,16 @@ int pvr_queue_device_init(struct pvr_device *pvr_dev)
  */
 void pvr_queue_device_fini(struct pvr_device *pvr_dev)
 {
-	destroy_workqueue(pvr_dev->sched_wq);
+	if (!pvr_dev->device_data->is_laguna)
+		destroy_workqueue(pvr_dev->sched_wq);
+}
+
+void pvr_queue_module_fini(void)
+{
+	/* platform_driver_unregister() has drained probes. A Laguna device
+	 * which could have published client fences already pins THIS_MODULE
+	 * from its one-time secure staging claim.
+	 */
+	if (laguna_sched_wq)
+		destroy_workqueue(laguna_sched_wq);
 }

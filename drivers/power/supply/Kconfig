@@ -467,7 +467,8 @@ config BATTERY_MAX77779
 	  Report battery measurements from a MAX77779 fuel gauge. The gauge
 	  keeps its battery model; after a power-on reset the driver loads
 	  the model given in the device tree, if there is one. Charger
-	  control is not provided.
+	  control is not provided. The optional SPMI transport only reads
+	  gauges with a retained model.
 
 	  The module is named max77779_battery.
 

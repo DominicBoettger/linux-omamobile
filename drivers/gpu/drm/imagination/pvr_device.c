@@ -5,11 +5,13 @@
 #include "pvr_device_info.h"
 
 #include "pvr_fw.h"
+#include "pvr_laguna.h"
 #include "pvr_power.h"
 #include "pvr_queue.h"
 #include "pvr_rogue_cr_defs.h"
 #include "pvr_stream.h"
 #include "pvr_vm.h"
+#include "pvr_volcanic_defs.h"
 
 #include <drm/drm_print.h>
 
@@ -62,7 +64,11 @@ pvr_device_reg_init(struct pvr_device *pvr_dev)
 	pvr_dev->regs_resource = NULL;
 	pvr_dev->regs = NULL;
 
-	regs = devm_platform_get_and_ioremap_resource(plat_dev, 0, &regs_resource);
+	regs_resource = platform_get_resource_byname(plat_dev, IORESOURCE_MEM, "rgx");
+	if (regs_resource)
+		regs = devm_ioremap_resource(drm_dev->dev, regs_resource);
+	else
+		regs = devm_platform_get_and_ioremap_resource(plat_dev, 0, &regs_resource);
 	if (IS_ERR(regs))
 		return dev_err_probe(drm_dev->dev, PTR_ERR(regs),
 				     "failed to ioremap gpu registers\n");
@@ -100,6 +106,15 @@ static int pvr_device_clk_init(struct pvr_device *pvr_dev)
 	struct clk *core_clk;
 	struct clk *sys_clk;
 	struct clk *mem_clk;
+
+	if (pvr_dev->device_data && pvr_dev->device_data->is_laguna) {
+		core_clk = devm_clk_get_optional(drm_dev->dev, "gpu_pf_state");
+		if (IS_ERR(core_clk))
+			return dev_err_probe(drm_dev->dev, PTR_ERR(core_clk),
+					     "failed to get gpu_pf_state clock\n");
+		pvr_dev->core_clk = core_clk;
+		return 0;
+	}
 
 	core_clk = devm_clk_get(drm_dev->dev, "core");
 	if (IS_ERR(core_clk))
@@ -212,8 +227,12 @@ static irqreturn_t pvr_device_irq_thread_handler(int irq, void *data)
 	 */
 	while (pvr_fw_irq_pending(pvr_dev)) {
 		pvr_fw_irq_clear(pvr_dev);
+		if (pvr_dev->laguna)
+			pvr_laguna_note_fw_irq(pvr_dev);
 
-		if (READ_ONCE(pvr_dev->fw_dev.initialised)) {
+		if (READ_ONCE(pvr_dev->fw_dev.initialised) &&
+		    (pvr_dev->fw_dev.fwif_osdata ||
+		     pvr_laguna_kccb_ready(pvr_dev))) {
 			pvr_fwccb_process(pvr_dev);
 			pvr_kccb_wake_up_waiters(pvr_dev);
 			pvr_device_process_active_queues(pvr_dev);
@@ -272,42 +291,37 @@ static void pvr_device_safety_irq_init(struct pvr_device *pvr_dev)
 		num_ecc_rams > 0 || PVR_HAS_FEATURE(pvr_dev, watchdog_timer);
 }
 
-/**
- * pvr_device_irq_init() - Initialise IRQ required by a PowerVR device
- * @pvr_dev: Target PowerVR device.
- *
- * Returns:
- *  * 0 on success,
- *  * Any error returned by platform_get_irq_byname(), or
- *  * Any error returned by request_irq().
+/*
+ * Laguna has a dedicated, level-triggered GIC line. Reserve it masked
+ * before secure firmware setup. Looking up the IRQ can defer and the
+ * request itself can fail. Neither requires a running RISC-V core.
+ * Other GPUs share their line and must clear their sources before
+ * installing the handler, after GPU initialization.
  */
 static int
-pvr_device_irq_init(struct pvr_device *pvr_dev)
+pvr_device_irq_request(struct pvr_device *pvr_dev)
 {
-	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
-	struct platform_device *plat_dev = to_platform_device(drm_dev->dev);
+	struct device *dev = from_pvr_device(pvr_dev)->dev;
+	unsigned long flags = IRQF_ONESHOT;
 
-	init_waitqueue_head(&pvr_dev->kccb.rtn_q);
-
-	pvr_device_safety_irq_init(pvr_dev);
-
-	pvr_dev->irq = platform_get_irq(plat_dev, 0);
+	pvr_dev->irq = platform_get_irq(to_platform_device(dev), 0);
 	if (pvr_dev->irq < 0)
 		return pvr_dev->irq;
 
-	/* Clear any pending events before requesting the IRQ line. */
-	pvr_fw_irq_clear(pvr_dev);
+	if (pvr_dev->laguna) {
+		flags |= IRQF_NO_AUTOEN;
+	} else {
+		flags |= IRQF_SHARED;
+		init_waitqueue_head(&pvr_dev->kccb.rtn_q);
+		pvr_device_safety_irq_init(pvr_dev);
+		pvr_fw_irq_clear(pvr_dev);
+		if (pvr_dev->has_safety_events)
+			pvr_device_safety_irq_clear(pvr_dev);
+	}
 
-	if (pvr_dev->has_safety_events)
-		pvr_device_safety_irq_clear(pvr_dev);
-
-	/*
-	 * The ONESHOT flag ensures IRQs are masked while the thread handler is
-	 * running.
-	 */
 	return request_threaded_irq(pvr_dev->irq, pvr_device_irq_handler,
-				    pvr_device_irq_thread_handler,
-				    IRQF_SHARED | IRQF_ONESHOT, "gpu", pvr_dev);
+				    pvr_device_irq_thread_handler, flags,
+				    "gpu", pvr_dev);
 }
 
 /**
@@ -527,13 +541,19 @@ enum pvr_gpu_support_level {
 };
 
 static enum pvr_gpu_support_level
-pvr_gpu_support_level(const struct pvr_gpu_id *gpu_id)
+pvr_gpu_support_level(const struct pvr_device *pvr_dev,
+		      const struct pvr_gpu_id *gpu_id)
 {
 	switch (pvr_gpu_id_to_packed_bvnc(gpu_id)) {
 	case PVR_PACKED_BVNC(33, 15, 11, 3):
 	case PVR_PACKED_BVNC(36, 52, 104, 182):
 	case PVR_PACKED_BVNC(36, 53, 104, 796):
 		return PVR_GPU_SUPPORTED;
+
+	case PVR_VOLCANIC_DXT_48_1536_BVNC:
+		/* Supported through the Laguna backend with the ABI 41 firmware. */
+		return IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) &&
+		       pvr_dev->laguna ? PVR_GPU_SUPPORTED : PVR_GPU_EXPERIMENTAL;
 
 	default:
 		return PVR_GPU_UNKNOWN;
@@ -546,7 +566,7 @@ pvr_check_gpu_supported(struct pvr_device *pvr_dev,
 {
 	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
 
-	switch (pvr_gpu_support_level(gpu_id)) {
+	switch (pvr_gpu_support_level(pvr_dev, gpu_id)) {
 	case PVR_GPU_SUPPORTED:
 		if (pvr_exp_hw_support)
 			drm_info(drm_dev, "Module parameter 'exp_hw_support' was set, but this hardware is fully supported by the current driver.");
@@ -674,6 +694,44 @@ pvr_device_gpu_init(struct pvr_device *pvr_dev)
 	if (err)
 		return err;
 
+	if (pvr_dev->laguna) {
+		err = pvr_device_info_init_volcanic(pvr_dev);
+		if (err)
+			return err;
+
+		err = pvr_laguna_request_signed_firmware(pvr_dev);
+		if (err)
+			return err;
+
+		pvr_dev->fw_version.major = 1;
+		pvr_dev->fw_version.minor = 1;
+		pvr_dev->fw_dev.processor_type = PVR_FW_PROCESSOR_TYPE_RISCV;
+
+		pvr_stream_create_musthave_masks(pvr_dev);
+
+		err = pvr_set_dma_info(pvr_dev);
+		if (err)
+			return err;
+
+		pvr_dev->kernel_vm_ctx = pvr_vm_create_context(pvr_dev, false);
+		if (IS_ERR(pvr_dev->kernel_vm_ctx))
+			return PTR_ERR(pvr_dev->kernel_vm_ctx);
+
+		err = pvr_device_irq_request(pvr_dev);
+		if (err)
+			goto err_vm_ctx_put;
+
+		err = pvr_laguna_fw_init(pvr_dev);
+		if (err) {
+			pvr_device_irq_fini(pvr_dev);
+			if (pvr_dev->laguna->bind_retained)
+				return err;
+			goto err_vm_ctx_put;
+		}
+
+		return 0;
+	}
+
 	err = pvr_request_firmware(pvr_dev);
 	if (err)
 		return err;
@@ -725,12 +783,33 @@ err_vm_ctx_put:
 static void
 pvr_device_gpu_fini(struct pvr_device *pvr_dev)
 {
-	pvr_fw_fini(pvr_dev);
+	if (pvr_dev->laguna) {
+		pvr_laguna_fw_fini(pvr_dev);
+		if (pvr_laguna_is_wedged(pvr_dev))
+			return;
+	} else {
+		pvr_fw_fini(pvr_dev);
+	}
 
 	if (pvr_dev->fw_dev.processor_type != PVR_FW_PROCESSOR_TYPE_MIPS) {
 		WARN_ON(!pvr_vm_context_put(pvr_dev->kernel_vm_ctx));
 		pvr_dev->kernel_vm_ctx = NULL;
 	}
+}
+
+/* Abort an unregistered Laguna device after a successful START. The IRQ
+ * thread must be gone before STOP or destruction of the objects it reads.
+ * A failed STOP transfers ownership of the probe PM ref and the VM to
+ * the retained device.
+ */
+void pvr_device_abort_laguna_bind(struct pvr_device *pvr_dev)
+{
+	pvr_device_irq_fini(pvr_dev);
+	WRITE_ONCE(pvr_dev->fw_dev.initialised, false);
+	if (pvr_laguna_bind_stop(pvr_dev))
+		return;
+
+	pvr_device_gpu_fini(pvr_dev);
 }
 
 /**
@@ -759,9 +838,6 @@ pvr_device_init(struct pvr_device *pvr_dev)
 	struct device *dev = drm_dev->dev;
 	int err;
 
-	/* Get the platform-specific data based on the compatible string. */
-	pvr_dev->device_data = of_device_get_match_data(dev);
-
 	/* Enable and initialize clocks required for the device to operate. */
 	err = pvr_device_clk_init(pvr_dev);
 	if (err)
@@ -786,9 +862,23 @@ pvr_device_init(struct pvr_device *pvr_dev)
 	if (err)
 		goto err_pm_runtime_put;
 
-	err = pvr_device_irq_init(pvr_dev);
-	if (err)
-		goto err_device_gpu_fini;
+	if (pvr_dev->laguna) {
+		/* Enable the host IRQ for the firmware command acknowledgement. */
+		pvr_fw_irq_clear(pvr_dev);
+		enable_irq(pvr_dev->irq);
+		err = pvr_laguna_fw_health_check_irq(pvr_dev);
+		if (err) {
+			pvr_device_abort_laguna_bind(pvr_dev);
+			goto err_pm_runtime_put;
+		}
+
+		/* Keep the probe PM reference through drm_dev_register(). */
+		return 0;
+	} else {
+		err = pvr_device_irq_request(pvr_dev);
+		if (err)
+			goto err_device_gpu_fini;
+	}
 
 	pm_runtime_put(dev);
 
@@ -798,7 +888,8 @@ err_device_gpu_fini:
 	pvr_device_gpu_fini(pvr_dev);
 
 err_pm_runtime_put:
-	pm_runtime_put_sync_suspend(dev);
+	if (!pvr_dev->laguna || !pvr_dev->laguna->bind_retained)
+		pm_runtime_put_sync_suspend(dev);
 
 	return err;
 }
@@ -822,6 +913,15 @@ bool
 pvr_device_has_uapi_quirk(struct pvr_device *pvr_dev, u32 quirk)
 {
 	switch (quirk) {
+	case PVR_LAGUNA_QUIRK_ZLS_FORMATS:
+	case PVR_LAGUNA_QUIRK_D24S8:
+	case PVR_LAGUNA_QUIRK_TDM:
+	case PVR_LAGUNA_QUIRK_MULTISAMPLE:
+	case PVR_LAGUNA_QUIRK_COLOR_ATTACHMENTS:
+	case PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS:
+		return IS_ENABLED(CONFIG_DRM_POWERVR_LAGUNA_FW_ABI_41) &&
+		       pvr_dev->laguna &&
+		       pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id) == PVR_VOLCANIC_DXT_48_1536_BVNC;
 	case 47217:
 		return PVR_HAS_QUIRK(pvr_dev, 47217);
 	case 48545:
@@ -832,6 +932,14 @@ pvr_device_has_uapi_quirk(struct pvr_device *pvr_dev, u32 quirk)
 		return PVR_HAS_QUIRK(pvr_dev, 51764);
 	case 62269:
 		return PVR_HAS_QUIRK(pvr_dev, 62269);
+	case 65104:
+		return PVR_HAS_QUIRK(pvr_dev, 65104);
+	case 69700:
+		return PVR_HAS_QUIRK(pvr_dev, 69700);
+	case 74812:
+		return PVR_HAS_QUIRK(pvr_dev, 74812);
+	case 77899:
+		return PVR_HAS_QUIRK(pvr_dev, 77899);
 	default:
 		return false;
 	};

@@ -8,3 +8,10 @@ obj-$(CONFIG_SPMI_APPLE)	+= spmi-apple-controller.o
 obj-$(CONFIG_SPMI_HISI3670)	+= hisi-spmi-controller.o
 obj-$(CONFIG_SPMI_MSM_PMIC_ARB)	+= spmi-pmic-arb.o
 obj-$(CONFIG_SPMI_MTK_PMIF)	+= spmi-mtk-pmif.o
+obj-$(CONFIG_SPMI_BITBANG)	+= spmi-bitbang.o
+obj-$(CONFIG_SPMI_SMARTDV)	+= spmi-smartdv.o
+
+# reboot(2) needs the Rango preparation routine built into the kernel.
+ifeq ($(CONFIG_SPMI_SMARTDV),y)
+obj-y				+= spmi-max77779-reboot.o
+endif

@@ -4,27 +4,46 @@ if ARCH_EXYNOS || COMPILE_TEST
 
 menu "Google SoC drivers"
 
+config GOOGLE_MBA_CPM_INTERFACE
+	tristate "Google CPM mailbox interface"
+	depends on MAILBOX && GOOGLE_MBA_CTRL
+	help
+	  Enable the Google MailBox Array (MBA) CPM transport interface used
+	  on Google Tensor G5 (Laguna) SoCs for clock, reset, and power
+	  controller messaging with the Central Power Manager (CPM).
+
 config GOOGLE_GSA
 	tristate "Google GSA mailbox"
 	depends on DEBUG_FS
 	help
 	  The GSA is the security core of Google Tensor SoCs. It authenticates
 	  and loads the firmware of other cores, such as the AoC (the audio
-	  and sensor DSP), and is reached through a mailbox of command and
-	  response registers.
+	  and sensor DSP) and the EdgeTPU, and is reached either directly
+	  through Samsung-style mailbox registers (gs201/zumapro) or via a
+	  Linux mailbox controller (google,gs101-gsa-v1 on Laguna).
 
-	  This driver gives the AoC driver the GSA's firmware loading and
-	  exposes status queries in debugfs, for bring-up.
+	  This driver provides firmware loading and lifecycle control for AoC
+	  and EdgeTPU drivers and exposes status queries in debugfs.
 
 config GOOGLE_GSA_TRUSTY
-	bool "AoC state commands through Trusty"
+	bool "AoC and TPU state commands through Trusty"
 	depends on GOOGLE_GSA && TRUSTY_VIRTIO_IPC
 	depends on TRUSTY_VIRTIO_IPC=y || GOOGLE_GSA=m
 	help
-	  Send AoC state commands (start, reset, get state) to the GSA's
-	  hwmgr.aoc service in Trusty, as Google's kernels do. Without it,
-	  only the mailbox command can be tried (aoc_cmd_mbox=1), which no
-	  Google kernel uses.
+	  Send AoC and EdgeTPU state commands (start, suspend, resume,
+	  shutdown, get state) to the GSA's hwmgr.aoc and hwmgr.tpu services
+	  in Trusty, as Google's kernels do. Without it, only the mailbox
+	  command path can be tried (aoc_cmd_mbox=1 / tpu_cmd_mbox=1).
+
+config GOOGLE_LGA_AOC
+	tristate "Google Tensor G5 (Laguna) AoC boot and IPC core"
+	depends on GOOGLE_GSA && MAILBOX && GOOGLE_MBA_CTRL && DEBUG_FS
+	help
+	  Clean-room Stage 1 Always-on Compute (AoC) firmware boot, GSA
+	  authentication, google,mba-ctrl v2.0 doorbell messaging, and shared
+	  carve-out IPC service discovery driver for Google Tensor G5 (Laguna).
+	  Firmware loading is triggered explicitly from debugfs unless
+	  autoload=1 is specified.
 
 config GS201_AOC_SYSMMU
 	tristate "gs201 AoC System MMU static windows"
@@ -93,6 +112,34 @@ config GS201_AOC_ALSA
 	  capture endpoints, its audio routing controls, and a sound card with
 	  the speaker amplifiers on TDM 0. The card enforces the speaker
 	  limits in device/cheetah/AUDIO-PLAN.md.
+
+config GOOGLE_MODEMCTL
+	tristate "Google modem event notifier chains"
+	help
+	  Provides raw notifier chains for cellular modem lifecycle events,
+	  voice-call state transitions, and external force-crash requests
+	  shared between Google modem interface drivers and audio subsystems
+	  on Google Tensor SoCs.
+
+config S5910
+	tristate "Google S5910 SPMI modem clock buffer"
+	depends on SPMI && OF
+	select REGMAP_SPMI
+	help
+	  This enables support for the S5910 SPMI reference clock buffer
+	  companion device used by Samsung cellular modems on Google Tensor
+	  platforms, executing power-on and shutdown register sequences over
+	  the sideband SPMI bus.
+
+config CP_PMIC
+	tristate "Google cellular modem companion PMIC over SPMI"
+	depends on SPMI && OF
+	select REGMAP_SPMI
+	help
+	  This enables support for the cellular modem companion PMIC over
+	  SPMI on Google Tensor platforms, providing OTP revision reads and
+	  warm-reset register sequencing for S5400-class modems during
+	  modem bring-up and recovery.
 
 source "drivers/soc/google/cpif/Kconfig"
 source "drivers/soc/google/gnssif_spi/Kconfig"

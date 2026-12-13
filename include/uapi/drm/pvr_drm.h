@@ -276,6 +276,14 @@ enum drm_pvr_heap_id {
 	/** @DRM_PVR_HEAP_TRANSFER_FRAG: Transfer fragment heap. */
 	DRM_PVR_HEAP_TRANSFER_FRAG,
 
+	/* Private Laguna extension, matching the Volcanic Mesa winsys. */
+	/** @DRM_PVR_HEAP_PDS_INDIRECT: Volcanic indirect PDS heap. */
+	DRM_PVR_HEAP_PDS_INDIRECT,
+	/** @DRM_PVR_HEAP_VDM_DCE: Volcanic VDM/DCE component stream heap. */
+	DRM_PVR_HEAP_VDM_DCE,
+	/** @DRM_PVR_HEAP_TEXTURE_STATE: Volcanic indirect texture state heap. */
+	DRM_PVR_HEAP_TEXTURE_STATE,
+
 	/**
 	 * @DRM_PVR_HEAP_COUNT: The number of heaps returned by
 	 * %DRM_PVR_DEV_QUERY_HEAP_INFO_GET.
@@ -435,6 +443,21 @@ struct drm_pvr_dev_query_static_data_areas {
 };
 
 /**
+ * struct drm_pvr_dev_query_fw_info - Container used to fetch information
+ * about the GPU Firmware like its version.
+ */
+struct drm_pvr_dev_query_fw_info {
+	/** @major_version: Major version of the Firmware. */
+	__u16 major_version;
+
+	/** @minor_version: Minor version of the Firmware. */
+	__u16 minor_version;
+
+	/** @_padding_4: Reserved. This field must be zeroed. */
+	__u32 _padding_4;
+};
+
+/**
  * enum drm_pvr_dev_query - For use with &drm_pvr_ioctl_dev_query_args.type to
  * indicate the type of the receiving container.
  *
@@ -476,6 +499,12 @@ enum drm_pvr_dev_query {
 	 * a pointer to &struct drm_pvr_dev_query_static_data_areas.
 	 */
 	DRM_PVR_DEV_QUERY_STATIC_DATA_AREAS_GET,
+
+	/**
+	 * @DRM_PVR_DEV_QUERY_FW_INFO_GET: The dev query args contain
+	 * a pointer to &struct drm_pvr_dev_query_fw_info.
+	 */
+	DRM_PVR_DEV_QUERY_FW_INFO_GET,
 };
 
 /**

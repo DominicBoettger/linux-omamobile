@@ -23,7 +23,7 @@ struct pvr_queue_fence_ctx {
 	u64 id;
 
 	/** @seqno: Sequence number incremented each time a fence is created. */
-	atomic_t seqno;
+	atomic64_t seqno;
 
 	/** @lock: Lock used to synchronize access to fences allocated by this context. */
 	spinlock_t lock;
@@ -108,6 +108,16 @@ struct pvr_queue {
 	/** @job_fence_ctx: Job fence context object. */
 	struct pvr_queue_fence_ctx job_fence_ctx;
 
+	/* Highest fence covered by a host write to the 32-bit FW timeline. */
+	u64 host_signaled_seqno;
+
+	/*
+	 * First done-fence seqno that ends with -EIO after a guilty firmware
+	 * reset of the context, 0 if none. Protected by pvr_device.queues.lock,
+	 * applied by pvr_queue_complete_job() just before it signals.
+	 */
+	u64 reset_error_seqno;
+
 	/** @timeline_ufo: Timeline UFO for the context queue. */
 	struct {
 		/** @fw_obj: FW object representing the UFO value. */
@@ -131,7 +141,10 @@ struct pvr_queue {
 	/** @cccb: Client Circular Command Buffer. */
 	struct pvr_cccb cccb;
 
-	/** @reg_state_obj: FW object representing the register state of this queue. */
+	/**
+	 * @reg_state_obj: FW object representing the register state of this
+	 * queue, or NULL if the FW context has none (a Laguna TDM queue).
+	 */
 	struct pvr_fw_object *reg_state_obj;
 
 	/** @ctx_offset: Offset of the queue context in the FW context object. */
@@ -158,6 +171,8 @@ struct pvr_queue *pvr_queue_create(struct pvr_context *ctx,
 
 void pvr_queue_kill(struct pvr_queue *queue);
 
+void pvr_queue_context_reset(struct pvr_context *ctx, u32 job_ref);
+
 void pvr_queue_destroy(struct pvr_queue *queue, bool cleanup_queue_entity);
 
 void pvr_queue_process(struct pvr_queue *queue);
@@ -168,6 +183,8 @@ void pvr_queue_device_post_reset(struct pvr_device *pvr_dev);
 
 int pvr_queue_device_init(struct pvr_device *pvr_dev);
 
+void pvr_queue_device_unplug(struct pvr_device *dev);
 void pvr_queue_device_fini(struct pvr_device *pvr_dev);
+void pvr_queue_module_fini(void);
 
 #endif /* PVR_QUEUE_H */

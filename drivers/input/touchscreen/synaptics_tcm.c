@@ -63,10 +63,23 @@
 /* Commands */
 #define TCM_CMD_IDENTIFY		0x02
 #define TCM_CMD_RESET			0x04
+#define TCM_CMD_ENABLE_REPORT		0x05
 #define TCM_CMD_DISABLE_REPORT		0x06
 #define TCM_CMD_RUN_APP_FW		0x14
 #define TCM_CMD_GET_APP_INFO		0x20
+#define TCM_CMD_GET_DYNAMIC_CONFIG	0x23
+#define TCM_CMD_SET_DYNAMIC_CONFIG	0x24
 #define TCM_CMD_GET_TOUCH_REPORT_CONFIG	0x25
+#define TCM_CMD_EXIT_DEEP_SLEEP		0x2d
+
+/* Dynamic configuration field IDs */
+#define TCM_DC_DISABLE_DOZE		0x01
+#define TCM_DC_ENABLE_WAKEUP_GESTURE	0x09
+#define TCM_DC_FORCE_DOZE_MODE		0xf0
+#define TCM_DC_TOUCH_SCAN_MODE		0xf2
+
+#define TCM_SCAN_MODE_NORMAL_LIMIT	2
+#define TCM_SCAN_MODE_DEEP_SLEEP	4
 
 /* Status codes */
 #define TCM_STATUS_IDLE			0x00
@@ -164,6 +177,9 @@ struct tcm_ts {
 
 	struct tcm_identify id;
 	struct tcm_app_info app;
+	u32 power_delay_ms;
+	u32 reset_active_ms;
+	u32 reset_delay_ms;
 	unsigned int max_x;
 	unsigned int max_y;
 	unsigned int max_objects;
@@ -666,7 +682,9 @@ out:
 
 static int tcm_wait_identify(struct tcm_ts *ts)
 {
-	unsigned long timeout = msecs_to_jiffies(TCM_IDENTIFY_TIMEOUT_MS);
+	unsigned int timeout_ms = max_t(unsigned int, TCM_IDENTIFY_TIMEOUT_MS,
+					ts->reset_delay_ms + 500);
+	unsigned long timeout = msecs_to_jiffies(timeout_ms);
 
 	if (wait_for_completion_timeout(&ts->identify_done, timeout))
 		return 0;
@@ -684,7 +702,7 @@ static int tcm_reset_and_identify(struct tcm_ts *ts)
 	reinit_completion(&ts->identify_done);
 
 	gpiod_set_value_cansleep(ts->reset_gpio, 1);
-	msleep(20);
+	msleep(ts->reset_active_ms);
 	gpiod_set_value_cansleep(ts->reset_gpio, 0);
 
 	error = tcm_wait_identify(ts);
@@ -822,6 +840,111 @@ static int tcm_get_info(struct tcm_ts *ts)
 	return 0;
 }
 
+static int tcm_get_dynamic_config(struct tcm_ts *ts, u8 id, u16 *val)
+{
+	__le16 raw;
+	int ret;
+
+	ret = tcm_command(ts, TCM_CMD_GET_DYNAMIC_CONFIG, &id, 1,
+			  &raw, sizeof(raw));
+	if (ret < 0)
+		return ret;
+	if (ret < (int)sizeof(raw))
+		return -EIO;
+
+	*val = le16_to_cpu(raw);
+	return 0;
+}
+
+static int tcm_set_dynamic_config(struct tcm_ts *ts, u8 id, u16 val)
+{
+	u8 payload[3] = { id };
+	int ret;
+
+	put_unaligned_le16(val, &payload[1]);
+	ret = tcm_command(ts, TCM_CMD_SET_DYNAMIC_CONFIG, payload,
+			  sizeof(payload), NULL, 0);
+	return ret < 0 ? ret : 0;
+}
+
+/*
+ * Controllers configured for late-sense-on wake up from reset or suspend in
+ * deep sleep or with touch reporting masked until sensing is explicitly
+ * activated.
+ */
+static void tcm_activate_touch(struct tcm_ts *ts, bool log_info)
+{
+	struct device *dev = &ts->spi->dev;
+	u8 report = TCM_REPORT_TOUCH;
+	u16 scan_before = 0;
+	u16 scan_after = 0;
+	bool have_scan;
+	int attempt;
+	int ret;
+
+	have_scan = !tcm_get_dynamic_config(ts, TCM_DC_TOUCH_SCAN_MODE,
+					    &scan_before);
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		if (attempt)
+			msleep(20);
+
+		if (attempt == 0 || scan_after == TCM_SCAN_MODE_DEEP_SLEEP) {
+			ret = tcm_command(ts, TCM_CMD_EXIT_DEEP_SLEEP, NULL, 0,
+					  NULL, 0);
+			if (ret < 0 && attempt == 0)
+				dev_warn(dev, "could not exit deep sleep: %d\n",
+					 ret);
+		}
+
+		ret = tcm_set_dynamic_config(ts, TCM_DC_ENABLE_WAKEUP_GESTURE,
+					     0);
+		if (ret < 0 && attempt == 0)
+			dev_warn(dev, "could not clear wakeup gesture mode: %d\n",
+				 ret);
+
+		ret = tcm_set_dynamic_config(ts, TCM_DC_FORCE_DOZE_MODE, 0);
+		if (ret < 0 && attempt == 0)
+			dev_warn(dev, "could not clear forced doze mode: %d\n",
+				 ret);
+
+		if (attempt > 0) {
+			ret = tcm_set_dynamic_config(ts, TCM_DC_DISABLE_DOZE,
+						     1);
+			if (ret < 0)
+				dev_warn(dev, "could not disable doze: %d\n",
+					 ret);
+		}
+
+		if (attempt == 0) {
+			ret = tcm_command(ts, TCM_CMD_ENABLE_REPORT, &report,
+					  1, NULL, 0);
+			if (ret < 0)
+				dev_warn(dev, "could not enable touch report: %d\n",
+					 ret);
+		}
+
+		ret = tcm_get_dynamic_config(ts, TCM_DC_TOUCH_SCAN_MODE,
+					     &scan_after);
+		if (ret < 0 || scan_after < TCM_SCAN_MODE_NORMAL_LIMIT)
+			break;
+	}
+
+	if (ret < 0)
+		return;
+
+	if (log_info) {
+		if (have_scan)
+			dev_info(dev, "touch enabled, scan mode %#04x -> %#04x\n",
+				 scan_before, scan_after);
+		else
+			dev_info(dev, "touch enabled, scan mode %#04x\n",
+				 scan_after);
+	}
+	if (scan_after >= TCM_SCAN_MODE_NORMAL_LIMIT)
+		dev_warn(dev, "unexpected touch scan mode %#04x\n", scan_after);
+}
+
 static int tcm_input_init(struct tcm_ts *ts)
 {
 	struct device *dev = &ts->spi->dev;
@@ -883,6 +1006,19 @@ static int tcm_probe(struct spi_device *spi)
 		return -ENOMEM;
 
 	ts->spi = spi;
+	ts->power_delay_ms = 200;
+	ts->reset_active_ms = 20;
+	ts->reset_delay_ms = 100;
+	if (device_property_read_u32(dev, "power-delay-ms", &ts->power_delay_ms))
+		device_property_read_u32(dev, "synaptics,power-delay-ms",
+					 &ts->power_delay_ms);
+	if (device_property_read_u32(dev, "reset-active-ms", &ts->reset_active_ms))
+		device_property_read_u32(dev, "synaptics,reset-active-ms",
+					 &ts->reset_active_ms);
+	if (device_property_read_u32(dev, "reset-delay-ms", &ts->reset_delay_ms))
+		device_property_read_u32(dev, "synaptics,reset-delay-ms",
+					 &ts->reset_delay_ms);
+
 	mutex_init(&ts->io_lock);
 	mutex_init(&ts->cmd_lock);
 	init_completion(&ts->cmd_done);
@@ -913,7 +1049,10 @@ static int tcm_probe(struct spi_device *spi)
 	error = devm_regulator_get_enable(dev, "vdd");
 	if (error)
 		return dev_err_probe(dev, error, "failed to enable digital supply\n");
-	msleep(200);
+	msleep(ts->power_delay_ms);
+
+	if (spi->irq <= 0)
+		return dev_err_probe(dev, -EINVAL, "missing touch interrupt\n");
 
 	error = devm_request_threaded_irq(dev, spi->irq, NULL, tcm_irq,
 					  IRQF_ONESHOT | IRQF_NO_AUTOEN,
@@ -926,6 +1065,11 @@ static int tcm_probe(struct spi_device *spi)
 	error = tcm_reset_and_identify(ts);
 	if (error)
 		return dev_err_probe(dev, error, "device did not identify\n");
+
+	if (ts->id.version && ts->id.version != 1)
+		return dev_err_probe(dev, -EOPNOTSUPP,
+				     "unsupported TouchComm protocol v%u\n",
+				     ts->id.version);
 
 	/* Able to wake the system on a touch; off until user space asks. */
 	device_set_wakeup_capable(dev, true);
@@ -951,6 +1095,8 @@ static int tcm_probe(struct spi_device *spi)
 	error = tcm_input_init(ts);
 	if (error)
 		return dev_err_probe(dev, error, "failed to register input\n");
+
+	tcm_activate_touch(ts, true);
 
 	return 0;
 }
@@ -990,6 +1136,7 @@ static int tcm_resume(struct device *dev)
 
 	if (!READ_ONCE(ts->suspended)) {
 		enable_irq(irq);
+		tcm_activate_touch(ts, false);
 		return 0;
 	}
 
@@ -1002,6 +1149,7 @@ static int tcm_resume(struct device *dev)
 		/* Still asserted, so the thread now reads what woke us. */
 		enable_irq(irq);
 	}
+	tcm_activate_touch(ts, false);
 	return 0;
 }
 
@@ -1009,12 +1157,14 @@ static DEFINE_SIMPLE_DEV_PM_OPS(tcm_pm_ops, tcm_suspend, tcm_resume);
 
 static const struct of_device_id tcm_of_match[] = {
 	{ .compatible = "syna,s3908" },
+	{ .compatible = "synaptics,tcm-spi" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, tcm_of_match);
 
 static const struct spi_device_id tcm_spi_ids[] = {
 	{ "s3908" },
+	{ "tcm-spi" },
 	{ }
 };
 MODULE_DEVICE_TABLE(spi, tcm_spi_ids);

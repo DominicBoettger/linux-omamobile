@@ -11,9 +11,11 @@
 #include <linux/math.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/spmi.h>
 #include <linux/workqueue.h>
 
 #define MAX77779_STATUS		0x00
@@ -73,8 +75,10 @@
 #define MAX77779_N_THERMCFG	0xca
 #define MAX77779_N_MODELCFG_REFRESH	BIT(15)
 
-/* The PMIC function of the same chip, a second I2C address */
+/* The PMIC function of the same chip, a second I2C or SPMI address */
 #define MAX77779_PMIC_ADDR	0x66
+#define MAX77779_PMIC_ID	0x00
+#define MAX77779_PMIC_ID_VAL	0x79
 #define MAX77779_PMIC_FW_REV	0x62
 #define MAX77779_PMIC_FW_SUB_REV	0x63
 
@@ -918,10 +922,10 @@ static bool max77779_temp_valid(struct max77779_battery *battery, struct i2c_cli
 	return rev.byte > 1 || (rev.byte == 1 && sub.byte >= 15);
 }
 
-static int max77779_probe(struct i2c_client *client)
+static int max77779_probe_common(struct device *dev, struct regmap *map,
+				 struct i2c_client *client, bool temp_valid)
 {
 	struct power_supply_config config = {};
-	struct device *dev = &client->dev;
 	struct max77779_battery *battery;
 	u32 raw;
 	int ret;
@@ -935,20 +939,24 @@ static int max77779_probe(struct i2c_client *client)
 		return dev_err_probe(dev, ret, "Sense resistor is required\n");
 	if (battery->rsense < 100 || battery->rsense > 100000)
 		return -EINVAL;
-	battery->map = devm_regmap_init_i2c(client, &max77779_regmap);
-	if (IS_ERR(battery->map))
-		return PTR_ERR(battery->map);
+	battery->map = map;
 	ret = regmap_read(battery->map, MAX77779_DEVNAME, &raw);
 	if (ret)
 		return ret;
-	if ((raw >> 8) != 0x51 && (raw >> 8) != 0x62 && (raw >> 8) != 0x63)
+	if ((raw >> 8) != 0x51 && (raw >> 8) != 0x62 &&
+	    (raw >> 8) != 0x63 && (client || (raw >> 8) != 0x52))
 		return -ENODEV;
-	battery->temp_valid = max77779_temp_valid(battery, client);
-	/* A bad model is reported and ignored: the battery is still reported. */
-	ret = max77779_parse_model(battery);
-	if (ret == -ENOMEM)
-		return ret;
-	max77779_load_model(battery, client);
+
+	if (client) {
+		battery->temp_valid = max77779_temp_valid(battery, client);
+		ret = max77779_parse_model(battery);
+		if (ret == -ENOMEM)
+			return ret;
+		max77779_load_model(battery, client);
+	} else {
+		/* The SPMI interface only reports the retained model. */
+		battery->temp_valid = temp_valid;
+	}
 	ret = max77779_ready(battery, &raw);
 	if (ret)
 		return dev_err_probe(dev, ret, "Firmware model is not ready\n");
@@ -970,11 +978,21 @@ static int max77779_probe(struct i2c_client *client)
 	return 0;
 }
 
-static const struct of_device_id max77779_of_match[] = {
+static int max77779_i2c_probe(struct i2c_client *client)
+{
+	struct regmap *map;
+
+	map = devm_regmap_init_i2c(client, &max77779_regmap);
+	if (IS_ERR(map))
+		return PTR_ERR(map);
+	return max77779_probe_common(&client->dev, map, client, false);
+}
+
+static const struct of_device_id max77779_i2c_of_match[] = {
 	{ .compatible = "maxim,max77779-fg" },
 	{}
 };
-MODULE_DEVICE_TABLE(of, max77779_of_match);
+MODULE_DEVICE_TABLE(of, max77779_i2c_of_match);
 
 static const struct i2c_device_id max77779_ids[] = {
 	{ "max77779-battery" },
@@ -982,15 +1000,117 @@ static const struct i2c_device_id max77779_ids[] = {
 };
 MODULE_DEVICE_TABLE(i2c, max77779_ids);
 
-static struct i2c_driver max77779_driver = {
+static struct i2c_driver max77779_i2c_driver = {
 	.driver = {
 		.name = "max77779-battery",
-		.of_match_table = max77779_of_match,
+		.of_match_table = max77779_i2c_of_match,
 	},
-	.probe = max77779_probe,
+	.probe = max77779_i2c_probe,
 	.id_table = max77779_ids,
 };
-module_i2c_driver(max77779_driver);
+
+#if IS_REACHABLE(CONFIG_SPMI)
+static int max77779_spmi_reg_read(void *context, unsigned int reg,
+				  unsigned int *val)
+{
+	struct spmi_device *sdev = context;
+	__le16 raw;
+	int ret;
+
+	ret = spmi_ext_register_read(sdev, reg, (u8 *)&raw, sizeof(raw));
+	if (ret)
+		return ret;
+	*val = le16_to_cpu(raw);
+	return 0;
+}
+
+static int max77779_spmi_reg_write(void *context, unsigned int reg,
+				   unsigned int val)
+{
+	return -EROFS;
+}
+
+static const struct regmap_bus max77779_spmi_regmap_bus = {
+	.reg_read = max77779_spmi_reg_read,
+	.reg_write = max77779_spmi_reg_write,
+	.val_format_endian_default = REGMAP_ENDIAN_LITTLE,
+};
+
+static bool max77779_spmi_temp_valid(struct spmi_device *sdev)
+{
+	struct device_node *pmic_np;
+	struct spmi_device *pmic;
+	u8 id, rev, sub;
+	bool valid = false;
+
+	pmic_np = of_parse_phandle(sdev->dev.of_node, "max77779,pmic", 0);
+	if (!pmic_np)
+		return false;
+	pmic = spmi_find_device_by_of_node(pmic_np);
+	of_node_put(pmic_np);
+	if (!pmic)
+		return false;
+
+	if (!spmi_ext_register_read(pmic, MAX77779_PMIC_ID, &id, 1) &&
+	    id == MAX77779_PMIC_ID_VAL &&
+	    !spmi_ext_register_read(pmic, MAX77779_PMIC_FW_REV, &rev, 1) &&
+	    !spmi_ext_register_read(pmic, MAX77779_PMIC_FW_SUB_REV, &sub, 1))
+		valid = rev > 1 || (rev == 1 && sub >= 15);
+
+	spmi_device_put(pmic);
+	return valid;
+}
+
+static int max77779_spmi_probe(struct spmi_device *sdev)
+{
+	struct regmap *map;
+
+	map = devm_regmap_init(&sdev->dev, &max77779_spmi_regmap_bus, sdev,
+			       &max77779_regmap);
+	if (IS_ERR(map))
+		return PTR_ERR(map);
+	return max77779_probe_common(&sdev->dev, map, NULL, max77779_spmi_temp_valid(sdev));
+}
+
+static const struct of_device_id max77779_spmi_of_match[] = {
+	{ .compatible = "maxim,max77779fg-spmi" },
+	{}
+};
+MODULE_DEVICE_TABLE(of, max77779_spmi_of_match);
+
+static struct spmi_driver max77779_spmi_driver = {
+	.driver = {
+		.name = "max77779-battery-spmi",
+		.of_match_table = max77779_spmi_of_match,
+	},
+	.probe = max77779_spmi_probe,
+};
+#endif
+
+static int __init max77779_battery_init(void)
+{
+	int ret;
+
+	ret = i2c_add_driver(&max77779_i2c_driver);
+	if (ret)
+		return ret;
+#if IS_REACHABLE(CONFIG_SPMI)
+	ret = spmi_driver_register(&max77779_spmi_driver);
+	if (ret)
+		i2c_del_driver(&max77779_i2c_driver);
+#endif
+	return ret;
+}
+module_init(max77779_battery_init);
+
+static void __exit max77779_battery_exit(void)
+{
+#if IS_REACHABLE(CONFIG_SPMI)
+	spmi_driver_unregister(&max77779_spmi_driver);
+#endif
+	i2c_del_driver(&max77779_i2c_driver);
+}
+module_exit(max77779_battery_exit);
 
 MODULE_DESCRIPTION("MAX77779 fuel gauge, with the battery model loaded after a power-on reset");
 MODULE_LICENSE("GPL");

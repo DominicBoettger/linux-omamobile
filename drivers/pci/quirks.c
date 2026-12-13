@@ -3424,6 +3424,23 @@ DECLARE_PCI_FIXUP_CLASS_EARLY(PCI_VENDOR_ID_TI, 0xb800,
 			      PCI_CLASS_NOT_DEFINED, 8, fixup_ti816x_class);
 
 /*
+ * Samsung modem boot ROMs (e.g., S5400i) may enumerate with an empty class
+ * code while booting. The PCI resource allocator skips classless devices,
+ * so assign the generic other base class before probing BARs.
+ */
+static void quirk_samsung_s5400_class(struct pci_dev *dev)
+{
+	u32 class = dev->class;
+
+	dev->class = PCI_CLASS_OTHERS << 16;
+	pci_info(dev, "PCI class overridden (%#08x -> %#08x)\n",
+		 class, dev->class);
+}
+DECLARE_PCI_FIXUP_CLASS_EARLY(PCI_VENDOR_ID_SAMSUNG, 0xa5a5,
+			      PCI_CLASS_NOT_DEFINED, 8,
+			      quirk_samsung_s5400_class);
+
+/*
  * Some PCIe devices do not work reliably with the claimed maximum
  * payload size supported.
  */

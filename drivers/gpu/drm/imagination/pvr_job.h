@@ -54,11 +54,34 @@ struct pvr_job {
 	 */
 	struct pvr_job *paired_job;
 
+	/** @group_full: Full render following this ABI-41 PR in the same client-ring group.
+	 * The PR holds a reference until its job object is released.
+	 */
+	struct pvr_job *group_full;
+
+	/** @group_submitted: Geometry published both fragment jobs before geom.scheduled. */
+	bool group_submitted;
+
+	/** @fw_published: Client ring offset reached the KCCB. Protected by queues.lock. */
+	bool fw_published;
+
+	/* Laguna: an actual FW update or a later acknowledged power-down
+	 * releases ownership of the context and HWRT data. A host timeout
+	 * can signal the job fence without ending that ownership.
+	 */
+	bool fw_retired;
+	u64 kick_epoch;
+	struct list_head retire_node;
+	struct work_struct retire_work;
+
 	/** @cccb_fence: Fence used to wait for CCCB space. */
 	struct dma_fence *cccb_fence;
 
 	/** @kccb_fence: Fence used to wait for KCCB space. */
 	struct dma_fence *kccb_fence;
+
+	/** @cccb_bytes: Size accepted by the most recent client-ring space check. */
+	u32 cccb_bytes;
 
 	/** @done_fence: Fence to signal when the job is done. */
 	struct dma_fence *done_fence;
@@ -110,6 +133,7 @@ pvr_job_get(struct pvr_job *job)
 }
 
 void pvr_job_put(struct pvr_job *job);
+void pvr_job_laguna_quiesced(struct pvr_device *dev);
 
 /**
  * pvr_job_release_pm_ref() - Release the PM ref if the job acquired it.

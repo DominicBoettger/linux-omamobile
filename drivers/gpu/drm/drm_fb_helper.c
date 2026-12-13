@@ -120,6 +120,11 @@ __drm_fb_helper_restore_fbdev_mode_unlocked(struct drm_fb_helper *fb_helper,
 	bool do_delayed;
 	int ret;
 
+	if (fb_helper && !strcmp(fb_helper->dev->driver->name, "dc9x00"))
+		drm_dbg_kms(fb_helper->dev, "console restore caller=%ps pid=%d force=%u emulation=%u\n",
+			    __builtin_return_address(0), current->pid, force,
+			    drm_fbdev_emulation);
+
 	if (!drm_fbdev_emulation || !fb_helper)
 		return -ENODEV;
 
@@ -173,6 +178,10 @@ EXPORT_SYMBOL(drm_fb_helper_restore_fbdev_mode_unlocked);
 static void drm_fb_helper_dpms(struct fb_info *info, int dpms_mode)
 {
 	struct drm_fb_helper *fb_helper = info->par;
+
+	if (!strcmp(fb_helper->dev->driver->name, "dc9x00"))
+		drm_dbg_kms(fb_helper->dev, "console blank pid=%d dpms=%d\n",
+			    current->pid, dpms_mode);
 
 	mutex_lock(&fb_helper->lock);
 	drm_client_modeset_dpms(&fb_helper->client, dpms_mode);
@@ -1338,6 +1347,9 @@ int drm_fb_helper_pan_display(struct fb_var_screeninfo *var,
 		ret = -EBUSY;
 		goto unlock;
 	}
+
+	if (!strcmp(dev->driver->name, "dc9x00"))
+		drm_dbg_kms(dev, "console pan pid=%d\n", current->pid);
 
 	if (drm_drv_uses_atomic_modeset(dev))
 		ret = pan_display_atomic(var, info);
