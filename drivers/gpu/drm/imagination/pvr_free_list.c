@@ -65,7 +65,8 @@ free_list_create_kernel_structure(struct pvr_file *pvr_file,
 	    (args->initial_num_pages == args->max_num_pages && args->grow_num_pages))
 		return -EINVAL;
 
-	if ((args->initial_num_pages & FREE_LIST_ALIGNMENT) ||
+	if (!IS_ALIGNED(args->free_list_gpu_addr, ROGUE_BIF_PM_FREELIST_BASE_ADDR_ALIGNSIZE) ||
+	    (args->initial_num_pages & FREE_LIST_ALIGNMENT) ||
 	    (args->max_num_pages & FREE_LIST_ALIGNMENT) ||
 	    (args->grow_num_pages & FREE_LIST_ALIGNMENT))
 		return -EINVAL;
@@ -75,7 +76,7 @@ free_list_create_kernel_structure(struct pvr_file *pvr_file,
 		return -EINVAL;
 
 	free_list_obj = pvr_vm_find_gem_object(vm_ctx, args->free_list_gpu_addr,
-					       NULL, &free_list_size);
+					       &free_list->obj_offset, &free_list_size);
 	if (!free_list_obj) {
 		err = -EINVAL;
 		goto err_put_vm_context;
@@ -246,7 +247,7 @@ free_list_destroy_fw_structure(struct pvr_free_list *free_list)
 
 static int
 pvr_free_list_insert_pages_locked(struct pvr_free_list *free_list,
-				  struct sg_table *sgt, u32 offset, u32 num_pages)
+				  struct sg_table *sgt, u64 offset, u32 num_pages)
 {
 	struct sg_dma_page_iter dma_iter;
 	u32 *page_list;
@@ -297,15 +298,19 @@ pvr_free_list_insert_node_locked(struct pvr_free_list_node *free_list_node)
 	struct pvr_free_list *free_list = free_list_node->free_list;
 	struct sg_table *sgt;
 	u32 start_page;
-	u32 offset;
+	u64 offset;
 	int err;
 
 	lockdep_assert_held(&free_list->lock);
 
+	if (free_list->current_pages > free_list->max_pages ||
+	    !free_list_node->num_pages ||
+	    free_list_node->num_pages > free_list->max_pages - free_list->current_pages)
+		return -EINVAL;
+
 	start_page = free_list->max_pages - free_list->current_pages -
 		     free_list_node->num_pages;
-	offset = (start_page * FREE_LIST_ENTRY_SIZE) &
-		  ~((u64)ROGUE_BIF_PM_FREELIST_BASE_ADDR_ALIGNSIZE - 1);
+	offset = free_list->obj_offset + (u64)start_page * FREE_LIST_ENTRY_SIZE;
 
 	sgt = drm_gem_shmem_get_pages_sgt(&free_list_node->mem_obj->base);
 	if (WARN_ON(IS_ERR(sgt)))
@@ -328,7 +333,9 @@ pvr_free_list_grow(struct pvr_free_list *free_list, u32 num_pages)
 
 	mutex_lock(&free_list->lock);
 
-	if (num_pages & FREE_LIST_ALIGNMENT) {
+	if (!num_pages || (num_pages & FREE_LIST_ALIGNMENT) ||
+	    free_list->current_pages > free_list->max_pages ||
+	    num_pages > free_list->max_pages - free_list->current_pages) {
 		err = -EINVAL;
 		goto err_unlock;
 	}
@@ -343,7 +350,7 @@ pvr_free_list_grow(struct pvr_free_list *free_list, u32 num_pages)
 	free_list_node->free_list = free_list;
 
 	free_list_node->mem_obj = pvr_gem_object_create(pvr_dev,
-							num_pages <<
+							(u64)num_pages <<
 							ROGUE_BIF_PM_PHYSICAL_PAGE_ALIGNSHIFT,
 							PVR_BO_FW_FLAGS_DEVICE_CACHED);
 	if (IS_ERR(free_list_node->mem_obj)) {
