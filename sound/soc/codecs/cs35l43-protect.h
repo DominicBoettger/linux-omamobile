@@ -45,8 +45,9 @@ struct prot_window {
 
 struct prot_trace {
 	struct prot_window pre, mailbox, active;
-	u64 begin, play, sent, enable_begin, enable_end, delta, verified;
-	u32 ref, sts, before, after;
+	u64 begin, play, sent, enable_begin, enable_end;
+	u64 pll_begin, pll_end, delta, verified;
+	u32 ref, sts, before, after, pll_sts;
 	int rc;
 };
 
@@ -828,11 +829,11 @@ static void prot_print_trace(struct cs35l43_protection *p)
 			 t->begin, t->ref, t->sts, t->before);
 	prot_print_window(p, "pre", &t->pre);
 	prot_print_window(p, "mailbox", &t->mailbox);
-	if (!t->rc && t->enable_end)
+	if (!t->rc && t->verified)
 		dev_info(p->dsp.dev,
-			 "digital times PLAY=%llu-%llu EN=%llu-%llu AUDIO_EN_STATUS=%06x DELTA=%llu-%llu\n",
+			 "digital times PLAY=%llu-%llu EN=%llu-%llu AUDIO_EN_STATUS=%06x PLL_SAMPLE=%llu-%llu STS2=%08x DELTA=%llu-%llu\n",
 			 t->play, t->sent, t->enable_begin, t->enable_end, t->after,
-			 t->delta, t->verified);
+			 t->pll_begin, t->pll_end, t->pll_sts, t->delta, t->verified);
 	prot_print_window(p, "active", &t->active);
 }
 
@@ -991,6 +992,14 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		t->enable_end = ktime_get_boottime_ns();
 		if (t->after & 0xff000000)
 			t->rc = t->rc ?: -EIO;
+		ret = t->rc;
+		if (ret)
+			goto fail;
+		/* One status observation before the delta, without polling. */
+		phase = "pre-delta STS2";
+		t->pll_begin = ktime_get_boottime_ns();
+		t->rc = regmap_read_bypassed(amp->regmap, CS35L43_IRQ1_STS_2, &t->pll_sts);
+		t->pll_end = ktime_get_boottime_ns();
 		ret = t->rc;
 		if (ret)
 			goto fail;
