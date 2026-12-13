@@ -1258,6 +1258,30 @@ static int cs35l43_tdm_check(struct regmap *map, unsigned int side)
 	       prot_expect(map, CS35L43_ASP_FRAME_CONTROL5, GENMASK(5, 0), side);
 }
 
+/*
+ * Check both live outputs around each PLAY. A cached software
+ * flag cannot establish that an idle channel is electrically off. Include
+ * any uncertain side in the normal paired cut and keep the first error.
+ */
+static int cs35l43_check_idle_outputs(void)
+{
+	int i, err, ret = 0;
+
+	lockdep_assert_held(&rango_lock);
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		struct cs35l43_private *a = rango_amps[i];
+
+		if (!a)
+			continue;
+		err = cs35l43_verify_off(a->regmap);
+		if (err) {
+			a->amp_powered = true;
+			ret = ret ?: err;
+		}
+	}
+	return ret;
+}
+
 static int cs35l43_amp_sync(struct cs35l43_private *amp)
 {
 	struct cs35l43_private *a;
@@ -1277,6 +1301,11 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 	}
 	if (rango_amps[0]->amp_powered != rango_amps[1]->amp_powered)
 		return cs35l43_pair_off(amp, -EIO);
+	if (!amp->amp_powered) {
+		ret = cs35l43_check_idle_outputs();
+		if (ret)
+			return cs35l43_pair_off(amp, ret);
+	}
 	ret = prot_pair_peak();
 	if (ret)
 		goto fail;
@@ -1290,9 +1319,15 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 			goto fail;
 	}
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		int err;
+
 		ret = prot_command(rango_amps[i], true);
-		if (ret)
+		/* Cover both sides even when PLAY fails before power-up. */
+		err = cs35l43_check_idle_outputs();
+		if (ret || err) {
+			ret = ret ?: err;
 			goto fail;
+		}
 	}
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 		a = rango_amps[i];
@@ -2854,16 +2889,7 @@ static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43)
  */
 static int cs35l43_sleep_fault(struct cs35l43_private *amp, int fault)
 {
-	int i;
-
-	lockdep_assert_held(&rango_lock);
-	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
-		struct cs35l43_private *a = rango_amps[i];
-
-		if (a && cs35l43_verify_off(a->regmap))
-			a->amp_powered = true;
-	}
-
+	cs35l43_check_idle_outputs();
 	return cs35l43_pair_off(amp, fault);
 }
 
