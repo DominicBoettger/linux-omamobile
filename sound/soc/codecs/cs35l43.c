@@ -2148,6 +2148,9 @@ report:
 				continue;
 			a = rango_amps[j];
 			prot_print_window(a->protection, s->phase, &s->window);
+			/* The phase is assigned before the first transfer. */
+			if (!s->window.end || s->window.rc)
+				continue;
 			dev_info(a->dev, "zero %s STS2=%08x EN=%06x\n",
 				 s->phase, s->sts, s->en);
 		}
@@ -2239,6 +2242,7 @@ int cs35l43_zero_tdm_clock(struct snd_soc_component *component, bool running)
 	if (cs35l43->protection->playing || cs35l43_cutoff_latched())
 		return cs35l43_pair_off(cs35l43, -EBUSY);
 	/* A new stream: the attempts of the previous one do not carry over. */
+	prot_trace_begin(cs35l43->protection);
 	cs35l43->protection->play_attempted = false;
 	cs35l43->protection->pause_attempted = false;
 	cs35l43->protection->epoch = atomic64_read(&zero_generation);

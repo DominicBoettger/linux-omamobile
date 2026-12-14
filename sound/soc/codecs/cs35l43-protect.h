@@ -933,6 +933,21 @@ static void prot_print_trace(struct cs35l43_protection *p)
 	prot_print_window(p, "waiting", &t->active);
 }
 
+/* Reset diagnostic history only. A verified media delta survives a new stream. */
+static void prot_trace_begin(struct cs35l43_protection *p)
+{
+	lockdep_assert_held(&rango_lock);
+	p->trace = (struct prot_trace){};
+	p->reported = false;
+	p->play_sampled = false;
+	p->status_sampled = false;
+	p->active_count = 0;
+	p->active_rc = 0;
+	p->route_count = 0;
+	p->route_reg = 0;
+	p->route_rc = 0;
+}
+
 static void prot_report(struct cs35l43_protection *p)
 {
 	unsigned int i;
