@@ -82,6 +82,8 @@ struct cs35l43_protection {
 	bool ccm_read;
 	bool pm_match;
 	bool ready;
+	bool tdm_running;
+	bool sleep_prepared;
 	bool initialized;
 	bool playing;
 	bool play_attempted;
@@ -808,6 +810,18 @@ static int prot_run(struct cs_dsp *dsp, struct prot_inputs *in, int side,
 	return prot_cal_word(dsp, in->resistance, true);
 }
 
+/* Hold both channels from the first prepare through the last complete. */
+static bool prot_sleeping(void)
+{
+	int i;
+
+	lockdep_assert_held(&rango_lock);
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++)
+		if (rango_amps[i] && rango_amps[i]->protection->sleep_prepared)
+			return true;
+	return false;
+}
+
 static int prot_preloaded(struct cs35l43_protection *p)
 {
 	if (!p->ready || !p->initialized || !p->dsp.booted || !p->dsp.running)
@@ -1206,6 +1220,8 @@ static ssize_t protection_show(struct device *dev, struct device_attribute *attr
 	int len;
 
 	guard(mutex)(&rango_lock);
+	if (prot_sleeping())
+		return -EBUSY;
 	if (prot_preloaded(p) || prot_peak_check(amp) || p->playing != amp->amp_powered ||
 	    prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, amp->amp_powered) ||
 	    prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0) ||
