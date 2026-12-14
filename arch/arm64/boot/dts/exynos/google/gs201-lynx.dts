@@ -153,7 +153,6 @@
 	 * Main PMIC, touch rails only. LDO25M is L25M_TSP_DVDD and LDO26M is
 	 * L26M_TS_AVDD, with stock's ranges; nothing else on the stock board
 	 * consumes them. Unlike on cheetah, the bootloader leaves both off.
-	 * The sub-PMIC is not described.
 	 */
 	pmic-1 {
 		compatible = "samsung,s2mpg12-pmic";
@@ -172,6 +171,51 @@
 				regulator-name = "avdd-ts";
 				regulator-min-microvolt = <3000000>;
 				regulator-max-microvolt = <3000000>;
+			};
+		};
+	};
+
+	/* Enable with the GNSS, camera or fingerprint consumers. */
+	pmic-2 {
+		compatible = "samsung,s2mpg13-pmic";
+		status = "disabled";
+
+		pmic_2_gpio: gpio {
+			compatible = "samsung,s2mpg13-gpio";
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		regulators {
+			ldo9s: ldo9s {
+				regulator-name = "vdd_gnss_core";
+				regulator-min-microvolt = <725000>;
+				regulator-max-microvolt = <1300000>;
+			};
+
+			ldo10s: ldo10s {
+				regulator-name = "vdd_gnss_rf";
+				regulator-min-microvolt = <1600000>;
+				regulator-max-microvolt = <1950000>;
+			};
+
+			ldo11s: ldo11s {
+				regulator-name = "vdd_gnss_aux";
+				regulator-min-microvolt = <1600000>;
+				regulator-max-microvolt = <1950000>;
+			};
+
+			ldo12s: ldo12s {
+				regulator-name = "vddio_cam";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				status = "disabled";
+			};
+
+			ldo15s: ldo15s {
+				regulator-name = "vdd_udfps";
+				regulator-min-microvolt = <2500000>;
+				regulator-max-microvolt = <3300000>;
 			};
 		};
 	};
