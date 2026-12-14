@@ -2277,6 +2277,38 @@ static int lga_aoc_pcm_hw_free(struct snd_soc_component *component,
 	return lga_aoc_capture_teardown(st);
 }
 
+/*
+ * A second prepare of the capture in the same run. alsa-lib prepares in
+ * snd_pcm_hw_params() and PipeWire prepares again before its start.
+ * Before IN_MIC_START_DATA that changes nothing: no AoC command, no flush,
+ * the deadline and the expire work stay as they are, as long as the
+ * capture still runs exactly as it was set up and its deadline is open.
+ * Any other second prepare (after the start it would restart the capture;
+ * before it, ALSA would keep the stream PREPARED for a start that checks
+ * less than this) fails the run and tears the capture down, for good.
+ */
+static int lga_aoc_capture_reprepare(struct lga_aoc_stream *st,
+				     struct snd_pcm_substream *substream)
+{
+	struct lga_aoc_cap_cfg cfg;
+
+	lockdep_assert_held(&st->cap_lock);
+	if (!st->prefill_sent && st->substream == substream && st->configured &&
+	    st->active_in_aoc && !st->stop_error && !atomic_read(&st->failed) &&
+	    !st->overflow_error && st->powered_mics == st->cap_cfg.mic_mask) {
+		/* Both sides are cleared in full first, so memcmp sees no padding. */
+		lga_aoc_capture_cfg(st, substream->runtime, &cfg);
+		if (!memcmp(&cfg, &st->cap_cfg, sizeof(cfg)) &&
+		    ktime_get_boottime_ns() < st->zero_deadline)
+			return 0;
+	}
+	atomic_set(&st->failed, 1);
+	if (!st->stop_error)
+		st->stop_error = -EPERM;
+	lga_aoc_capture_teardown(st);
+	return -EPERM;
+}
+
 static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 			       struct snd_pcm_substream *substream)
 {
@@ -2337,7 +2369,7 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 
 	guard(mutex)(&st->cap_lock);
 	if (st->zero_started)
-		return -EPERM;
+		return lga_aoc_capture_reprepare(st, substream);
 	st->zero_started = true;
 	st->zero_deadline = ktime_get_boottime_ns() + 4500 * NSEC_PER_MSEC;
 	cs35l43_tone_event(CS35L43_TONE_CAPTURE, 0, st->zero_deadline);
