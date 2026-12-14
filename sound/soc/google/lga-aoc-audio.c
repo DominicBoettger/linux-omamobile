@@ -9,6 +9,7 @@
 
 #include <linux/atomic.h>
 #include <linux/capability.h>
+#include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/devm-helpers.h>
@@ -417,6 +418,8 @@ struct lga_aoc_stream {
 	size_t write_pos;
 	size_t write_bytes;
 	bool zero_started;
+	/* Opened outside a run: no AoC command, no START (see run_join). */
+	bool probe;
 	u64 zero_deadline;
 	size_t zero_bytes;
 	bool prefill_sent;
@@ -442,6 +445,10 @@ struct lga_aoc_stream {
 
 /*
  * One run is one playback and one capture stream, opened in any order.
+ * A run starts only at the first open after an explicit arm of the next
+ * run number; any other open (a PipeWire or WirePlumber probe) is a probe:
+ * prepare and close send no AoC command, START is refused, and the last
+ * close returns the card to idle without consuming a run.
  * The records of a finished run stay locked until an explicit consume
  * through the run attribute, so a reopen can never overwrite or mix them.
  * A run with any shutdown obligation or error left fails the card until
@@ -449,6 +456,7 @@ struct lga_aoc_stream {
  */
 enum lga_aoc_run_state {
 	LGA_AOC_RUN_IDLE,	/* no run, the last records are consumed */
+	LGA_AOC_RUN_PROBE,	/* only probe opens, no run */
 	LGA_AOC_RUN_ACTIVE,	/* a stream of the current run is open */
 	LGA_AOC_RUN_DONE,	/* finished cleanly, records await consume */
 	LGA_AOC_RUN_FAILED,	/* finished with an error: no further run */
@@ -460,6 +468,9 @@ struct lga_aoc_audio {
 	enum lga_aoc_run_state run_state;
 	u64 run;
 	unsigned int run_open;
+	/* The next run's number and BOOTTIME limit of its arm; 0: none. */
+	u64 armed_run;
+	u64 arm_deadline;
 	struct duplex_record *events;
 	/* BOOTTIME when the EP1 counter reached the tone, set once. */
 	atomic64_t tone_start;
@@ -564,6 +575,7 @@ static ssize_t tone_read(struct file *file, struct kobject *kobj,
 
 static const char * const run_names[] = {
 	[LGA_AOC_RUN_IDLE] = "idle",
+	[LGA_AOC_RUN_PROBE] = "probe",
 	[LGA_AOC_RUN_ACTIVE] = "active",
 	[LGA_AOC_RUN_DONE] = "done",
 	[LGA_AOC_RUN_FAILED] = "failed",
@@ -579,19 +591,61 @@ static ssize_t run_show(struct device *dev, struct device_attribute *attr, char 
 	return sysfs_emit(buf, "run=%llu state=%s\n", a->run, run_names[a->run_state]);
 }
 
-/* Writing the number of a finished, clean run releases the card. */
+#define LGA_AOC_ARM_NS	(2 * NSEC_PER_SEC)
+
+/*
+ * "<n>": consume the finished, clean run n; the card returns to idle.
+ * "arm <n>": allow run n = run + 1 to start at the next open within two
+ * seconds, only while the card is idle with nothing open and no arm
+ * pending. The arm is used up by that open, or lapses unused.
+ */
 static ssize_t run_store(struct device *dev, struct device_attribute *attr,
 			 const char *buf, size_t count)
 {
 	struct snd_soc_card *card = dev_get_drvdata(dev);
 	struct lga_aoc_audio *a = snd_soc_card_get_drvdata(card);
+	bool arm = false;
+	char num[24];
+	size_t len, i;
 	u64 run;
 	int ret;
 
-	ret = kstrtou64(buf, 10, &run);
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (count >= 4 && !memcmp(buf, "arm ", 4)) {
+		arm = true;
+		buf += 4;
+		count -= 4;
+	}
+	/* Exactly the decimal digits, optionally with one newline. */
+	len = count && buf[count - 1] == '\n' ? count - 1 : count;
+	if (!len || len >= sizeof(num))
+		return -EINVAL;
+	for (i = 0; i < len; i++)
+		if (!isdigit(buf[i]))
+			return -EINVAL;
+	memcpy(num, buf, len);
+	num[len] = '\0';
+	ret = kstrtou64(num, 10, &run);
 	if (ret)
 		return ret;
+	if (arm)
+		count += 4;
+
 	guard(mutex)(&a->run_lock);
+	if (arm) {
+		u64 now = ktime_get_boottime_ns();
+
+		if (a->run_state != LGA_AOC_RUN_IDLE || a->run_open)
+			return -EBUSY;
+		if (run != a->run + 1)
+			return -ESTALE;
+		if (a->armed_run && now < a->arm_deadline)
+			return -EBUSY;
+		a->armed_run = run;
+		a->arm_deadline = now + LGA_AOC_ARM_NS;
+		return count;
+	}
 	if (run != a->run)
 		return -ESTALE;
 	if (a->run_state != LGA_AOC_RUN_DONE)
@@ -2030,6 +2084,14 @@ static int lga_aoc_run_join(struct lga_aoc_audio *audio, struct lga_aoc_stream *
 			audio->run_state = LGA_AOC_RUN_FAILED;
 			return -EIO;
 		}
+		if (audio->armed_run != audio->run + 1 ||
+		    ktime_get_boottime_ns() >= audio->arm_deadline) {
+			audio->armed_run = 0;
+			audio->run_state = LGA_AOC_RUN_PROBE;
+			st->probe = true;
+			break;
+		}
+		audio->armed_run = 0;
 		lga_aoc_run_reset_stream(&audio->pb);
 		lga_aoc_run_reset_stream(&audio->cap);
 		scoped_guard(spinlock, &audio->event_lock) {
@@ -2043,6 +2105,9 @@ static int lga_aoc_run_join(struct lga_aoc_audio *audio, struct lga_aoc_stream *
 		audio->run++;
 		audio->run_state = LGA_AOC_RUN_ACTIVE;
 		break;
+	case LGA_AOC_RUN_PROBE:
+		st->probe = true;
+		break;
 	case LGA_AOC_RUN_ACTIVE:
 		/* One playback and one capture per run, each opened once. */
 		if (st->zero_started || st->substream)
@@ -2053,11 +2118,23 @@ static int lga_aoc_run_join(struct lga_aoc_audio *audio, struct lga_aoc_stream *
 	return 0;
 }
 
-static void lga_aoc_run_leave(struct lga_aoc_audio *audio)
+static void lga_aoc_run_leave(struct lga_aoc_audio *audio, struct lga_aoc_stream *st)
 {
 	guard(mutex)(&audio->run_lock);
+	st->probe = false;
 	if (WARN_ON(!audio->run_open) || --audio->run_open)
 		return;
+	if (audio->run_state == LGA_AOC_RUN_PROBE) {
+		/*
+		 * A probe never sets up AoC state: anything left is a fault.
+		 * zero_started still describes the last, consumed run.
+		 */
+		if (!lga_aoc_run_clean(&audio->pb) || !lga_aoc_run_clean(&audio->cap))
+			audio->run_state = LGA_AOC_RUN_FAILED;
+		else
+			audio->run_state = LGA_AOC_RUN_IDLE;
+		return;
+	}
 	/* A truncated trace is a lost record: no later run may hide that. */
 	if (!lga_aoc_run_clean(&audio->pb) || !lga_aoc_run_clean(&audio->cap) ||
 	    READ_ONCE(audio->overflow))
@@ -2136,10 +2213,11 @@ static int lga_aoc_pcm_open(struct snd_soc_component *component,
 		return ret;
 	ret = lga_aoc_stream_open(audio, st, substream);
 	if (ret) {
-		lga_aoc_run_leave(audio);
+		lga_aoc_run_leave(audio, st);
 		return ret;
 	}
-	duplex_log(st, DUPLEX_OPEN, ktime_get_boottime_ns(), st == &audio->cap);
+	if (!st->probe)
+		duplex_log(st, DUPLEX_OPEN, ktime_get_boottime_ns(), st == &audio->cap);
 	return 0;
 }
 
@@ -2158,6 +2236,11 @@ static int lga_aoc_pcm_close(struct snd_soc_component *component,
 		st->pump_task = NULL;
 	}
 
+	if (st->probe) {
+		st->substream = NULL;
+		lga_aoc_run_leave(audio, st);
+		return 0;
+	}
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		ret = lga_aoc_playback_teardown(st);
 		duplex_error(st, ret);
@@ -2169,7 +2252,7 @@ static int lga_aoc_pcm_close(struct snd_soc_component *component,
 	}
 	st->substream = NULL;
 	duplex_log(st, DUPLEX_CLOSE, ktime_get_boottime_ns(), st == &audio->cap);
-	lga_aoc_run_leave(audio);
+	lga_aoc_run_leave(audio, st);
 	return ret;
 }
 
@@ -2185,7 +2268,8 @@ static int lga_aoc_pcm_hw_free(struct snd_soc_component *component,
 	wake_up(&st->pump_wq);
 	wait_event(st->idle_wq, !atomic_read_acquire(&st->in_pump));
 
-
+	if (st->probe)
+		return 0;
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		return lga_aoc_playback_teardown(st);
 
@@ -2208,6 +2292,9 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 	atomic_set(&st->xfer_pos, 0);
 	st->period_accum = 0;
 
+	/* A probe opens and prepares only: no AoC command. */
+	if (st->probe)
+		return 0;
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		int ret;
 
@@ -2347,6 +2434,12 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 	struct lga_aoc_stream *st = lga_aoc_substream_to_stream(audio, substream);
 	int ret = 0;
 
+	/* A probe never starts; a stop of a never started stream does nothing. */
+	if (st->probe) {
+		if (cmd == SNDRV_PCM_TRIGGER_STOP || cmd == SNDRV_PCM_TRIGGER_SUSPEND)
+			return 0;
+		return -EPERM;
+	}
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
