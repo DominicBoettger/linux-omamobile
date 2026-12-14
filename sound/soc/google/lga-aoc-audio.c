@@ -468,6 +468,7 @@ struct lga_aoc_audio {
 	enum lga_aoc_run_state run_state;
 	u64 run;
 	unsigned int run_open;
+	bool sleep_prepared;
 	/* The next run's number and BOOTTIME limit of its arm; 0: none. */
 	u64 armed_run;
 	u64 arm_deadline;
@@ -633,6 +634,8 @@ static ssize_t run_store(struct device *dev, struct device_attribute *attr,
 		count += 4;
 
 	guard(mutex)(&a->run_lock);
+	if (a->sleep_prepared)
+		return -EBUSY;
 	if (arm) {
 		u64 now = ktime_get_boottime_ns();
 
@@ -2074,6 +2077,8 @@ static bool lga_aoc_run_clean(const struct lga_aoc_stream *st)
 static int lga_aoc_run_join(struct lga_aoc_audio *audio, struct lga_aoc_stream *st)
 {
 	guard(mutex)(&audio->run_lock);
+	if (audio->sleep_prepared)
+		return -EBUSY;
 	switch (audio->run_state) {
 	case LGA_AOC_RUN_FAILED:
 		return -EIO;
@@ -3361,10 +3366,42 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/* Keep idle capture and playback closed until the devices are back. */
+static int lga_aoc_sleep_prepare(struct device *dev)
+{
+	struct snd_soc_card *card = dev_get_drvdata(dev);
+	struct lga_aoc_audio *a = snd_soc_card_get_drvdata(card);
+
+	guard(mutex)(&a->run_lock);
+	if (a->run_open || a->sleep_prepared ||
+	    (a->armed_run && ktime_get_boottime_ns() < a->arm_deadline))
+		return -EBUSY;
+	if ((a->run_state != LGA_AOC_RUN_IDLE && a->run_state != LGA_AOC_RUN_DONE) ||
+	    !lga_aoc_run_clean(&a->pb) || !lga_aoc_run_clean(&a->cap))
+		return -EIO;
+	a->sleep_prepared = true;
+	return 0;
+}
+
+static void lga_aoc_sleep_complete(struct device *dev)
+{
+	struct snd_soc_card *card = dev_get_drvdata(dev);
+	struct lga_aoc_audio *a = snd_soc_card_get_drvdata(card);
+
+	guard(mutex)(&a->run_lock);
+	a->sleep_prepared = false;
+}
+
+static const struct dev_pm_ops lga_aoc_sleep_ops = {
+	.prepare = pm_sleep_ptr(lga_aoc_sleep_prepare),
+	.complete = pm_sleep_ptr(lga_aoc_sleep_complete),
+};
+
 static struct platform_driver lga_aoc_audio_pdrv = {
 	.probe = lga_aoc_audio_probe,
 	.driver = {
 		.name = LGA_AOC_AUDIO_DRV_NAME,
+		.pm = &lga_aoc_sleep_ops,
 	},
 };
 
