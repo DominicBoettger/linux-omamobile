@@ -2803,6 +2803,110 @@
 			ranges = <0x0 0x0 0x0ec00000 0x400000>;
 			status = "disabled";
 
+			dpu_qos_box0: qos-box@110000 {
+				compatible = "google,lga-qos-box";
+				reg = <0x110000 0x2000>;
+				power-domains = <&sswrp_dpu_pd>;
+				google,vc-map = <0x02090026 0x0048000a>;
+
+				default-policy {
+					google,mo-limit-enable = <3>;
+					google,throttle = <0xffffffff 0xffffffff>;
+				};
+
+				null-policy {
+					google,mo-limit-enable = <3>;
+					google,throttle = <0xffffffff 0xffffffff>;
+				};
+			};
+
+			dpu_qos_box1: qos-box@112000 {
+				compatible = "google,lga-qos-box";
+				reg = <0x112000 0x2000>;
+				power-domains = <&sswrp_dpu_pd>;
+				google,vc-map = <0x02090026 0x0048000a>;
+
+				default-policy {
+					google,mo-limit-enable = <3>;
+					google,throttle = <0xffffffff 0xffffffff>;
+				};
+
+				null-policy {
+					google,mo-limit-enable = <3>;
+					google,throttle = <0xffffffff 0xffffffff>;
+				};
+			};
+
+			dpu_qos_box2: qos-box@114000 {
+				compatible = "google,lga-qos-box";
+				reg = <0x114000 0x2000>;
+				power-domains = <&sswrp_dpu_pd>;
+				google,vc-map = <0x02090026 0x0048000a>;
+
+				default-policy {
+					google,mo-limit-enable = <3>;
+					google,throttle = <0xffffffff 0xffffffff>;
+				};
+
+				null-policy {
+					google,mo-limit-enable = <3>;
+					google,throttle = <0xffffffff 0xffffffff>;
+				};
+			};
+
+			dpu_qos_box3: qos-box@116000 {
+				compatible = "google,lga-qos-box";
+				reg = <0x116000 0x2000>;
+				power-domains = <&sswrp_dpu_pd>;
+				google,vc-map = <0x02090026 0x0048000a>;
+
+				default-policy {
+					google,mo-limit-enable = <3>;
+					google,throttle = <0xffffffff 0xffffffff>;
+				};
+
+				null-policy {
+					google,mo-limit-enable = <3>;
+					google,throttle = <0xffffffff 0xffffffff>;
+				};
+			};
+
+			dpu_qos_box4: qos-box@118000 {
+				compatible = "google,lga-qos-box";
+				reg = <0x118000 0x2000>;
+				power-domains = <&sswrp_dpu_pd>;
+				google,vc-map = <0x02090026 0x0048000a>;
+
+				default-policy {
+					google,mo-limit-enable = <3>;
+					google,throttle = <0xffffffff 0xffffffff>;
+				};
+
+				null-policy {
+					google,mo-limit-enable = <3>;
+					google,throttle = <0xffffffff 0xffffffff>;
+				};
+			};
+
+			dpu_qos_box5: qos-box@11a000 {
+				compatible = "google,lga-qos-box";
+				reg = <0x11a000 0x2000>;
+				power-domains = <&sswrp_dpu_pd>;
+				google,vc-map = <0x02090026 0x0048001a>;
+
+				default-policy {
+					google,mo-limit-enable = <3>;
+					google,throttle = <0xffffffff 0xffffffff>;
+					google,arqos-override-enable;
+					google,awqos-override-enable;
+				};
+
+				null-policy {
+					google,mo-limit-enable = <3>;
+					google,throttle = <0xffffffff 0xffffffff>;
+				};
+			};
+
 			dpu: dc9x00@200000 {
 				compatible = "verisilicon,dc9x00";
 				reg = <0x200000 0x120000>, <0x390000 0x10000>;
