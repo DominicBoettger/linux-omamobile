@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/google/google,lga-qos-box.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Tensor G5 (Laguna) bus master QoS box
+
+maintainers:
+  - Dominic Böttger <dominic.boettger@inspirationlabs.com>
+
+description: |
+  A QoS box sits between a bus master and the memory fabric. It maps the
+  master's traffic to fabric virtual channels, limits the master's
+  outstanding read and write transactions and throttles them per level.
+  The display controller's six read/write ports each have one box in the
+  DPU power domain. Each box holds two policies of the same layout, the
+  one it applies and a null policy; both are written, then committed.
+
+$defs:
+  policy:
+    type: object
+    additionalProperties: false
+    properties:
+      google,mo-limit-enable:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 3
+        description:
+          Outstanding transaction limits to enforce, bit 0 for reads and
+          bit 1 for writes.
+
+      google,throttle:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        minItems: 2
+        maxItems: 2
+        description:
+          Read and write throttle words, each four 8-bit levels from level
+          0 in the least significant byte.
+
+      google,arqos-override-enable:
+        type: boolean
+        description: Override the read QoS of the master's requests.
+
+      google,awqos-override-enable:
+        type: boolean
+        description: Override the write QoS of the master's requests.
+
+properties:
+  compatible:
+    const: google,lga-qos-box
+
+  reg:
+    maxItems: 1
+
+  power-domains:
+    maxItems: 1
+
+  google,vc-map:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 2
+    description:
+      The two virtual channel mapping words of the box, in register order.
+
+  default-policy:
+    $ref: "#/$defs/policy"
+    description: The policy the box applies.
+
+  null-policy:
+    $ref: "#/$defs/policy"
+    description: The box's null policy, programmed alongside.
+
+required:
+  - compatible
+  - reg
+  - power-domains
+  - google,vc-map
+  - default-policy
+  - null-policy
+
+additionalProperties: false
+
+examples:
+  - |
+    qos-box@110000 {
+        compatible = "google,lga-qos-box";
+        reg = <0x110000 0x2000>;
+        power-domains = <&sswrp_dpu_pd>;
+        google,vc-map = <0x02090026 0x0048000a>;
+
+        default-policy {
+            google,mo-limit-enable = <3>;
+            google,throttle = <0xffffffff 0xffffffff>;
+        };
+
+        null-policy {
+            google,mo-limit-enable = <3>;
+            google,throttle = <0xffffffff 0xffffffff>;
+        };
+    };
