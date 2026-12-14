@@ -127,10 +127,20 @@ struct cs35l43_private {
 	bool first_event;
 	bool write_seq_initialized;
 	unsigned int max_spi_freq;
-	struct delayed_work clock_work;
+	/*
+	 * The clock point of a stream: an absolute BOOTTIME timer at
+	 * clock_due queues clock_work (the timer itself touches no bus).
+	 * clock_pending (rango_lock) is set from the start until the work
+	 * runs or the stream stops; clock_stopping keeps a start out while a
+	 * stop cancels the timer and the work.
+	 */
+	struct hrtimer clock_timer;
+	struct work_struct clock_work;
+	bool clock_pending;
+	bool clock_stopping;
 	bool amp_requested;
 	bool clock_ready;
-	/* BOOTTIME when the delayed clock work of this stream is due. */
+	/* BOOTTIME when the clock work of this stream is due. */
 	u64 clock_due;
 	bool amp_powered;
 	struct cs35l43_protection *protection;

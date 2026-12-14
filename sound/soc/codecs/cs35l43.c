@@ -1980,8 +1980,7 @@ static int cs35l43_window_idle(u64 gen)
 
 		if (!a || !a->component || a->protection->epoch != gen ||
 		    a->protection->error || a->protection->playing || a->amp_powered ||
-		    !a->amp_requested || a->clock_ready ||
-		    !delayed_work_pending(&a->clock_work))
+		    !a->amp_requested || a->clock_ready || !a->clock_pending)
 			return -EBUSY;
 		if (now + CS35L43_ARM_MARGIN_NS >= a->clock_due)
 			return -ETIME;
@@ -2194,14 +2193,43 @@ static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
 	return cs35l43_amp_sync(cs35l43);
 }
 
+/* This amp still holds its slot of the pair (rango_lock). */
+static bool cs35l43_member(struct cs35l43_private *amp)
+{
+	unsigned int side = spi_get_chipselect(amp->protection->spi, 0);
+
+	lockdep_assert_held(&rango_lock);
+	return side < ARRAY_SIZE(rango_amps) && rango_amps[side] == amp;
+}
+
+/*
+ * The clock point is absolute: a BOOTTIME hrtimer at clock_due. A delayed
+ * work would land in the timer wheel's coarse buckets (K2.2, HZ=250:
+ * 750 ticks round up to the next 64-tick step, up to 256 ms late). The
+ * timer only queues the work; the work takes rango_lock and the bus.
+ */
+static enum hrtimer_restart cs35l43_clock_fire(struct hrtimer *timer)
+{
+	struct cs35l43_private *cs35l43 = container_of(timer, struct cs35l43_private,
+						      clock_timer);
+
+	queue_work(system_highpri_wq, &cs35l43->clock_work);
+	return HRTIMER_NORESTART;
+}
+
 static void cs35l43_clock_work(struct work_struct *work)
 {
-	struct cs35l43_private *cs35l43 = container_of(to_delayed_work(work),
-						      struct cs35l43_private, clock_work);
+	struct cs35l43_private *cs35l43 = container_of(work, struct cs35l43_private,
+						      clock_work);
 	int ret;
 
 	guard(mutex)(&rango_lock);
-	if (cs35l43->protection->epoch != atomic64_read(&zero_generation)) {
+	/* A stop, a leave or the protection teardown invalidated this clock point. */
+	if (!cs35l43->clock_pending || cs35l43->clock_stopping || !cs35l43_member(cs35l43))
+		return;
+	cs35l43->clock_pending = false;
+	if (cs35l43->protection->epoch != atomic64_read(&zero_generation) ||
+	    ktime_get_boottime_ns() < cs35l43->clock_due) {
 		cs35l43->clock_ready = false;
 		cs35l43_pair_off(cs35l43, -ECANCELED);
 		return;
@@ -2224,16 +2252,29 @@ int cs35l43_zero_tdm_clock(struct snd_soc_component *component, bool running)
 	if (!running) {
 		cs35l43_cutoff_fire("clock stop");
 		atomic64_inc(&zero_generation);
-		cancel_delayed_work_sync(&cs35l43->clock_work);
+		/* Invalidate first: no start until both cancels returned. */
+		scoped_guard(mutex, &rango_lock) {
+			cs35l43->clock_stopping = true;
+			cs35l43->clock_pending = false;
+		}
+		/* The timer first: a late expiry cannot queue the work again. */
+		hrtimer_cancel(&cs35l43->clock_timer);
+		cancel_work_sync(&cs35l43->clock_work);
 	}
 
 	guard(mutex)(&rango_lock);
 	if (!running) {
+		cs35l43->clock_stopping = false;
 		cs35l43->clock_ready = false;
 		return cs35l43_pair_off(cs35l43, 0);
 	}
 	if (!cs35l43->protection->initialized || cs35l43->protection->error ||
 	    !cs35l43->component || cs35l43->amp_powered || cs35l43->clock_ready)
+		return cs35l43_pair_off(cs35l43, -EBUSY);
+	/* Only a member of a complete pair, with no clock point outstanding. */
+	if (!cs35l43_member(cs35l43) || !rango_amps[0] || !rango_amps[1] ||
+	    cs35l43->clock_stopping || cs35l43->clock_pending ||
+	    hrtimer_active(&cs35l43->clock_timer) || work_pending(&cs35l43->clock_work))
 		return cs35l43_pair_off(cs35l43, -EBUSY);
 
 	if (cs35l43->protection->playing || cs35l43_cutoff_latched())
@@ -2244,8 +2285,8 @@ int cs35l43_zero_tdm_clock(struct snd_soc_component *component, bool running)
 	cs35l43->protection->epoch = atomic64_read(&zero_generation);
 	cs35l43->clock_due = ktime_get_boottime_ns() + 3000 * NSEC_PER_MSEC;
 	/* Retain the media delay. No PLL lock claim with GLOBAL clear. */
-	if (!schedule_delayed_work(&cs35l43->clock_work, msecs_to_jiffies(3000)))
-		return cs35l43_pair_off(cs35l43, -EBUSY);
+	cs35l43->clock_pending = true;
+	hrtimer_start(&cs35l43->clock_timer, ns_to_ktime(cs35l43->clock_due), HRTIMER_MODE_ABS);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(cs35l43_zero_tdm_clock);
@@ -3386,6 +3427,7 @@ static void cs35l43_pair_leave(struct cs35l43_private *amp)
 	atomic64_inc(&zero_generation);
 	guard(mutex)(&rango_lock);
 	if (rango_amps[side] == amp) {
+		amp->clock_pending = false;
 		amp->clock_ready = false;
 		cs35l43_pair_off(amp, 0);
 		rango_amps[side] = NULL;
@@ -3401,7 +3443,9 @@ static void cs35l43_quiesce(struct cs35l43_private *cs35l43)
 	disable_work_sync(&cs35l43->mbox_work);
 	/* DAPM can also queue recovery while unregistering the component. */
 	disable_work_sync(&cs35l43->err_work);
-	disable_delayed_work_sync(&cs35l43->clock_work);
+	/* After the leave no start arms the timer again; the timer first. */
+	hrtimer_cancel(&cs35l43->clock_timer);
+	disable_work_sync(&cs35l43->clock_work);
 }
 
 static void cs35l43_release_dsp(struct cs35l43_private *cs35l43)
@@ -3683,7 +3727,8 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 	}
 
 	cs35l43->hibernate_state = CS35L43_HIBERNATE_NOT_LOADED;
-	INIT_DELAYED_WORK(&cs35l43->clock_work, cs35l43_clock_work);
+	INIT_WORK(&cs35l43->clock_work, cs35l43_clock_work);
+	hrtimer_setup(&cs35l43->clock_timer, cs35l43_clock_fire, CLOCK_BOOTTIME, HRTIMER_MODE_ABS);
 	mutex_init(&cs35l43->hb_lock);
 	mutex_init(&cs35l43->err_lock);
 
