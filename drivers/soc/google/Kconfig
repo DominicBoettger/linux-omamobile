@@ -45,6 +45,16 @@ config GOOGLE_LGA_AOC
 	  Firmware loading is triggered explicitly from debugfs unless
 	  autoload=1 is specified.
 
+config GOOGLE_LGA_QOS_BOX
+	tristate "Google Laguna bus master QoS box"
+	depends on OF && PM_GENERIC_DOMAINS
+	help
+	  Configures the QoS boxes between Laguna (Tensor G5) bus masters
+	  such as the display controller and the memory fabric: virtual
+	  channel mapping, outstanding transaction limits and throttling.
+	  Without it the display's real-time reads can starve while other
+	  masters load the fabric.
+
 config GS201_AOC_SYSMMU
 	tristate "gs201 AoC System MMU static windows"
 	help
