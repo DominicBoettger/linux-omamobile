@@ -12,3 +12,4 @@ obj-$(CONFIG_CP_PMIC)		+= cp-pmic.o
 obj-y				+= aoc/
 obj-y				+= cpif/
 obj-$(CONFIG_EXYNOS_GNSS_IF_SPI)	+= gnssif_spi/
+obj-$(CONFIG_GOOGLE_LGA_QOS_BOX)	+= lga-qos-box.o
