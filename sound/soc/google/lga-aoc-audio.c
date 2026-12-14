@@ -2387,25 +2387,36 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 	return 0;
 }
 
-/* One period of the fixed tone from frame @first; zeros after its end. */
-static void lga_aoc_tone_render(s16 *buf, unsigned int first)
+/*
+ * One period of the fixed tone from frame @first. The four observation
+ * blocks carry L, R, R, L respectively. Fade each block independently.
+ * Grant indices are frame offsets. Only whole aligned periods are valid.
+ */
+static int lga_aoc_tone_render(s16 *buf, unsigned int first)
 {
-	unsigned int i;
+	unsigned int i, block, offset, channel;
 
+	BUILD_BUG_ON(CS35L43_TONE_FRAMES != 4 * LGA_AOC_TONE_WINDOW);
+	BUILD_BUG_ON(LGA_AOC_TONE_WINDOW % CS35L43_TONE_PERIOD);
+	BUILD_BUG_ON(2 * LGA_AOC_TONE_RAMP > LGA_AOC_TONE_WINDOW);
+
+	if (first >= CS35L43_TONE_FRAMES || first % CS35L43_TONE_PERIOD)
+		return -EINVAL;
+	block = first / LGA_AOC_TONE_WINDOW;
+	offset = first % LGA_AOC_TONE_WINDOW;
+	channel = block == 1 || block == 2;
 	for (i = 0; i < CS35L43_TONE_PERIOD; i++) {
-		unsigned int n = first + i;
-		s32 v = 0;
+		unsigned int n = offset + i;
+		s32 v = lga_aoc_tone_sine[n % ARRAY_SIZE(lga_aoc_tone_sine)];
 
-		if (n < CS35L43_TONE_FRAMES) {
-			v = lga_aoc_tone_sine[n % 48];
-			if (n < LGA_AOC_TONE_RAMP)
-				v = (v * lga_aoc_tone_ramp[n]) >> 15;
-			else if (n >= CS35L43_TONE_FRAMES - LGA_AOC_TONE_RAMP)
-				v = (v * lga_aoc_tone_ramp[CS35L43_TONE_FRAMES - 1 - n]) >> 15;
-		}
-		buf[2 * i] = v;
-		buf[2 * i + 1] = v;
+		if (n < LGA_AOC_TONE_RAMP)
+			v = (v * lga_aoc_tone_ramp[n]) >> 15;
+		else if (n >= LGA_AOC_TONE_WINDOW - LGA_AOC_TONE_RAMP)
+			v = (v * lga_aoc_tone_ramp[LGA_AOC_TONE_WINDOW - 1 - n]) >> 15;
+		buf[2 * i + channel] = v;
+		buf[2 * i + !channel] = 0;
 	}
+	return 0;
 }
 
 /*
@@ -2438,11 +2449,12 @@ static int lga_aoc_publish(struct lga_aoc_stream *st, size_t pos, size_t bytes)
 	if (grant < 0)
 		return -EPIPE;
 	if (grant) {
-		if (bytes != sizeof(st->tone))
+		if (bytes != sizeof(st->tone) || lga_aoc_tone_render(st->tone, grant - 1)) {
+			cs35l43_tone_event(CS35L43_TONE_CLOSE, 0, 0);
 			return -EPIPE;
+		}
 		if (!st->tone_base)
 			st->tone_base = st->zero_bytes;
-		lga_aoc_tone_render(st->tone, grant - 1);
 		src = st->tone;
 	}
 	/* Re-check right before the write; a failure has fired the cutoff. */
@@ -2459,6 +2471,7 @@ static int lga_aoc_publish(struct lga_aoc_stream *st, size_t pos, size_t bytes)
 		return 0;
 	}
 
+	cs35l43_tone_event(CS35L43_TONE_CLOSE, 0, 0);
 	dev_err_ratelimited(audio->dev, "EP ring write of %zu bytes failed: %zd\n",
 			    bytes, written);
 	return -EPIPE;

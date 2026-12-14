@@ -2270,7 +2270,7 @@ EXPORT_SYMBOL_GPL(cs35l43_zero_tdm_clock);
 static const char * const cs35l43_window_names[] = {
 	[CS35L43_WINDOW_NONE] = "none",
 	[CS35L43_WINDOW_TIMING] = "timing",
-	[CS35L43_WINDOW_TONE] = "tone",
+	[CS35L43_WINDOW_TONE] = "lrrl",
 };
 
 /* No side effect: the running generation and its arm, if any. */
@@ -2287,7 +2287,7 @@ static ssize_t window_show(struct device *dev, struct device_attribute *attr, ch
 }
 
 /*
- * "<timing|tone> <generation>": arm exactly one window for the stream of
+ * "<timing|lrrl> <generation>": arm exactly one window for the stream of
  * that generation, which must already run silently with fresh card and
  * microphone progress, and whose clock work is still due far enough
  * ahead. One arm per generation; the clock work consumes it.
@@ -2301,7 +2301,7 @@ static ssize_t window_store(struct device *dev, struct device_attribute *attr,
 	u64 want, gen;
 	int i, ret;
 
-	/* Exactly "timing <u64>" or "tone <u64>", one optional newline. */
+	/* Exactly "timing <u64>" or "lrrl <u64>", one optional newline. */
 	if (len && buf[len - 1] == '\n')
 		len--;
 	if (!len || memchr(buf, '\0', len))
@@ -2309,7 +2309,7 @@ static ssize_t window_store(struct device *dev, struct device_attribute *attr,
 	if (len > 7 && !strncmp(buf, "timing ", 7)) {
 		mode = CS35L43_WINDOW_TIMING;
 		arg = buf + 7;
-	} else if (len > 5 && !strncmp(buf, "tone ", 5)) {
+	} else if (len > 5 && !strncmp(buf, "lrrl ", 5)) {
 		mode = CS35L43_WINDOW_TONE;
 		arg = buf + 5;
 	} else {
