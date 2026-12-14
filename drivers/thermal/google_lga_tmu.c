@@ -19,7 +19,6 @@
 #include <soc/google/goog_mba_cpm_iface.h>
 
 /* Sensor IDs: 0=BIG, 1=BIG_MID, 2=MID, 3=LITTLE, 4=GPU, 5=TPU, 6=AUR, 7=ISP, 8=MEM, 9=AOC */
-#define LGA_TMU_SENSOR_TPU		5
 #define LGA_TMU_MAX_SENSORS		10
 #define LGA_TMU_MBOX_TIMEOUT_MS		3000
 
@@ -35,6 +34,7 @@ struct lga_tmu;
 struct lga_tmu_sensor {
 	struct lga_tmu *tmu;
 	u8 id;
+	bool no_sample_logged;
 };
 
 struct lga_tmu {
@@ -75,24 +75,22 @@ static int lga_tmu_get_temp(struct thermal_zone_device *tz, int *temp)
 	status = (s8)FIELD_GET(LGA_TMU_RESP_STATUS_MASK, resp_msg.payload[0]);
 
 	/*
-	 * On Laguna repeated status -3 from the TPU at boot can disable
-	 * its thermal zone. Keep polling until a valid sample arrives.
-	 * Do not reinterpret a transport error or use the temperature byte
-	 * from a failed response.
+	 * Any non-zero status means the firmware has no sample for this
+	 * sensor now. Report a missing sample rather than an error: the
+	 * thermal core then keeps polling instead of backing off and
+	 * disabling the zone. The temperature byte of such a response is
+	 * not used. Transport failures above stay errors.
 	 */
-	if (sensor->id == LGA_TMU_SENSOR_TPU && status == -3) {
-		dev_info_once(thermal_zone_device(tz),
-			      "TPU temperature unavailable (CPM status %d), continuing to poll\n",
-			      status);
-		status = -ENODATA;
-	}
-
-	if (status == -ENODATA) {
+	if (status) {
+		if (!sensor->no_sample_logged) {
+			dev_info(thermal_zone_device(tz),
+				 "sensor %u has no sample (CPM status %d), continuing to poll\n",
+				 sensor->id, status);
+			sensor->no_sample_logged = true;
+		}
 		*temp = THERMAL_TEMP_INVALID;
 		return 0;
 	}
-	if (status)
-		return status < 0 ? status : -EIO;
 
 	*temp = FIELD_GET(LGA_TMU_RESP_TEMP_MASK, resp_msg.payload[1]) * 1000;
 	return 0;
