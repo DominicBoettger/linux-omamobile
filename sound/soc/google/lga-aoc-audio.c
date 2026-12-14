@@ -73,7 +73,9 @@
 
 #define LGA_AOC_AUDIO_CMD_TIMEOUT_MS	1000
 #define LGA_AOC_AUDIO_TX_TIMEOUT_MS	500
-#define LGA_AOC_AUDIO_PUMP_POLL_MS	20
+/* The capture pump polls the up ring; the aim is to stay well below the 10 ms PDM limit. */
+#define LGA_AOC_AUDIO_CAP_POLL_MIN_US	500
+#define LGA_AOC_AUDIO_CAP_POLL_MAX_US	1000
 /* The vendor playback position timer runs every 10 ms (hrtimer fallback) */
 #define LGA_AOC_PB_POLL_MS		10
 #define LGA_AOC_AUDIO_PUMP_CHUNK_MAX	4096U
@@ -1943,7 +1945,6 @@ static int lga_aoc_capture_pump(void *data)
 {
 	struct lga_aoc_stream *st = data;
 	struct lga_aoc_audio *audio = st->audio;
-	unsigned long poll = msecs_to_jiffies(LGA_AOC_AUDIO_PUMP_POLL_MS);
 	size_t ring_cap;
 
 	ring_cap = min_t(size_t, LGA_AOC_AUDIO_PUMP_CHUNK_MAX,
@@ -1958,7 +1959,7 @@ static int lga_aoc_capture_pump(void *data)
 			struct snd_pcm_substream *sub = st->substream;
 			struct snd_pcm_runtime *rt;
 			size_t buf_bytes, period_bytes, pos, chunk;
-			bool accepted;
+			bool accepted, empty = false;
 			u64 before;
 			ssize_t nread;
 
@@ -1986,11 +1987,16 @@ static int lga_aoc_capture_pump(void *data)
 			chunk = min_t(size_t, chunk,
 				      period_bytes - (st->period_accum % period_bytes));
 
+			/*
+			 * Never block on the AoC's shared IPC wait queue: its
+			 * wake-ups vary with other services' traffic, and a late
+			 * wake delays the PDM progress past the tone watch's
+			 * 10 ms. Read without waiting and poll the ring instead;
+			 * each attempt is stamped before it reads.
+			 */
 			before = ktime_get_boottime_ns();
-			nread = lga_aoc_ipc_read_timeout(audio->aoc_dev,
-							 st->svc.index,
-							 st->scratch, chunk,
-							 poll);
+			nread = lga_aoc_ipc_read(audio->aoc_dev, st->svc.index,
+						 st->scratch, chunk);
 			accepted = nread > 0 && nread <= chunk && !(nread % 4) &&
 				   duplex_progress(st, ktime_get_boottime_ns(), true);
 			if (accepted)
@@ -2012,15 +2018,32 @@ static int lga_aoc_capture_pump(void *data)
 					if (atomic_read(&st->running))
 						snd_pcm_period_elapsed(sub);
 				}
-			} else if (((nread != -ETIMEDOUT && nread != -EAGAIN) ||
-				    !duplex_progress(st, ktime_get_boottime_ns(), false)) &&
-				   atomic_read(&st->running)) {
+			} else if (nread == -EAGAIN &&
+				   duplex_progress(st, ktime_get_boottime_ns(), false)) {
+				empty = true;
+			} else if (atomic_read(&st->running)) {
 				atomic_set(&st->failed, 1);
 				mod_delayed_work(system_wq, &st->expire, 0);
 			}
 
 			atomic_set_release(&st->in_pump, 0);
 			wake_up(&st->idle_wq);
+			/*
+			 * A failure is sticky for the open stream: park until
+			 * pcm_close stops the thread (kthread_stop wakes it), so
+			 * the pump neither spins on an empty ring nor restarts.
+			 * running stays as it is for the expire work and XRUN.
+			 */
+			if (atomic_read(&st->failed)) {
+				while (!kthread_should_stop())
+					wait_event_interruptible(st->pump_wq,
+								 kthread_should_stop());
+				break;
+			}
+			/* Sleep outside in_pump: hw_free and prepare do not wait on it. */
+			if (empty)
+				usleep_range(LGA_AOC_AUDIO_CAP_POLL_MIN_US,
+					     LGA_AOC_AUDIO_CAP_POLL_MAX_US);
 		}
 	}
 
