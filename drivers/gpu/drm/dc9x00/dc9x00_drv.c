@@ -571,6 +571,11 @@ static irqreturn_t dc9x00_be_irq(int irq, void *data)
 					dc9x00_trace_emit(&priv->drm, pipe->pending_event,
 							  DC9X00_TRACE_FRM_START, pipe->crtc.base.id,
 							  now, 0, st0, 0, 0, ov0, pipe->id);
+				/* Not an interrupt source, seen next to others. */
+				if (st0 & DC9X00_BE_OUTPATH_TE_FALLING(i))
+					dc9x00_trace_emit(&priv->drm, NULL, DC9X00_TRACE_TE_FALL,
+							  pipe->crtc.base.id, now, 0, st0, 0,
+							  0, 0, pipe->id);
 			}
 			if (!(st0 & DC9X00_BE_OUTPATH_TE_RISING(i)))
 				continue;
@@ -1115,6 +1120,37 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 		dc9x00_send_crtc_vblank_event(crtc, cstate);
 }
 
+/*
+ * Start an output that has its first frame. The trace gets the raw interrupt
+ * status right before the start and up to 50 us after it, until a TE shows:
+ * whether the start met a TE that was pending or brought one.
+ */
+static void dc9x00_start_output_locked(struct dc9x00_pipe *pipe)
+{
+	void __iomem *status = pipe->priv->base + DC9X00_BE_INTR_STATUS;
+	bool tracing = dc9x00_frame_trace_enabled();
+	u32 before = 0, after;
+	u64 start = 0;
+
+	lockdep_assert_held(&pipe->priv->intr_lock);
+	if (tracing) {
+		before = readl(status);
+		start = ktime_get_ns();
+	}
+
+	writel(0x1, pipe->priv->base + DC9X00_OUTPUT_START(pipe->id));
+	pipe->started = true;
+
+	if (tracing) {
+		readl_poll_timeout_atomic(status, after,
+					  after & DC9X00_BE_OUTPATH_TE_RISING(pipe->id),
+					  1, 50);
+		dc9x00_trace_emit(&pipe->priv->drm, NULL, DC9X00_TRACE_OUTPUT_START,
+				  pipe->crtc.base.id, start, 0, before, after,
+				  ktime_get_ns(), 0, pipe->id);
+	}
+}
+
 static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 				     struct drm_atomic_commit *state)
 {
@@ -1182,8 +1218,7 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 	if (!pipe->started) {
 		writel(0x1, priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
 		readl(priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
-		writel(0x1, priv->base + DC9X00_OUTPUT_START(id));
-		pipe->started = true;
+		dc9x00_start_output_locked(pipe);
 	} else {
 		writel(0x1, priv->base + DC9X00_OUTPUT_START(id));
 		writel(0x1, priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
