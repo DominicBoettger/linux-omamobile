@@ -15,6 +15,9 @@
 
 #define GOOGLE_WDT_VALUE_MAX 0xFFFFFFFF
 
+/* Below the 111.8 s that 32 bits hold at 38.4 MHz */
+#define GOOGLE_WDT_S2IDLE_TIMEOUT_SEC 105
+
 #define GOOGLE_WDT_ID_PART_NUM 0x0000
 #define GOOGLE_WDT_ID_PART_NUM_VALUE 0x574454 //ASCII of "WDT"
 
