@@ -62,7 +62,7 @@
 #define LGA_GPU_PFSM_LEVEL_MASK		GENMASK(4, 0)
 #define LGA_GPU_PFSM_STATE_MASK		GENMASK(6, 5)
 #define LGA_GPU_PFSM_STATE_READY	0x20U
-#define LGA_GPU_PFSM_ERR_READY_MASK	0x320U
+#define LGA_GPU_PFSM_ERR_MASK		GENMASK(9, 8)
 #define LGA_GPU_PFSM_TIMEOUT_US		1000U
 
 #define LGA_GPU_FABRIC_VOTE_OFF		0x1cU
@@ -280,6 +280,14 @@ static int lga_gpu_write_fabric_vote(struct lga_gpu_pf_state *pf, u8 level)
 	return 0;
 }
 
+/* The PFSM sits at @level, ready, with no error flag. */
+static bool lga_gpu_pfsm_settled(u32 status, u8 level)
+{
+	return (status & LGA_GPU_PFSM_LEVEL_MASK) == level &&
+	       (status & LGA_GPU_PFSM_STATE_MASK) == LGA_GPU_PFSM_STATE_READY &&
+	       !(status & LGA_GPU_PFSM_ERR_MASK);
+}
+
 static int lga_gpu_set_rate_hw(struct lga_gpu_pf_state *pf, unsigned long rate)
 {
 	const struct lga_gpu_opp *opp = lga_gpu_find_by_rate(pf, rate);
@@ -293,6 +301,21 @@ static int lga_gpu_set_rate_hw(struct lga_gpu_pf_state *pf, unsigned long rate)
 
 	status = readl(pf->pfsm + LGA_GPU_PFSM_STATUS_OFF);
 	if ((status & LGA_GPU_PFSM_LEVEL_MASK) == opp->level) {
+		/*
+		 * Already at the level: accept it only in the state a
+		 * completed transition must reach, waiting a bounded time
+		 * for one still settling.
+		 */
+		readl_poll_timeout(pf->pfsm + LGA_GPU_PFSM_STATUS_OFF, status,
+				   lga_gpu_pfsm_settled(status, opp->level) ||
+				   (status & LGA_GPU_PFSM_ERR_MASK),
+				   10, LGA_GPU_PFSM_TIMEOUT_US);
+		if (!lga_gpu_pfsm_settled(status, opp->level)) {
+			dev_err(pf->dev, "PFSM not settled at level %u (status=%#x)\n",
+				opp->level, status);
+			ret = -EIO;
+			goto out_unlock;
+		}
 		pf->saved_rate = rate;
 		ret = lga_gpu_write_fabric_vote(pf, opp->level);
 		goto out_unlock;
@@ -320,7 +343,7 @@ static int lga_gpu_set_rate_hw(struct lga_gpu_pf_state *pf, unsigned long rate)
 		goto out_unlock;
 	}
 
-	if ((status & LGA_GPU_PFSM_ERR_READY_MASK) != LGA_GPU_PFSM_STATE_READY) {
+	if (!lga_gpu_pfsm_settled(status, opp->level)) {
 		dev_err(pf->dev, "PFSM error on level %u (status=%#x)\n",
 			opp->level, status);
 		ret = -EIO;
@@ -503,30 +526,27 @@ static int lga_gpu_pf_state_runtime_resume(struct device *dev)
 	int ret;
 
 	/*
-	 * First resume: adopt the level the firmware left only if it is an
+	 * First resume: keep the level the firmware left if it is an
 	 * enabled OPP; otherwise move to the lowest enabled rate, so that
-	 * saved_rate never names a level without a fabric vote.
+	 * saved_rate never names a level without a fabric vote. Either way
+	 * lga_gpu_set_rate_hw() checks the PFSM state before voting.
 	 */
-	if (!pf->saved_rate) {
+	rate = pf->saved_rate;
+	if (!rate) {
 		mutex_lock(&pf->lock);
 		cur_level = readl(pf->pfsm + LGA_GPU_PFSM_STATUS_OFF) &
 			    LGA_GPU_PFSM_LEVEL_MASK;
 		opp = lga_gpu_find_by_level(pf, cur_level);
-		if (opp && opp->enabled) {
-			pf->saved_rate = opp->freq_hz;
-			ret = lga_gpu_write_fabric_vote(pf, cur_level);
-			mutex_unlock(&pf->lock);
-			if (ret)
-				dev_err(dev, "fabric vote for level %u failed (%d)\n",
-					cur_level, ret);
-			return ret;
-		}
 		mutex_unlock(&pf->lock);
-		dev_info(dev, "firmware level %u is not an enabled OPP, moving to %lu Hz\n",
-			 cur_level, pf->min_rate);
+		if (opp && opp->enabled) {
+			rate = opp->freq_hz;
+		} else {
+			rate = pf->min_rate;
+			dev_info(dev, "firmware level %u is not an enabled OPP, moving to %lu Hz\n",
+				 cur_level, rate);
+		}
 	}
 
-	rate = pf->saved_rate ? pf->saved_rate : pf->min_rate;
 	ret = lga_gpu_set_rate_hw(pf, rate);
 	if (ret)
 		dev_err(dev, "failed to set GPU rate %lu Hz (%d)\n", rate, ret);
