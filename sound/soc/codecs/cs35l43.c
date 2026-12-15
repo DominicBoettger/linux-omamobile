@@ -1741,8 +1741,9 @@ static int cs35l43_receiver_observe(struct cs35l43_trial *t, struct cs35l43_obse
 	s->valid |= CS35L43_OBS_WINDOW;
 	if (w->clock > 1)
 		return -EPROTO;
+	/* S1b test build: CLOCK_OK before GLOBAL is recorded, not refused. */
 	if (!l->amp_powered)
-		return w->clock ? -EPROTO : cs35l43_trial_valid(t->end);
+		return cs35l43_trial_valid(t->end);
 	if (strict && (!lock || !w->clock))
 		return -EPROTO;
 	if ((t->locked[0] && !lock) || (t->clocked && !w->clock))
@@ -1750,6 +1751,78 @@ static int cs35l43_receiver_observe(struct cs35l43_trial *t, struct cs35l43_obse
 	t->locked[0] = lock;
 	t->clocked = w->clock;
 	return cs35l43_trial_valid(t->end);
+}
+
+/*
+ * S1b test build: the first pre-PUP pair before the arm, for the speaker
+ * start only. The checks and reads of cs35l43_pair_observe() for an
+ * unpowered side (prot_blocks(), prot_live_until(), STS2, DSP EN, the
+ * state window), with the stream checked between the reads instead of
+ * the armed cutoff, which does not exist yet. The arm follows at once
+ * and checks EP1, the stream, the IRQ state and the generation again.
+ */
+static int cs35l43_prearm_observe(struct cs35l43_trial *t, struct cs35l43_observation *s)
+{
+	static const u32 live[] = {
+		0x2800fa8, 0x2801070, CS35L43_DSP1_SCRATCH1, CS35L43_DSP1_SCRATCH2,
+		CS35L43_DSP1_SCRATCH3, CS35L43_DSP1_SCRATCH4,
+	};
+	struct cs35l43_private *a;
+	unsigned int j;
+	u32 v;
+	int i, ret;
+
+	for (i = 0; i < 2; i++, s++) {
+		struct prot_window *w = &s->window;
+
+		a = rango_amps[i];
+		s->phase = "pre-pup";
+		s->begin = ktime_get_boottime_ns();
+		if (a->amp_powered || t->enabled[i])
+			return -EPROTO;
+		ret = cs35l43_stream_valid(t->end) ?: prot_peak_check(a) ?:
+		      cs35l43_stream_valid(t->end) ?:
+		      prot_expect(a->regmap, CS35L43_REFCLK_INPUT, U32_MAX, CS35L43_TDM0_REF) ?:
+		      cs35l43_stream_valid(t->end) ?:
+		      prot_expect(a->regmap, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ?:
+		      cs35l43_stream_valid(t->end) ?:
+		      prot_expect(a->regmap, CS35L43_IRQ1_EINT_3, 0x400c1, 0) ?:
+		      cs35l43_stream_valid(t->end) ?:
+		      prot_expect(a->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ?:
+		      cs35l43_stream_valid(t->end) ?:
+		      prot_expect(a->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x3720);
+		for (j = 0; !ret && j < ARRAY_SIZE(live); j++) {
+			ret = cs35l43_stream_valid(t->end) ?:
+			      regmap_read(a->protection->dsp.regmap, live[j], &v);
+			if (!ret && v != (j ? 0 : 2))
+				ret = -EIO;
+		}
+		ret = ret ?: cs35l43_stream_valid(t->end);
+		if (ret)
+			return ret;
+
+		ret = regmap_read_bypassed(a->regmap, CS35L43_IRQ1_STS_2, &s->sts);
+		if (ret)
+			return ret;
+		s->valid |= CS35L43_OBS_STS;
+		ret = cs35l43_stream_valid(t->end) ?:
+		      regmap_read_bypassed(a->protection->dsp.regmap, 0x02801030, &s->en);
+		if (ret)
+			return ret;
+		s->valid |= CS35L43_OBS_EN;
+		if (s->en > 0xffffff)
+			return -EPROTO;
+		ret = cs35l43_stream_valid(t->end) ?: prot_window_read(a->protection, w);
+		s->end = ktime_get_boottime_ns();
+		if (ret)
+			return ret;
+		s->valid |= CS35L43_OBS_WINDOW;
+		if (w->last != PROT_LAST_PLAY ||
+		    !prot_play_state(a->protection, w->state, t->running[i]))
+			return -EPROTO;
+		t->running[i] = w->state == CS35L43_AUDIO_STATE_RUNNING;
+	}
+	return cs35l43_stream_valid(t->end);
 }
 
 static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
@@ -1761,8 +1834,11 @@ static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
 		return -ETIMEDOUT;
 	s = t->samples[t->count++];
 	s->begin = ktime_get_boottime_ns();
-	ret = rango_daily.rx ? cs35l43_receiver_observe(t, s, phase) :
-	      cs35l43_pair_observe(t, s, phase);
+	if (!t->armed && !rango_daily.rx && !strcmp(phase, "pre-pup"))
+		ret = cs35l43_prearm_observe(t, s);
+	else
+		ret = rango_daily.rx ? cs35l43_receiver_observe(t, s, phase) :
+		      cs35l43_pair_observe(t, s, phase);
 	/* The last side begun is the one that ended the sample. */
 	last = s[1].begin ? 1 : 0;
 	s[last].rc = ret;
@@ -2521,10 +2597,70 @@ static int cs35l43_daily_write(struct cs35l43_private *a, u64 end, unsigned int 
 	const struct reg_sequence seq = { reg, val };
 	int ret;
 
+	/*
+	 * S1b test build, hard fallback only: the measurement ends before
+	 * every AMP write (CS35L43_S1B_DONE); an AMP EN reaching this write
+	 * path is refused as a fault.
+	 */
+	if (reg == CS35L43_BLOCK_ENABLES && (val & CS35L43_AMP_EN_MASK)) {
+		dev_err(a->dev, "S1b test build: amplifier enable refused\n");
+		return -EPERM;
+	}
 	rango_write_end = end;
 	WRITE_ONCE(rango_writer, current);
 	ret = regmap_multi_reg_write_bypassed(a->regmap, &seq, 1);
 	WRITE_ONCE(rango_writer, NULL);
+	return ret;
+}
+
+/*
+ * S1b test build: a measured start ends before any AMP write. The positive
+ * return is no error: the caller stops the start like a halt
+ * (cs35l43_s1b_stop()).
+ */
+#define CS35L43_S1B_DONE	1
+
+/*
+ * S1b test build: one measurement per stream. The S1b stop leaves the
+ * stream running with @halted set until the next trigger START clears it;
+ * a later sync of either side (the other clock point, a DAPM event) must
+ * not start a second measurement in the same stream.
+ */
+static bool cs35l43_s1b_measured(void)
+{
+	guard(mutex)(&rango_daily.gate);
+	return rango_daily.halted;
+}
+
+/*
+ * S1b test build: the controlled stop of a measured start. STOPPING under
+ * the gate as cs35l43_daily_halt() (the guard never went LIVE, no timer or
+ * work to cancel), then the normal verified stop: AMP off, PAUSE after a
+ * speaker PLAY, PDN, the verified off and the disarm; afterwards one sample
+ * per side. Any failure in it latches as in every stop.
+ */
+static void cs35l43_receiver_after(struct cs35l43_private *l);
+
+static int cs35l43_s1b_stop(struct cs35l43_private *amp)
+{
+	bool rx = rango_daily.rx;
+	int i, ret;
+
+	scoped_guard(mutex, &rango_daily.gate) {
+		rango_daily.halted = true;
+		atomic_set(&rango_daily.live, 0);
+		cs35l43_cutoff_stopping(CS35L43_STOP_NS);
+	}
+	ret = cs35l43_daily_stop(amp, 0);
+	/* No new read after a failed stop or with the cutoff latched. */
+	for (i = rx ? 1 : 0; !ret && !cs35l43_cutoff_latched() &&
+	     !atomic_read(&rango_irq_error) && i < ARRAY_SIZE(rango_amps); i++) {
+		if (rango_amps[i]) {
+			dev_info(rango_amps[i]->dev, "S1b after the stop:\n");
+			cs35l43_receiver_after(rango_amps[i]);
+		}
+	}
+	dev_info(amp->dev, "S1b measurement end %s: %d\n", rx ? "earpiece" : "speaker", ret);
 	return ret;
 }
 
@@ -2555,6 +2691,16 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++)
 		t->running[i] = rango_amps[i]->protection->trace.active.state ==
 				CS35L43_AUDIO_STATE_RUNNING;
+	/*
+	 * S1b test build: the first pre-PUP pair before the arm (GLOBAL and
+	 * AMP off, the stream checked as below); EP1, the stream, the IRQ
+	 * state and the generation are checked again at the arm, which
+	 * follows at once and starts the deadline.
+	 */
+	t->end = ktime_get_boottime_ns() + CS35L43_TRIAL_NS;
+	ret = cs35l43_pair_sample(t, "pre-pup") ?: cs35l43_ep1_check();
+	if (ret)
+		return ret;
 	start = ktime_get_boottime_ns();
 	t->end = start + CS35L43_TRIAL_NS;
 	ret = cs35l43_stream_valid(t->end) ?:
@@ -2568,7 +2714,7 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 
 	for (i = 0; i < 2; i++) {
 		a = rango_amps[i];
-		ret = cs35l43_pair_sample(t, "pre-pup") ?: cs35l43_daily_armed(t);
+		ret = (i ? cs35l43_pair_sample(t, "pre-pup") : 0) ?: cs35l43_daily_armed(t);
 		if (ret)
 			return ret;
 		a->protection->pup_pending = true;
@@ -2610,6 +2756,11 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 		if (ret)
 			return ret;
 	}
+	/*
+	 * S1b test build: the measurement ends before the first AMP write;
+	 * the confirm pair is its last full sample (no extra one, budget).
+	 */
+	return CS35L43_S1B_DONE;
 
 	t->attempt = ktime_get_boottime_ns();
 	t->end = min(t->end, t->attempt + CS35L43_AMP_RIGHT_NS);
@@ -2698,7 +2849,10 @@ static int cs35l43_daily_start(struct cs35l43_private *amp)
 		      cs35l43_daily_step(prot_command(rango_amps[i], true));
 	if (!ret)
 		ret = cs35l43_daily_power(&t, gen);
-	cs35l43_report_save(&t, since, ret);
+	/* S1b test build: a measurement that reached its end is recorded as rc 0. */
+	cs35l43_report_save(&t, since, ret == CS35L43_S1B_DONE ? 0 : ret);
+	if (ret == CS35L43_S1B_DONE)
+		return cs35l43_s1b_stop(amp);
 	if (!ret) {
 		dev_info(amp->dev, "daily stream on generation=%llu\n", gen);
 		return 0;
@@ -2747,11 +2901,26 @@ static int cs35l43_receiver_power(struct cs35l43_trial *t, u64 gen)
 	if (ret)
 		return ret;
 	while (!t->locked[0] || !t->clocked) {
+		/*
+		 * S1b test build: the product poll ends at its sample budget
+		 * (-ETIMEDOUT); here a spent budget ends the measurement
+		 * without the lock or the edge and without a further sample.
+		 * The samples carry the data, not their labels.
+		 */
+		if (t->count >= 8)
+			return cs35l43_daily_step(0) ?: CS35L43_S1B_DONE;
 		usleep_range(100, 150);
 		ret = cs35l43_daily_step(0) ?: cs35l43_pair_sample(t, "global-check");
 		if (ret)
 			return ret;
 	}
+	/*
+	 * S1b test build: an edge in the budget's last sample leaves no room
+	 * for confirm; it is an unconfirmed data point like no edge at all,
+	 * never a lock or edge success.
+	 */
+	if (t->count >= 8)
+		return cs35l43_daily_step(0) ?: CS35L43_S1B_DONE;
 	ret = cs35l43_pair_sample(t, "confirm") ?: cs35l43_daily_armed(t);
 	if (ret)
 		return ret;
@@ -2761,6 +2930,11 @@ static int cs35l43_receiver_power(struct cs35l43_trial *t, u64 gen)
 	ret = cs35l43_guard_route(l, CS35L43_INPUT_SRC_ASPRX1) ?: cs35l43_daily_armed(t);
 	if (ret)
 		return ret;
+	/*
+	 * S1b test build: the measurement ends before the AMP write; the
+	 * confirm sample is its last one (no extra one, as the speaker).
+	 */
+	return CS35L43_S1B_DONE;
 	t->attempt = ktime_get_boottime_ns();
 	t->end = min(t->end, t->attempt + CS35L43_AMP_RIGHT_NS);
 	ret = cs35l43_daily_armed(t) ?:
@@ -2821,7 +2995,10 @@ static int cs35l43_receiver_start(struct cs35l43_private *amp)
 	      cs35l43_receiver_levels(l, false) ?: cs35l43_tdm_check(l, 0) ?:
 	      cs35l43_stream_valid(U64_MAX) ?:
 	      cs35l43_receiver_power(&t, gen);
-	cs35l43_report_save(&t, since, ret);
+	/* S1b test build: a measurement that reached its end is recorded as rc 0. */
+	cs35l43_report_save(&t, since, ret == CS35L43_S1B_DONE ? 0 : ret);
+	if (ret == CS35L43_S1B_DONE)
+		return cs35l43_s1b_stop(amp);
 	if (!ret) {
 		dev_info(amp->dev, "earpiece stream on generation=%llu\n", gen);
 		return 0;
@@ -2859,6 +3036,9 @@ static int cs35l43_receiver_sync(struct cs35l43_private *amp)
 		if (a->amp_powered || a->protection->playing || prot_power(a))
 			return cs35l43_pair_stop(amp, -EIO);
 	}
+	/* S1b test build: no second measurement in this stream. */
+	if (cs35l43_s1b_measured())
+		return 0;
 	return cs35l43_receiver_start(amp);
 }
 
@@ -2894,6 +3074,9 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 	}
 	if (amp->protection->playing)
 		return cs35l43_pair_stop(amp, -EALREADY);
+	/* S1b test build: no second measurement in this stream. */
+	if (cs35l43_s1b_measured())
+		return 0;
 	return cs35l43_daily_start(amp);
 }
 
@@ -3933,6 +4116,8 @@ static int cs35l43_component_probe(struct snd_soc_component *component)
 	int ret = 0;
 	struct cs35l43_private *cs35l43 =
 		snd_soc_component_get_drvdata(component);
+
+	dev_warn(cs35l43->dev, "S1b test build: every start ends before the amplifier enable\n");
 
 	ret = cs35l43_bind_limits(cs35l43);
 	if (ret)
