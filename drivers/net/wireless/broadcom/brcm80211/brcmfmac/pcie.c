@@ -5,6 +5,7 @@
 
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/completion.h>
 #include <linux/firmware.h>
 #include <linux/pci.h>
 #include <linux/vmalloc.h>
@@ -421,6 +422,8 @@ struct brcmf_pciedev_info {
 	const char *d3_ack_via;
 	bool irq_allocated;
 	bool wowl_enabled;
+	/* Completed while no firmware load is under way */
+	struct completion setup_done;
 	u8 dma_idx_sz;
 	void *idxbuf;
 	u32 idxbuf_sz;
@@ -2172,6 +2175,15 @@ static int brcmf_pcie_reset(struct device *dev)
 	int err;
 
 	/*
+	 * The firmware can crash while brcmf_pcie_setup() still runs. If that
+	 * has failed or the device is being removed, it is not ours any more.
+	 */
+	wait_for_completion(&devinfo->setup_done);
+	if (READ_ONCE(bus_if->removing))
+		return -ENODEV;
+	reinit_completion(&devinfo->setup_done);
+
+	/*
 	 * Stop everything that processes the rings before brcmf_detach()
 	 * frees the protocol layer: the interrupt thread, the D2H poll and
 	 * the console timer. As in brcmf_pcie_remove(); STATE_DOWN keeps the
@@ -2199,6 +2211,7 @@ static int brcmf_pcie_reset(struct device *dev)
 	fwreq = brcmf_pcie_prepare_fw_request(devinfo);
 	if (!fwreq) {
 		dev_err(dev, "Failed to prepare FW request\n");
+		complete_all(&devinfo->setup_done);
 		return -ENOMEM;
 	}
 
@@ -2206,6 +2219,7 @@ static int brcmf_pcie_reset(struct device *dev)
 	if (err) {
 		dev_err(dev, "Failed to prepare FW request\n");
 		kfree(fwreq);
+		complete_all(&devinfo->setup_done);
 	}
 
 	return err;
@@ -3076,6 +3090,8 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 
 	brcmf_pcie_fwcon_timer(devinfo, true);
 
+	complete_all(&devinfo->setup_done);
+
 	return;
 
 fail:
@@ -3083,12 +3099,12 @@ fail:
 	brcmf_pcie_bus_console_read(devinfo, true);
 	/*
 	 * The driver is released below, so report the crash (the coredump)
-	 * without arming a recovery reset: brcmf_pcie_remove() would wait for
-	 * that reset, which by then has queued a new firmware request whose
-	 * brcmf_pcie_setup() runs while remove frees the chip.
+	 * without arming a recovery reset. One that is armed already waits for
+	 * setup_done and then gives up, so don't wait for it here.
 	 */
-	brcmf_bus_cancel_reset_work(bus);
+	brcmf_bus_block_reset_work(bus);
 	brcmf_fw_crashed(dev);
+	complete_all(&devinfo->setup_done);
 	device_release_driver(dev);
 }
 
@@ -3341,6 +3357,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		of_property_read_bool(pdev->dev.of_node, "brcm,requires-restricted-dma");
 	spin_lock_init(&devinfo->tcm_lock);
 	mutex_init(&devinfo->rx_lock);
+	init_completion(&devinfo->setup_done);
 	INIT_DELAYED_WORK(&devinfo->poll_work, brcmf_pcie_poll_worker);
 	pcie_bus_dev = NULL;
 	devinfo->ci = brcmf_chip_attach(devinfo, pdev->device,
@@ -3475,6 +3492,14 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 		return;
 
 	devinfo = bus->bus_priv.pcie->devinfo;
+
+	/*
+	 * brcmf_pcie_setup() may still be on its way and starts all that is
+	 * stopped below, so let it finish, and no reset start another one.
+	 */
+	brcmf_bus_cancel_reset_work(bus);
+	wait_for_completion(&devinfo->setup_done);
+
 	brcmf_pcie_bus_console_read(devinfo, false);
 	brcmf_pcie_fwcon_timer(devinfo, false);
 
@@ -3485,8 +3510,6 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 
 	if (devinfo->irq_allocated)
 		synchronize_irq(pdev->irq);
-
-	brcmf_bus_cancel_reset_work(bus);
 
 	brcmf_detach(&pdev->dev);
 	brcmf_free(&pdev->dev);
