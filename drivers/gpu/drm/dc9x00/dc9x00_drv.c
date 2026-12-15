@@ -110,6 +110,10 @@ struct dc9x00_pipe {
 	atomic64_t irq_te;
 	atomic64_t last_te_ns;
 	s64 previous_te_ns; /* Protected by intr_lock. */
+	/* When the output was started without a frame, 0 after its first frame.
+	 * Only this CRTC's commits use it.
+	 */
+	s64 armed_ns;
 	atomic64_t watchdog_fires;
 	atomic64_t watchdog_latched_starts;
 	atomic64_t failed_flip_events;
@@ -890,6 +894,58 @@ static void dc9x00_enable_output_clock(struct dc9x00_drm *priv, u8 id)
 	readl(priv->base + DC9X00_SH_OUTPUT_CLK_EN(id));
 }
 
+/*
+ * START makes the command engine follow the panel's TE, SW_CONFIG hands it a
+ * frame. When both were written together while TE was high, the output
+ * underran in every frame until it was disabled. Presumably the engine takes
+ * the high level for an edge and its first frame starts out of step. So start
+ * the engine without a frame when the output is enabled, and let
+ * dc9x00_wait_first_te() see a TE edge before the first frame.
+ */
+static void dc9x00_arm_output(struct dc9x00_pipe *pipe)
+{
+	struct dc9x00_drm *priv = pipe->priv;
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->intr_lock, flags);
+	writel(1, priv->base + DC9X00_OUTPUT_START(pipe->id));
+	readl(priv->base + DC9X00_OUTPUT_START(pipe->id));
+	/* Drop a TE edge that is already pending. */
+	writel(DC9X00_BE_OUTPATH_TE_RISING(pipe->id), priv->base + DC9X00_BE_INTR_STATUS);
+	pipe->armed_ns = ktime_get_ns();
+	if (dc9x00_frame_trace_enabled())
+		dc9x00_trace_emit(&priv->drm, NULL, DC9X00_TRACE_OUTPUT_START,
+				  pipe->crtc.base.id, pipe->armed_ns, 0, 0, 0, 0, 0, pipe->id);
+	spin_unlock_irqrestore(&priv->intr_lock, flags);
+}
+
+/*
+ * The TE interrupt that START caused itself came within 25 us. Accept one
+ * from a millisecond after START; this filter does not prove a real edge.
+ * Without TE the first frame is late by two periods, but it is sent.
+ */
+static void dc9x00_wait_first_te(struct dc9x00_pipe *pipe,
+				 const struct drm_display_mode *mode)
+{
+	int hz = drm_mode_vrefresh(mode);
+	s64 begin = ktime_get_ns();
+	s64 te;
+
+	if (hz <= 0)
+		hz = 60;
+	if (!wait_event_timeout(*drm_crtc_vblank_waitqueue(&pipe->crtc),
+				atomic64_read(&pipe->last_te_ns) >=
+				pipe->armed_ns + NSEC_PER_MSEC,
+				usecs_to_jiffies(2 * USEC_PER_SEC / hz) + 1))
+		dev_warn(pipe->priv->dev, "pipe%u: no TE before the first frame\n", pipe->id);
+
+	te = atomic64_read(&pipe->last_te_ns);
+	drm_dbg_kms(&pipe->priv->drm, "pipe%u: last TE %lld us after START, waited %lld us\n",
+		    pipe->id, div_s64(te - pipe->armed_ns, NSEC_PER_USEC),
+		    div_s64(ktime_get_ns() - begin, NSEC_PER_USEC));
+	pipe->armed_ns = 0;
+}
+
 static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 				      struct drm_atomic_commit *state)
 {
@@ -1015,6 +1071,7 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	/* The command engine keeps TE interrupts on while this pipe is active. */
 	drm_crtc_vblank_on_config(crtc, &vblank_config);
+	dc9x00_arm_output(pipe);
 }
 
 static void dc9x00_send_crtc_vblank_event(struct drm_crtc *crtc,
@@ -1061,6 +1118,7 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	spin_lock_irqsave(&priv->intr_lock, flags);
 	WRITE_ONCE(pipe->active, false);
+	pipe->armed_ns = 0;
 	WRITE_ONCE(pipe->frame_pending, false);
 	pipe->underrun_enabled = false;
 	intr_en = readl(priv->base + DC9X00_BE_INTR_ENABLE);
@@ -1129,6 +1187,9 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 		dc9x00_send_crtc_vblank_event(crtc, cstate);
 		return;
 	}
+
+	if (pipe->armed_ns && !READ_ONCE(pipe->needs_reset))
+		dc9x00_wait_first_te(pipe, &cstate->adjusted_mode);
 
 	/* Join the old callback before arming another flip on this pipe. */
 	if (cstate->event)
