@@ -1032,6 +1032,7 @@ static int prot_pause_poll(struct cs35l43_protection *p, u32 *state)
 
 static int prot_play_error(struct cs35l43_private *amp, const char *phase, int ret)
 {
+	amp->protection->trace.result = ret;
 	dev_err(amp->dev, "protection PLAY %s failed: %d\n", phase, ret);
 	return prot_error(amp->protection, ret);
 }
@@ -1043,6 +1044,11 @@ static int prot_prepare_play(struct cs35l43_private *amp)
 
 	lockdep_assert_held(&rango_lock);
 	memset(&p->trace, 0, sizeof(p->trace));
+	/*
+	 * Until this side's final route check, sent distinguishes a skipped
+	 * command from an incomplete PLAY. Record actual errors at their source.
+	 */
+	p->trace.result = -ECANCELED;
 	ret = prot_preloaded(p) ?: prot_route(amp) ?:
 	      prot_expect(p->dsp.regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ?:
 	      prot_expect(p->dsp.regmap, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0);

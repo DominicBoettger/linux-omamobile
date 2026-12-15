@@ -3224,9 +3224,14 @@ static int cs35l43_cold_pair(bool *refused)
 
 	/* Both mailboxes must answer before writing either media delta. */
 	usleep_range(2000, 2200);
-	ret = prot_play_reply(l) ?: prot_play_reply(r) ?:
-	      prot_apply_play(l) ?: prot_apply_play(r);
+	ret = prot_play_reply(l) ?: prot_play_reply(r);
+	if (ret)
+		return ret;
+	ret = prot_apply_play(l);
 	l->protection->trace.result = ret;
+	if (ret)
+		return ret;
+	ret = prot_apply_play(r);
 	r->protection->trace.result = ret;
 	return ret;
 }
