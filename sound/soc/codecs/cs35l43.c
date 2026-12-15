@@ -87,6 +87,8 @@ static struct {
 	bool halted;		/* gate: a controlled stop of this stream began */
 	bool active;		/* setup + rango_lock: a start began; its stop owes the off */
 	unsigned int puts;	/* setup: level puts in flight */
+	bool receiver;		/* setup + rango_lock: earpiece mode, the left amp alone */
+	bool mode_busy;		/* setup: an earpiece mode put in flight */
 	atomic_t live;		/* guard ticks allowed */
 	atomic_t missed;	/* ticks that found the guard work still pending */
 	u64 gen;		/* rango_lock */
@@ -246,11 +248,14 @@ static SOC_VALUE_ENUM_SINGLE_DECL(cs35l43_dacpcm_enum,
 				cs35l43_tx_input_texts,
 				cs35l43_tx_input_values);
 
-static int cs35l43_put_begin(void)
+/* @receiver: a value only earpiece mode allows. */
+static int cs35l43_put_begin(bool receiver)
 {
 	guard(mutex)(&rango_daily.setup);
-	if (rango_daily.active)
+	if (rango_daily.active || rango_daily.mode_busy)
 		return -EBUSY;
+	if (receiver && !rango_daily.receiver)
+		return -EINVAL;
 	rango_daily.puts++;
 	return 0;
 }
@@ -262,20 +267,34 @@ static int cs35l43_put_end(int ret)
 	return ret;
 }
 
+static bool cs35l43_left(struct cs35l43_private *amp)
+{
+	return spi_get_chipselect(to_spi_device(amp->dev), 0) == 0;
+}
+
 static int cs35l43_pcm_source_put(struct snd_kcontrol *kcontrol,
 				  struct snd_ctl_elem_value *ucontrol)
 {
+	struct snd_soc_component *component = snd_soc_dapm_kcontrol_to_component(kcontrol);
+	struct cs35l43_private *amp = snd_soc_component_get_drvdata(component);
 	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
 	unsigned int item = ucontrol->value.enumerated.item[0];
+	bool receiver;
 	int ret;
 
 	if (item >= e->items)
 		return -EINVAL;
-	if (e->values[item] != CS35L43_INPUT_DSP_TX5)
+	/*
+	 * The DSP everywhere. ASPRX1 only as the left amp's PCM Source in
+	 * earpiece mode: stock drives the receiver from the ASP directly.
+	 */
+	receiver = e->values[item] == CS35L43_INPUT_SRC_ASPRX1 &&
+		   e->reg == CS35L43_DACPCM1_INPUT && cs35l43_left(amp);
+	if (e->values[item] != CS35L43_INPUT_DSP_TX5 && !receiver)
 		return -EINVAL;
 
 	/* No level change over a start or a running daily stream. */
-	ret = cs35l43_put_begin();
+	ret = cs35l43_put_begin(receiver);
 	return ret ?: cs35l43_put_end(snd_soc_dapm_put_enum_double(kcontrol, ucontrol));
 }
 
@@ -330,7 +349,7 @@ static int cs35l43_amp_gain_put(struct snd_kcontrol *kcontrol,
 
 	if (ucontrol->value.integer.value[0] > cs35l43_cap_gain())
 		return -EINVAL;
-	ret = cs35l43_put_begin();
+	ret = cs35l43_put_begin(false);
 	return ret ?: cs35l43_put_end(snd_soc_put_volsw(kcontrol, ucontrol));
 }
 
@@ -341,7 +360,7 @@ static int cs35l43_pcm_volume_put(struct snd_kcontrol *kcontrol,
 
 	if (ucontrol->value.integer.value[0] > cs35l43_cap_pcm())
 		return -EINVAL;
-	ret = cs35l43_put_begin();
+	ret = cs35l43_put_begin(false);
 	return ret ?: cs35l43_put_end(snd_soc_put_volsw_sx(kcontrol, ucontrol));
 }
 
@@ -3318,6 +3337,82 @@ static int cs35l43_bind_limits(struct cs35l43_private *amp)
 	return ret ? cs35l43_pair_off(amp, ret) : 0;
 }
 
+static int cs35l43_earpiece_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	guard(mutex)(&rango_daily.setup);
+	ucontrol->value.integer.value[0] = rango_daily.receiver;
+	return 0;
+}
+
+/*
+ * The mode changes only with both sides present, preloaded, unrequested
+ * and verified off. Leaving it needs the left amp back on the DSP: the
+ * put writes nothing but the mode.
+ */
+static int cs35l43_mode_idle(bool leave)
+{
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		struct cs35l43_private *a = rango_amps[i];
+
+		if (!a || !a->component)
+			return -ENODEV;
+		if (a->amp_requested || a->amp_powered || a->clock_pending ||
+		    a->protection->playing || a->protection->pup_pending)
+			return -EBUSY;
+		ret = prot_preloaded(a->protection) ?: cs35l43_verify_off(a->regmap);
+		if (ret)
+			return ret;
+	}
+	if (!leave)
+		return 0;
+	return prot_expect(rango_amps[0]->regmap, CS35L43_DACPCM1_INPUT,
+			   CS35L43_INPUT_MASK, CS35L43_INPUT_DSP_TX5) ? -EBUSY : 0;
+}
+
+/*
+ * Earpiece mode: the left amp alone, PCM from ASPRX1.
+ * Exclusive: no stream, no start and no other put while the mode changes,
+ * and no put begins until it has. A cutoff latch stays in either mode.
+ */
+static int cs35l43_earpiece_put(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct cs35l43_private *amp = snd_soc_component_get_drvdata(component);
+	long on = ucontrol->value.integer.value[0];
+	int ret;
+
+	if (on < 0 || on > 1)
+		return -EINVAL;
+	guard(mutex)(&rango_lock);
+	if (prot_sleeping())
+		return -EBUSY;
+	if (!cs35l43_member(amp) || amp != rango_amps[0])
+		return -EINVAL;
+	scoped_guard(mutex, &rango_daily.setup) {
+		if (rango_daily.active || rango_daily.puts || rango_daily.mode_busy)
+			return -EBUSY;
+		if (rango_daily.receiver == on)
+			return 0;
+		rango_daily.mode_busy = true;
+	}
+	ret = cs35l43_mode_idle(!on);
+	scoped_guard(mutex, &rango_daily.setup) {
+		if (!ret)
+			rango_daily.receiver = on;
+		rango_daily.mode_busy = false;
+	}
+	return ret ?: 1;
+}
+
+/* Only on the left amp's component: the earpiece is that amp. */
+static const struct snd_kcontrol_new cs35l43_earpiece_controls[] = {
+	SOC_SINGLE_BOOL_EXT("Earpiece Switch", 0, cs35l43_earpiece_get, cs35l43_earpiece_put),
+};
+
 static int cs35l43_component_probe(struct snd_soc_component *component)
 {
 	int ret = 0;
@@ -3327,6 +3422,13 @@ static int cs35l43_component_probe(struct snd_soc_component *component)
 	ret = cs35l43_bind_limits(cs35l43);
 	if (ret)
 		return ret;
+
+	if (cs35l43_left(cs35l43)) {
+		ret = snd_soc_add_component_controls(component, cs35l43_earpiece_controls,
+						     ARRAY_SIZE(cs35l43_earpiece_controls));
+		if (ret)
+			return ret;
+	}
 
 	guard(mutex)(&cs35l43->err_lock);
 	ret = wm_adsp2_component_probe(&cs35l43->dsp, component);
