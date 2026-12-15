@@ -21,8 +21,12 @@
 	board_rev = <0x010000>;
 
 	chosen {
-		/* keep_bootcon retains earlycon if ttyS0 defers pending clk-cpm */
-		bootargs = "earlycon=uart8250,mmio32,0xdb62000 console=ttyS0,115200n8 keep_bootcon google_8250.nr_uarts=4 clk_ignore_unused pd_ignore_unused panic=10 rdinit=/init";
+		/*
+		 * keep_bootcon retains earlycon if ttyS0 defers pending clk-cpm.
+		 * mem_sleep_default=s2idle: the firmware offers PSCI system
+		 * suspend, but nothing here prepares the SoC for it.
+		 */
+		bootargs = "earlycon=uart8250,mmio32,0xdb62000 console=ttyS0,115200n8 keep_bootcon google_8250.nr_uarts=4 clk_ignore_unused pd_ignore_unused panic=10 rdinit=/init mem_sleep_default=s2idle";
 	};
 };
 
