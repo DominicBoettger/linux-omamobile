@@ -1441,7 +1441,7 @@ static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 		ret = ret ?: err;
 	}
 	for (i = 0; i < n; i++) {
-		if (!pdn) {
+		if (!pdn_side[i]) {
 			err = prot_expect(side[i]->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0);
 			if (!err)
 				continue;
