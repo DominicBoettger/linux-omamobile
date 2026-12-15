@@ -119,6 +119,7 @@ struct dc9x00_pipe {
 	/* Started by a commit that has not triggered it yet (hw_lock). */
 	bool boost;
 	bool active;
+	bool started; /* OUTPUT_START set since the last disable (intr_lock) */
 	bool frame_pending;
 	bool underrun_enabled;
 };
@@ -1073,6 +1074,7 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 	writel(DC9X00_LAYER0_REG_SWITCH, priv->base + DC9X00_LAYER_CONFIG(id));
 	writel(0, priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
 	writel(0, priv->base + DC9X00_OUTPUT_START(id));
+	pipe->started = false;
 
 	WRITE_ONCE(priv->active_mask, priv->active_mask & ~BIT(id));
 	pipe->boost = false;
@@ -1166,8 +1168,26 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 	writel(DC9X00_BE_OUTPATH_FRM_START(id) | DC9X00_BE_OUTPATH_UNDERRUN(id),
 	       priv->base + DC9X00_BE_INTR_STATUS);
 
-	writel(0x1, priv->base + DC9X00_OUTPUT_START(id));
-	writel(0x1, priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
+	/*
+	 * An output that takes a TE trigger before it has a frame underruns on
+	 * every frame from then on, until the next reset. A start can bring
+	 * such a trigger at once, within some ten microseconds, apparently
+	 * when TE is high at that time. So hand the first frame over before
+	 * the start.
+	 *
+	 * SW_CONFIG is written once per commit. If the first frame does not
+	 * start, the watchdog reports it and replays the enable, after a full
+	 * reset and at most DC9X00_RECOVERY_LIMIT times.
+	 */
+	if (!pipe->started) {
+		writel(0x1, priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
+		readl(priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
+		writel(0x1, priv->base + DC9X00_OUTPUT_START(id));
+		pipe->started = true;
+	} else {
+		writel(0x1, priv->base + DC9X00_OUTPUT_START(id));
+		writel(0x1, priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
+	}
 
 	if (dc9x00_frame_trace_enabled())
 		dc9x00_trace_emit(&priv->drm, cstate->event, DC9X00_TRACE_ARM,
