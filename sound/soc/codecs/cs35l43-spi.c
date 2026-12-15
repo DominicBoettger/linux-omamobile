@@ -157,6 +157,7 @@ static int __init cs35l43_spi_init(void)
 		return ret;
 	cs35l43_tone_init();
 	cs35l43_window_init();
+	cs35l43_daily_init();
 	ret = spi_register_driver(&cs35l43_spi_driver);
 	if (ret)
 		cs35l43_cutoff_exit();
@@ -167,6 +168,7 @@ module_init(cs35l43_spi_init);
 static void __exit cs35l43_spi_exit(void)
 {
 	spi_unregister_driver(&cs35l43_spi_driver);
+	cs35l43_daily_exit();
 	cs35l43_tone_exit();
 	cs35l43_cutoff_exit();
 }

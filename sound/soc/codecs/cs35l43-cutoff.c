@@ -86,6 +86,7 @@ static struct {
 	u64 generation;
 	u64 floor;
 	u64 last_begin;
+	u64 armed_at;
 	/* Written only by the caller that won the claim of FIRING. */
 	const char *reason;
 	int result;
@@ -291,6 +292,7 @@ static int cutoff_arm(struct gpio_desc *reset, u64 deadline_ns,
 		cutoff.phase = phase;
 		cutoff.generation = generation;
 		cutoff.last_begin = 0;
+		cutoff.armed_at = ktime_get_boottime_ns();
 		atomic_set_release(&cutoff.state, CUTOFF_ARMED);
 		hrtimer_start(&cutoff.timer, ns_to_ktime(deadline_ns), HRTIMER_MODE_ABS_HARD);
 		raw_spin_unlock(&cutoff.guard_lock);
@@ -322,11 +324,14 @@ int cs35l43_cutoff_guard(struct gpio_desc *reset, u64 generation, u64 deadline_n
 /**
  * cs35l43_cutoff_live() - the amplifier pair of @generation is confirmed on
  * @generation: the generation given to cs35l43_cutoff_guard()
+ * @since: BOOTTIME before the first read of the sample that confirmed the
+ *	pair; no renewal may use a sample that began earlier
  *
- * Return: 0, or -ECANCELED if the cutoff is not armed in STARTING for
- * @generation or its start deadline has passed.
+ * Return: 0, -ECANCELED if the cutoff is not armed in STARTING for
+ * @generation or its start deadline has passed, or -ESTALE if @since lies
+ * before the arm or in the future.
  */
-int cs35l43_cutoff_live(u64 generation)
+int cs35l43_cutoff_live(u64 generation, u64 since)
 {
 	unsigned long flags;
 	int ret = -ECANCELED;
@@ -335,11 +340,15 @@ int cs35l43_cutoff_live(u64 generation)
 	if (atomic_read_acquire(&cutoff.state) == CUTOFF_ARMED &&
 	    cutoff.phase == GUARD_STARTING && cutoff.generation == generation &&
 	    ktime_get_boottime_ns() < cutoff.deadline) {
-		cutoff.phase = GUARD_LIVE;
-		/* No sample that began before the confirmed pair may renew. */
-		cutoff.floor = ktime_get_boottime_ns();
-		cutoff.last_begin = 0;
-		ret = 0;
+		if (since < cutoff.armed_at || since > ktime_get_boottime_ns()) {
+			ret = -ESTALE;
+		} else {
+			cutoff.phase = GUARD_LIVE;
+			/* No sample that began before the confirming one may renew. */
+			cutoff.floor = since;
+			cutoff.last_begin = 0;
+			ret = 0;
+		}
 	}
 	raw_spin_unlock_irqrestore(&cutoff.guard_lock, flags);
 	return ret;

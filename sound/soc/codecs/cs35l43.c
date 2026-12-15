@@ -68,6 +68,45 @@ void cs35l43_window_init(void)
 	atomic64_set(&zero_generation, get_random_u64() >> 1);
 }
 
+/*
+ * The daily speaker stream and its guard; see cs35l43_daily_start().
+ *
+ * @gate orders every positive step of a start or renewal against a
+ * controlled stop: a step runs only under @gate with @halted clear, and
+ * cs35l43_daily_halt() sets @halted under @gate. After the halt no AMP,
+ * arm, renewal or tick starts any more. @setup orders the level puts
+ * against a start: a put reserves itself under @setup and runs without
+ * it (the source put takes the DAPM mutex, which nests outside rango_lock),
+ * a start refuses while a put is in flight, and once a start set @active
+ * no put begins.
+ */
+static struct {
+	struct hrtimer timer;
+	struct work_struct work;
+	struct mutex gate;
+	struct mutex setup;
+	bool halted;		/* gate: a controlled stop of this stream began */
+	bool active;		/* setup + rango_lock: a start began; its stop owes the off */
+	unsigned int puts;	/* setup: level puts in flight */
+	atomic_t live;		/* guard ticks allowed */
+	atomic_t missed;	/* ticks that found the guard work still pending */
+	u64 gen;		/* rango_lock */
+	u64 ticks;		/* rango_lock */
+} rango_daily;
+
+/*
+ * EP1 progress as the card reports it: per card stream @epoch, the bytes
+ * the AoC consumed and the bytes published since that stream's prepare,
+ * each with the BOOTTIME taken before the access that saw it. @bound is
+ * the epoch of the guarded stream; its faults trip at once.
+ */
+static struct {
+	raw_spinlock_t lock;
+	u64 epoch, bound;
+	u64 read, read_at, written, written_at;
+	int error;
+} rango_ep1;
+
 /* The first protected build deliberately retains the daily ceiling. */
 #define CS35L43_CAP_GAIN	6
 #define CS35L43_CAP_PCM		817
@@ -208,18 +247,37 @@ static SOC_VALUE_ENUM_SINGLE_DECL(cs35l43_dacpcm_enum,
 				cs35l43_tx_input_texts,
 				cs35l43_tx_input_values);
 
+static int cs35l43_put_begin(void)
+{
+	guard(mutex)(&rango_daily.setup);
+	if (rango_daily.active)
+		return -EBUSY;
+	rango_daily.puts++;
+	return 0;
+}
+
+static int cs35l43_put_end(int ret)
+{
+	guard(mutex)(&rango_daily.setup);
+	rango_daily.puts--;
+	return ret;
+}
+
 static int cs35l43_pcm_source_put(struct snd_kcontrol *kcontrol,
 				  struct snd_ctl_elem_value *ucontrol)
 {
 	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
 	unsigned int item = ucontrol->value.enumerated.item[0];
+	int ret;
 
 	if (item >= e->items)
 		return -EINVAL;
 	if (e->values[item] != CS35L43_INPUT_DSP_TX5)
 		return -EINVAL;
 
-	return snd_soc_dapm_put_enum_double(kcontrol, ucontrol);
+	/* No level change over a start or a running daily stream. */
+	ret = cs35l43_put_begin();
+	return ret ?: cs35l43_put_end(snd_soc_dapm_put_enum_double(kcontrol, ucontrol));
 }
 
 static const struct snd_kcontrol_new dacpcm_mux =
@@ -269,19 +327,23 @@ static const struct snd_kcontrol_new ultra_mux =
 static int cs35l43_amp_gain_put(struct snd_kcontrol *kcontrol,
 				struct snd_ctl_elem_value *ucontrol)
 {
+	int ret;
+
 	if (ucontrol->value.integer.value[0] > cs35l43_cap_gain())
 		return -EINVAL;
-
-	return snd_soc_put_volsw(kcontrol, ucontrol);
+	ret = cs35l43_put_begin();
+	return ret ?: cs35l43_put_end(snd_soc_put_volsw(kcontrol, ucontrol));
 }
 
 static int cs35l43_pcm_volume_put(struct snd_kcontrol *kcontrol,
 				  struct snd_ctl_elem_value *ucontrol)
 {
+	int ret;
+
 	if (ucontrol->value.integer.value[0] > cs35l43_cap_pcm())
 		return -EINVAL;
-
-	return snd_soc_put_volsw_sx(kcontrol, ucontrol);
+	ret = cs35l43_put_begin();
+	return ret ?: cs35l43_put_end(snd_soc_put_volsw_sx(kcontrol, ucontrol));
 }
 
 static int cs35l43_preload_put(struct snd_kcontrol *kcontrol,
@@ -845,18 +907,24 @@ static void cs35l43_irq_trip(int err)
 
 static struct cs35l43_private *rango_amps[2];
 static int cs35l43_pair_off(struct cs35l43_private *amp, int fault);
+static int cs35l43_pair_stop(struct cs35l43_private *amp, int fault);
 
 /* Rango TDM0, BCLK = 48 kHz x 4 slots x 32 bits. */
 #define CS35L43_TDM0_REF	0x00000510
 #define CS35L43_TDM0_MON	0x00021012
 
 static int cs35l43_trial_valid(u64 end);
+static bool prot_daily_active(void)
+{
+	return READ_ONCE(rango_daily.active);
+}
+
 #include "cs35l43-protect.h"
 
 static void cs35l43_inhibit(struct cs35l43_private *amp)
 {
 	guard(mutex)(&rango_lock);
-	cs35l43_pair_off(amp, -EIO);
+	cs35l43_pair_stop(amp, -EIO);
 }
 
 static void cs35l43_error_work(struct work_struct *wk)
@@ -1464,6 +1532,7 @@ static int cs35l43_tdm_check(struct cs35l43_private *amp, unsigned int side)
 #define CS35L43_CUTOFF_NS	(700 * NSEC_PER_MSEC)
 
 static int cs35l43_reset_arm(u64 deadline);
+static int cs35l43_reset_guard(u64 gen, u64 deadline);
 
 struct cs35l43_observation {
 	struct prot_window window;
@@ -1492,6 +1561,8 @@ struct cs35l43_trial {
 	unsigned int count;
 	u64 end;
 	bool armed, tone;
+	/* A stop: the stream is gone, only the cutoff and faults bound PAUSE. */
+	bool stop;
 	unsigned int slots;
 };
 
@@ -1886,6 +1957,15 @@ fail:
  * Four pairs at 100 us/read + 2.2 ms settle + 3 x 0.5 ms = 4.5 ms.
  * Limit the whole sample loop to 5 ms without extending the cutoff.
  */
+static int cs35l43_pause_valid(struct cs35l43_trial *t, u64 end)
+{
+	if (!t->stop)
+		return cs35l43_trial_valid(end);
+	return atomic_read(&rango_irq_error) ?:
+	       (!cs35l43_cutoff_armed() ? -ECANCELED :
+		ktime_get_boottime_ns() >= end ? -ETIMEDOUT : 0);
+}
+
 static int cs35l43_trial_pause(struct cs35l43_trial *t)
 {
 	struct cs35l43_protection *p;
@@ -1897,7 +1977,7 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 		p = rango_amps[i]->protection;
 		if (!p->playing || p->pause_attempted || p->error || p->off_error)
 			return -EIO;
-		ret = cs35l43_trial_valid(U64_MAX) ?:
+		ret = cs35l43_pause_valid(t, U64_MAX) ?:
 		      prot_expect(rango_amps[i]->regmap, CS35L43_BLOCK_ENABLES,
 				  CS35L43_AMP_EN_MASK, 0);
 		if (ret)
@@ -1907,7 +1987,7 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 	for (i = 0; i < 2; i++) {
 		p = rango_amps[i]->protection;
 		cancel_delayed_work(&p->monitor);
-		ret = cs35l43_trial_valid(U64_MAX);
+		ret = cs35l43_pause_valid(t, U64_MAX);
 		if (ret)
 			return ret;
 		/* Even a failed transfer can have delivered the command. */
@@ -1921,7 +2001,7 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 	t->pause_start = ktime_get_boottime_ns();
 	end = t->pause_start + 5 * NSEC_PER_MSEC;
 	for (j = 0; j < ARRAY_SIZE(t->pause); j++) {
-		ret = cs35l43_trial_valid(end);
+		ret = cs35l43_pause_valid(t, end);
 		if (ret)
 			return ret;
 		if (!j)
@@ -1932,14 +2012,14 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 			struct cs35l43_pause_sample *s = &t->pause[j][i];
 
 			p = rango_amps[i]->protection;
-			ret = cs35l43_trial_valid(end);
+			ret = cs35l43_pause_valid(t, end);
 			if (ret)
 				return ret;
 			ret = regmap_read(p->dsp.regmap, 0x0280105c, &s->state);
 			if (ret)
 				return ret;
 			s->at = ktime_get_boottime_ns();
-			ret = cs35l43_trial_valid(end);
+			ret = cs35l43_pause_valid(t, end);
 			if (ret)
 				return ret;
 			if (s->state == CS35L43_AUDIO_STATE_READY)
@@ -1954,11 +2034,11 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 		return -ETIMEDOUT;
 
 	for (i = 0; i < 2; i++) {
-		ret = cs35l43_trial_valid(U64_MAX) ?: prot_live(rango_amps[i]->protection);
+		ret = cs35l43_pause_valid(t, U64_MAX) ?: prot_live(rango_amps[i]->protection);
 		if (ret)
 			return ret;
 	}
-	ret = cs35l43_trial_valid(U64_MAX);
+	ret = cs35l43_pause_valid(t, U64_MAX);
 	if (ret)
 		return ret;
 	for (i = 0; i < 2; i++)
@@ -2050,6 +2130,617 @@ static int cs35l43_guarded_trial(struct cs35l43_private *amp, struct cs35l43_tri
 	return ret;
 }
 
+
+/*
+ * The daily stream: the speaker pair plays for as long as the stream runs,
+ * under the guarded cutoff (cs35l43-cutoff.c).
+ *
+ * The start follows the stock sequence inside an absolute deadline armed
+ * before PUP: PLAY with the WAITING read and the media delta
+ * (prot_command), PUP, GLOBAL, both sides RUNNING with PLL lock, DSP EN
+ * and CLOCK_OK, then AMP left and right. Only the confirmed pair makes the
+ * guard LIVE. A guard work every CS35L43_GUARD_TICK_NS checks EP1
+ * progress, a full pair sample, route, levels and the fault latches, and
+ * only then renews the cutoff to the sample's begin plus
+ * CS35L43_GUARD_SPAN_NS. A late work, a stuck sample or a stuck bus lets
+ * the cutoff fire on its own.
+ *
+ * A controlled stop first ends the guard (cs35l43_daily_halt) outside
+ * rango_lock. It then switches both AMPs off, pauses under GLOBAL, powers
+ * down with PDN_DONE and disarms only after the verified off. Any fault
+ * trips the cutoff and latches until the next boot; there is no automatic
+ * restart.
+ *
+ * Tick, span and the EP1 limits are model values until the silent
+ * measurement, not a hardware latency guarantee.
+ */
+#define CS35L43_GUARD_TICK_NS	(20 * NSEC_PER_MSEC)
+#define CS35L43_GUARD_SPAN_NS	(100 * NSEC_PER_MSEC)
+#define CS35L43_STOP_NS		(30 * NSEC_PER_MSEC)
+/* The AoC reads a period every 10 ms; clients write in quanta up to ~21 ms. */
+#define CS35L43_EP1_READ_NS	(20 * NSEC_PER_MSEC)
+#define CS35L43_EP1_WRITE_NS	(100 * NSEC_PER_MSEC)
+/* The B bounds from t0: the right write and the confirmed pair. */
+#define CS35L43_AMP_RIGHT_NS	4500000ULL
+#define CS35L43_AMP_BOTH_NS	8500000ULL
+
+/**
+ * cs35l43_ep1_begin() - a new card playback stream on the speaker path
+ * @epoch: the card's stream number, nonzero and increasing
+ *
+ * Called by the card at prepare, before the stream's first publication.
+ * The totals start at zero and count as stale until they advance.
+ */
+void cs35l43_ep1_begin(u64 epoch)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&rango_ep1.lock, flags);
+	if (epoch > rango_ep1.epoch) {
+		rango_ep1.epoch = epoch;
+		rango_ep1.read = 0;
+		rango_ep1.written = 0;
+		rango_ep1.read_at = 0;
+		rango_ep1.written_at = 0;
+		rango_ep1.error = 0;
+	} else {
+		rango_ep1.error = -EPROTO;
+	}
+	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
+}
+EXPORT_SYMBOL_GPL(cs35l43_ep1_begin);
+
+/* Under rango_ep1.lock; true: a fault of the guarded stream, trip at once. */
+static bool cs35l43_ep1_error(int err)
+{
+	if (!rango_ep1.error)
+		rango_ep1.error = err;
+	return rango_ep1.bound && rango_ep1.bound == rango_ep1.epoch;
+}
+
+static void cs35l43_ep1_advance(u64 epoch, u64 before, u64 total, u64 *seen, u64 *at)
+{
+	unsigned long flags;
+	bool trip = false;
+
+	raw_spin_lock_irqsave(&rango_ep1.lock, flags);
+	/* A report of an earlier stream counts for nothing. */
+	if (epoch == rango_ep1.epoch) {
+		if (!before || before < *at || total < *seen) {
+			trip = cs35l43_ep1_error(-EPROTO);
+		} else if (total > *seen) {
+			*seen = total;
+			*at = before;
+		}
+	}
+	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
+	if (trip)
+		cs35l43_cutoff_trip("EP1");
+}
+
+/**
+ * cs35l43_ep1_read() - the AoC's consumption of a card playback stream
+ * @epoch: the stream, as given to cs35l43_ep1_begin()
+ * @before: BOOTTIME taken before the ring's read counter was read
+ * @total: bytes consumed since prepare
+ */
+void cs35l43_ep1_read(u64 epoch, u64 before, u64 total)
+{
+	cs35l43_ep1_advance(epoch, before, total, &rango_ep1.read, &rango_ep1.read_at);
+}
+EXPORT_SYMBOL_GPL(cs35l43_ep1_read);
+
+/**
+ * cs35l43_ep1_write() - the publication of a card playback stream
+ * @epoch: the stream, as given to cs35l43_ep1_begin()
+ * @before: BOOTTIME taken before the publication was written
+ * @total: bytes published since prepare, this publication included
+ */
+void cs35l43_ep1_write(u64 epoch, u64 before, u64 total)
+{
+	cs35l43_ep1_advance(epoch, before, total, &rango_ep1.written, &rango_ep1.written_at);
+}
+EXPORT_SYMBOL_GPL(cs35l43_ep1_write);
+
+/**
+ * cs35l43_ep1_fault() - a card playback stream lost its EP1 transfer
+ * @epoch: the stream, as given to cs35l43_ep1_begin()
+ * @err: the negative error
+ *
+ * Called before the card logs or stops the stream, so that its stop is
+ * never taken for a controlled one.
+ */
+void cs35l43_ep1_fault(u64 epoch, int err)
+{
+	unsigned long flags;
+	bool trip = false;
+
+	raw_spin_lock_irqsave(&rango_ep1.lock, flags);
+	if (epoch == rango_ep1.epoch)
+		trip = cs35l43_ep1_error(err ?: -EIO);
+	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
+	if (trip)
+		cs35l43_cutoff_trip("EP1");
+}
+EXPORT_SYMBOL_GPL(cs35l43_ep1_fault);
+
+/* Bind the guard to the card's current stream; it must not carry an error. */
+static int cs35l43_ep1_bind(void)
+{
+	unsigned long flags;
+	int ret;
+
+	raw_spin_lock_irqsave(&rango_ep1.lock, flags);
+	ret = !rango_ep1.epoch ? -ENODATA : rango_ep1.error;
+	rango_ep1.bound = ret ? 0 : rango_ep1.epoch;
+	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
+	return ret;
+}
+
+static void cs35l43_ep1_unbind(void)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&rango_ep1.lock, flags);
+	rango_ep1.bound = 0;
+	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
+}
+
+/*
+ * The bound stream still advances both ways, without error: no zero
+ * totals, consumption never ahead of publication, and both stamps fresh.
+ * The time is taken under the lock, so that every stored stamp precedes it.
+ */
+static int cs35l43_ep1_check(void)
+{
+	unsigned long flags;
+	u64 now;
+	int ret;
+
+	raw_spin_lock_irqsave(&rango_ep1.lock, flags);
+	now = ktime_get_boottime_ns();
+	if (!rango_ep1.bound || rango_ep1.bound != rango_ep1.epoch)
+		ret = -ESTALE;
+	else if (rango_ep1.error)
+		ret = rango_ep1.error;
+	else if (!rango_ep1.read || !rango_ep1.written)
+		ret = -ENODATA;
+	else if (rango_ep1.read > rango_ep1.written)
+		ret = -EPIPE;
+	else if (rango_ep1.read_at > now || rango_ep1.written_at > now)
+		ret = -EPROTO;
+	else if (now - rango_ep1.read_at >= CS35L43_EP1_READ_NS ||
+		 now - rango_ep1.written_at >= CS35L43_EP1_WRITE_NS)
+		ret = -ENODATA;
+	else
+		ret = 0;
+	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
+	return ret;
+}
+
+/* The daily levels with the AMP output of each side as expected now. */
+static int cs35l43_daily_levels(struct cs35l43_private *a, bool enabled)
+{
+	return prot_expect(a->regmap, CS35L43_AMP_GAIN, CS35L43_AMP_GAIN_PCM_MASK,
+			   1 << CS35L43_AMP_GAIN_PCM_SHIFT) ?:
+	       prot_expect(a->regmap, CS35L43_AMP_CTRL, CS35L43_AMP_VOL_PCM_MASK, 0) ?:
+	       prot_route(a) ?: prot_blocks(a, enabled, 0);
+}
+
+/*
+ * What a pair sample does not read: the levels, the DSP inputs, the PCM
+ * source and the ASP input, and the PLL unlock latch. The IRQ clears the
+ * latches it handled; it sets rango_irq_error too.
+ */
+static int cs35l43_guard_route(struct cs35l43_private *a)
+{
+	static const u32 inputs[] = { 8, 8, 0x29, 0x19, 0x18, 0x28 };
+	int i, ret;
+
+	ret = prot_expect(a->regmap, CS35L43_AMP_GAIN, CS35L43_AMP_GAIN_PCM_MASK,
+			  1 << CS35L43_AMP_GAIN_PCM_SHIFT) ?:
+	      prot_expect(a->regmap, CS35L43_AMP_CTRL, CS35L43_AMP_VOL_PCM_MASK, 0);
+	for (i = 0; !ret && i < ARRAY_SIZE(inputs); i++)
+		ret = prot_expect(a->regmap, CS35L43_DSP1RX1_INPUT + 4 * i,
+				  CS35L43_INPUT_MASK, inputs[i]);
+	return ret ?:
+	       prot_expect(a->regmap, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_MASK,
+			   CS35L43_INPUT_DSP_TX5) ?:
+	       prot_expect(a->regmap, CS35L43_ASP_ENABLES1, CS35L43_ASP_RX1_EN_MASK,
+			   CS35L43_ASP_RX1_EN_MASK) ?:
+	       prot_expect(a->regmap, CS35L43_IRQ1_EINT_2,
+			   CS35L43_PLL_UNLOCK_FLAG_RISE_EINT1_MASK, 0);
+}
+
+/* One full sample of the live pair; @begin is taken before any read. */
+static int cs35l43_guard_check(u64 *begin)
+{
+	struct cs35l43_trial t = {
+		.enabled = { true, true },
+		.locked = { true, true },
+		.running = { true, true },
+	};
+	struct cs35l43_observation s[2];
+	int i, ret;
+
+	lockdep_assert_held(&rango_lock);
+	*begin = ktime_get_boottime_ns();
+	t.attempt = *begin;
+	t.end = *begin + CS35L43_GUARD_SPAN_NS;
+	if (rango_daily.gen != atomic64_read(&zero_generation))
+		return -ESTALE;
+	ret = cs35l43_ep1_check() ?: cs35l43_pair_observe(&t, s, "guard");
+	for (i = 0; !ret && i < ARRAY_SIZE(rango_amps); i++) {
+		struct cs35l43_private *a = rango_amps[i];
+
+		/* The pair sample read blocks and latches 1 and 3 already. */
+		ret = cs35l43_guard_route(a) ?: cs35l43_trial_valid(t.end);
+	}
+	return ret;
+}
+
+/* Both sides verified off, paused and free of faults: disarm, else latch. */
+static int cs35l43_daily_finish(int ret)
+{
+	int i;
+
+	guard(mutex)(&rango_irq_lock);
+	ret = ret ?: atomic_read(&rango_irq_error);
+	scoped_guard(raw_spinlock_irqsave, &rango_ep1.lock) {
+		if (rango_ep1.bound && rango_ep1.bound == rango_ep1.epoch)
+			ret = ret ?: rango_ep1.error;
+		rango_ep1.bound = 0;
+	}
+	for (i = 0; !ret && i < ARRAY_SIZE(rango_amps); i++) {
+		struct cs35l43_private *a = rango_amps[i];
+
+		if (!a || a->amp_powered || a->protection->playing ||
+		    a->protection->pup_pending || a->protection->off_error ||
+		    a->protection->error) {
+			ret = -EIO;
+			break;
+		}
+		ret = prot_expect(a->regmap, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ?:
+		      prot_expect(a->regmap, CS35L43_IRQ1_EINT_3, 0x400c1, 0);
+	}
+	if (!ret)
+		ret = cs35l43_cutoff_armed() ? cs35l43_cutoff_disarm(U64_MAX) : -ETIMEDOUT;
+	if (ret)
+		cs35l43_cutoff_trip("unverified daily stop");
+	return ret;
+}
+
+/*
+ * The paired stop of a daily stream, under rango_lock: AMP off on both
+ * sides before PAUSE under GLOBAL, then PDN with PDN_DONE, GLOBAL off and
+ * the verified off (cs35l43_pair_off), then disarm. The off writes are
+ * unconditional. A @fault or any failure latches.
+ */
+static int cs35l43_daily_stop(struct cs35l43_private *amp, int fault)
+{
+	const struct reg_sequence off = { CS35L43_BLOCK_ENABLES, 0x3720 };
+	struct cs35l43_trial t = { .stop = true, .end = U64_MAX };
+	int i, ret = fault, err;
+
+	lockdep_assert_held(&rango_lock);
+	atomic_set(&rango_daily.live, 0);
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		if (!rango_amps[i]) {
+			ret = ret ?: -ENODEV;
+			continue;
+		}
+		err = regmap_multi_reg_write_bypassed(rango_amps[i]->regmap, &off, 1);
+		ret = ret ?: err;
+	}
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		if (!rango_amps[i])
+			continue;
+		err = prot_expect(rango_amps[i]->regmap, CS35L43_BLOCK_ENABLES,
+				  CS35L43_AMP_EN_MASK, 0);
+		ret = ret ?: err;
+	}
+	/* PAUSE only with both AMPs verified off. */
+	if (!ret)
+		ret = cs35l43_trial_pause(&t);
+	ret = cs35l43_pair_off(amp, ret);
+	ret = cs35l43_daily_finish(ret);
+	scoped_guard(mutex, &rango_daily.setup)
+		rango_daily.active = false;
+	dev_info(amp->dev, "daily stream off: %d generation=%llu ticks=%llu missed=%d\n",
+		 ret, rango_daily.gen, rango_daily.ticks, atomic_read(&rango_daily.missed));
+	return ret;
+}
+
+/* Every stop path of the pair: the daily stream's own stop when one is on. */
+static int cs35l43_pair_stop(struct cs35l43_private *amp, int fault)
+{
+	lockdep_assert_held(&rango_lock);
+	if (rango_daily.active)
+		return cs35l43_daily_stop(amp, fault);
+	return cs35l43_pair_off(amp, fault);
+}
+
+/*
+ * The first step of a controlled stop, outside rango_lock and never from
+ * the guard work: no renewal and no new tick, the cutoff's deadline
+ * shortened for the paired stop, then wait for a running guard sample.
+ * The cutoff is STOPPING before the gate shows the halt: a start that sees
+ * the halt stops the pair, and its disarm must find a controlled stop.
+ */
+static void cs35l43_daily_halt(void)
+{
+	scoped_guard(mutex, &rango_daily.gate) {
+		rango_daily.halted = true;
+		atomic_set(&rango_daily.live, 0);
+		cs35l43_cutoff_stopping(CS35L43_STOP_NS);
+	}
+	hrtimer_cancel(&rango_daily.timer);
+	cancel_work_sync(&rango_daily.work);
+}
+
+static void cs35l43_daily_fault(int err)
+{
+	lockdep_assert_held(&rango_lock);
+	atomic_set(&rango_daily.live, 0);
+	/* Latch first: the stop and the log come after the cutoff. */
+	cs35l43_cutoff_trip("daily guard");
+	dev_err(rango_amps[0] ? rango_amps[0]->dev : NULL, "daily guard fault: %d\n", err);
+	if (rango_amps[0])
+		cs35l43_daily_stop(rango_amps[0], err);
+}
+
+/*
+ * A sample's begin is taken before its reads; the EP1 state is checked
+ * again at the renewal itself. Every failed check latches, also one that
+ * runs into a controlled stop: a stop changes nothing a check reads before
+ * it holds rango_lock. Only the renewal itself is skipped after a halt.
+ */
+static void cs35l43_guard_work(struct work_struct *work)
+{
+	u64 begin;
+	int ret;
+
+	guard(mutex)(&rango_lock);
+	if (!atomic_read(&rango_daily.live))
+		return;
+	ret = cs35l43_guard_check(&begin);
+	if (!ret) {
+		scoped_guard(mutex, &rango_daily.gate) {
+			if (rango_daily.halted)
+				return;
+			ret = cs35l43_ep1_check() ?:
+			      cs35l43_cutoff_renew(rango_daily.gen, begin, CS35L43_GUARD_SPAN_NS);
+		}
+	}
+	if (!ret) {
+		rango_daily.ticks++;
+		return;
+	}
+	cs35l43_daily_fault(ret);
+}
+
+/* Only queues the work; a tick that finds it still pending is counted. */
+static enum hrtimer_restart cs35l43_guard_tick(struct hrtimer *timer)
+{
+	if (!atomic_read(&rango_daily.live))
+		return HRTIMER_NORESTART;
+	if (!queue_work(system_highpri_wq, &rango_daily.work))
+		atomic_inc(&rango_daily.missed);
+	hrtimer_forward_now(timer, ns_to_ktime(CS35L43_GUARD_TICK_NS));
+	return HRTIMER_RESTART;
+}
+
+void cs35l43_daily_init(void)
+{
+	raw_spin_lock_init(&rango_ep1.lock);
+	mutex_init(&rango_daily.gate);
+	mutex_init(&rango_daily.setup);
+	INIT_WORK(&rango_daily.work, cs35l43_guard_work);
+	hrtimer_setup(&rango_daily.timer, cs35l43_guard_tick, CLOCK_BOOTTIME, HRTIMER_MODE_ABS);
+}
+
+void cs35l43_daily_exit(void)
+{
+	atomic_set(&rango_daily.live, 0);
+	hrtimer_cancel(&rango_daily.timer);
+	cancel_work_sync(&rango_daily.work);
+}
+
+/*
+ * Every positive step: under the gate, never after a halt. The caller
+ * holds rango_lock; the halt takes only the gate.
+ */
+#define cs35l43_daily_step(expr) ({					\
+	int __ret = -ECANCELED;						\
+	scoped_guard(mutex, &rango_daily.gate)				\
+		__ret = rango_daily.halted ? -ECANCELED : (expr);	\
+	__ret;								\
+})
+
+/*
+ * Before every armed step, only what costs no transfer: EP1 and the armed
+ * deadline. The levels and the route were read before the arm and cannot
+ * change while the puts refuse; each pair sample reads the blocks.
+ */
+static int cs35l43_daily_armed(struct cs35l43_trial *t)
+{
+	return cs35l43_ep1_check() ?: cs35l43_trial_valid(t->end);
+}
+
+static int cs35l43_daily_write(struct cs35l43_private *a, u64 end, unsigned int reg, u32 val)
+{
+	const struct reg_sequence seq = { reg, val };
+	int ret;
+
+	rango_write_end = end;
+	WRITE_ONCE(rango_writer, current);
+	ret = regmap_multi_reg_write_bypassed(a->regmap, &seq, 1);
+	WRITE_ONCE(rango_writer, NULL);
+	return ret;
+}
+
+/*
+ * PUP to the confirmed AMP pair inside the start deadline, then LIVE.
+ *
+ * The transfers inside the deadline are those of the -32 start: two
+ * pre-PUP samples, the PUP patches, post-PUP, GLOBAL with a sample per
+ * side, the RUNNING/lock poll and the strict confirm, then the B bounded
+ * AMP writes each followed by a sample. The only addition is the route
+ * part of the first full live sample (cs35l43_guard_route, 11 reads per
+ * side) between confirm and t0; the strict amp-both sample is its pair
+ * part. Everything else checked inside the deadline costs no transfer.
+ */
+static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
+{
+	struct cs35l43_private *a;
+	u64 start, begin;
+	int i, ret;
+
+	/* Before the deadline starts: EP1, both levels and routes, the stream. */
+	ret = cs35l43_ep1_check();
+	for (i = 0; !ret && i < ARRAY_SIZE(rango_amps); i++)
+		ret = cs35l43_daily_levels(rango_amps[i], false);
+	if (ret)
+		return ret;
+	start = ktime_get_boottime_ns();
+	t->end = start + CS35L43_TRIAL_NS;
+	ret = cs35l43_stream_valid(t->end) ?:
+	      cs35l43_daily_step(gen != atomic64_read(&zero_generation) ? -ECANCELED :
+				 cs35l43_reset_guard(gen, t->end));
+	if (ret)
+		return ret;
+	t->armed = true;
+	scoped_guard(mutex, &rango_irq_lock)
+		rango_watch_unlock = true;
+
+	for (i = 0; i < 2; i++) {
+		a = rango_amps[i];
+		ret = cs35l43_pair_sample(t, "pre-pup") ?: cs35l43_daily_armed(t);
+		if (ret)
+			return ret;
+		a->protection->pup_pending = true;
+		ret = cs35l43_daily_step(cs35l43_patch(a, true, t->end));
+		if (ret)
+			return ret;
+	}
+	ret = cs35l43_pair_sample(t, "post-pup");
+	if (ret)
+		return ret;
+	for (i = 0; i < 2; i++) {
+		a = rango_amps[i];
+		ret = cs35l43_daily_armed(t);
+		if (ret)
+			return ret;
+		a->amp_powered = true;
+		ret = cs35l43_daily_step(cs35l43_daily_write(a, t->end,
+							     CS35L43_GLOBAL_ENABLES, 1)) ?:
+		      cs35l43_pair_sample(t, i ? "global-both" : "global-left");
+		if (ret)
+			return ret;
+	}
+	while (!t->running[0] || !t->running[1] || !t->locked[0] || !t->locked[1]) {
+		usleep_range(100, 150);
+		ret = cs35l43_daily_step(0) ?: cs35l43_pair_sample(t, "global-check");
+		if (ret)
+			return ret;
+	}
+	/* Strict: both RUNNING, PLL lock, DSP EN and CLOCK_OK before any AMP. */
+	ret = cs35l43_pair_sample(t, "confirm") ?: cs35l43_daily_armed(t);
+	if (ret)
+		return ret;
+
+	/* The first full live sample begins with its route part. */
+	begin = ktime_get_boottime_ns();
+	for (i = 0; i < 2; i++) {
+		ret = cs35l43_guard_route(rango_amps[i]) ?: cs35l43_daily_armed(t);
+		if (ret)
+			return ret;
+	}
+
+	t->attempt = ktime_get_boottime_ns();
+	t->end = min(t->end, t->attempt + CS35L43_AMP_RIGHT_NS);
+	for (i = 0; i < 2; i++) {
+		ret = cs35l43_daily_armed(t) ?:
+		      cs35l43_daily_step(cs35l43_daily_write(rango_amps[i], t->end,
+							     CS35L43_BLOCK_ENABLES, 0x3721)) ?:
+		      cs35l43_trial_valid(t->end);
+		if (ret)
+			return ret;
+		t->enabled[i] = true;
+		if (i)
+			t->end = min(start + CS35L43_TRIAL_NS, t->attempt + CS35L43_AMP_BOTH_NS);
+		/* amp-both is strict with both AMPs on: the sample's pair part. */
+		ret = cs35l43_pair_sample(t, i ? "amp-both" : "amp-left");
+		if (ret)
+			return ret;
+	}
+
+	/* Under the gate: LIVE from @begin, EP1 again, the first renewal and tick. */
+	scoped_guard(mutex, &rango_daily.gate) {
+		if (rango_daily.halted)
+			return -ECANCELED;
+		ret = cs35l43_cutoff_live(gen, begin) ?: cs35l43_ep1_check() ?:
+		      cs35l43_cutoff_renew(gen, begin, CS35L43_GUARD_SPAN_NS);
+		if (ret)
+			return ret;
+		atomic_set(&rango_daily.live, 1);
+		hrtimer_start(&rango_daily.timer, ns_to_ktime(begin + CS35L43_GUARD_TICK_NS),
+			      HRTIMER_MODE_ABS);
+	}
+	return 0;
+}
+
+/*
+ * Both sides requested, both clock points reached, nothing playing. Never
+ * hold the controls or DAPM locks for a stream of unbounded length: the
+ * level puts refuse from here until the verified stop, and the guard
+ * checks route and levels on every tick.
+ */
+static int cs35l43_daily_start(struct cs35l43_private *amp)
+{
+	struct cs35l43_private *l = rango_amps[0], *r = rango_amps[1];
+	struct cs35l43_trial t = {};
+	u64 gen = atomic64_read(&zero_generation);
+	bool halted;
+	int i, ret;
+
+	lockdep_assert_held(&rango_lock);
+	scoped_guard(mutex, &rango_daily.setup) {
+		if (rango_daily.active || rango_daily.puts || cs35l43_cutoff_latched())
+			return cs35l43_pair_off(amp, -EBUSY);
+		rango_daily.active = true;
+	}
+	rango_daily.gen = gen;
+	rango_daily.ticks = 0;
+	atomic_set(&rango_daily.missed, 0);
+	ret = cs35l43_ep1_bind() ?: cs35l43_ep1_check();
+	for (i = 0; !ret && i < ARRAY_SIZE(rango_amps); i++)
+		ret = cs35l43_daily_levels(rango_amps[i], false) ?:
+		      cs35l43_tdm_check(rango_amps[i], i);
+	for (i = 0; !ret && i < ARRAY_SIZE(rango_amps); i++)
+		ret = cs35l43_daily_levels(l, false) ?: cs35l43_daily_levels(r, false) ?:
+		      cs35l43_stream_valid(U64_MAX) ?:
+		      cs35l43_daily_step(prot_command(rango_amps[i], true));
+	if (!ret)
+		ret = cs35l43_daily_power(&t, gen);
+	if (!ret) {
+		dev_info(amp->dev, "daily stream on generation=%llu\n", gen);
+		return 0;
+	}
+	scoped_guard(mutex, &rango_daily.gate)
+		halted = rango_daily.halted;
+	/* Only a step refused by a controlled stop is no fault. */
+	if (ret == -ECANCELED && halted)
+		ret = 0;
+	if (t.armed)
+		return cs35l43_daily_stop(amp, ret);
+	cs35l43_ep1_unbind();
+	ret = cs35l43_pair_off(amp, ret);
+	scoped_guard(mutex, &rango_daily.setup)
+		rango_daily.active = false;
+	return ret;
+}
+
 static int cs35l43_amp_sync(struct cs35l43_private *amp)
 {
 	struct cs35l43_private *a;
@@ -2058,23 +2749,26 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 
 	lockdep_assert_held(&rango_lock);
 	if (!amp->amp_requested || !amp->clock_ready)
-		return cs35l43_pair_off(amp, 0);
+		return cs35l43_pair_stop(amp, 0);
+	/* A daily stream is checked by its guard alone, without the 5 s bound. */
+	if (rango_daily.active)
+		return 0;
 
 	/* Both delayed clock workers and both DAPM requests must agree. */
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 		a = rango_amps[i];
 		if (!a || !a->component || prot_preloaded(a->protection))
-			return cs35l43_pair_off(amp, -ENODEV);
+			return cs35l43_pair_stop(amp, -ENODEV);
 		if (!a->amp_requested || !a->clock_ready)
 			return 0;
 	}
 	if (rango_amps[0]->protection->playing != rango_amps[1]->protection->playing)
-		return cs35l43_pair_off(amp, -EIO);
+		return cs35l43_pair_stop(amp, -EIO);
 
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 		a = rango_amps[i];
 		if (a->amp_powered != a->protection->playing || prot_power(a) || prot_route(a))
-			return cs35l43_pair_off(amp, -EIO);
+			return cs35l43_pair_stop(amp, -EIO);
 	}
 	if (!amp->protection->playing) {
 		enum cs35l43_window_mode mode = CS35L43_WINDOW_NONE;
@@ -2084,7 +2778,7 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 			mode = rango_window.mode;
 		rango_window.mode = CS35L43_WINDOW_NONE;
 		if (mode == CS35L43_WINDOW_NONE)
-			return 0;
+			return cs35l43_daily_start(amp);
 		rango_window.used++;
 		for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 			if (ktime_get_boottime_ns() >= rango_amps[i]->clock_due +
@@ -2134,7 +2828,7 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 	}
 fail:
 	/* No dwell. Disclose the observations only after paired shutdown. */
-	ret = cs35l43_pair_off(amp, ret);
+	ret = cs35l43_pair_stop(amp, ret);
 report:
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 		if (ret)
@@ -2187,6 +2881,9 @@ static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
 
+	/* A power-down ends the daily guard first, outside rango_lock. */
+	if (event != SND_SOC_DAPM_POST_PMU)
+		cs35l43_daily_halt();
 	guard(mutex)(&rango_lock);
 	if (prot_sleeping())
 		return -EBUSY;
@@ -2251,12 +2948,19 @@ static void cs35l43_clock_work(struct work_struct *work)
 }
 
 /* The FE serializes clock edges. Never wait for work holding rango_lock. */
-int cs35l43_zero_tdm_clock(struct snd_soc_component *component, bool running)
+int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running)
 {
 	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
 
 	if (!running) {
-		cs35l43_cutoff_fire("clock stop");
+		/*
+		 * A controlled stop: a guarded stream shortens its deadline and
+		 * stops below; only a fixed window is fired here.
+		 */
+		cs35l43_daily_halt();
+		/* rango_lock is not taken here; a racing start sees halted. */
+		if (!READ_ONCE(rango_daily.active))
+			cs35l43_cutoff_fire("clock stop");
 		atomic64_inc(&zero_generation);
 		/* Invalidate first: no start until both cancels returned. */
 		scoped_guard(mutex, &rango_lock) {
@@ -2275,7 +2979,7 @@ int cs35l43_zero_tdm_clock(struct snd_soc_component *component, bool running)
 		if (prot_sleeping())
 			return 0;
 		cs35l43->clock_ready = false;
-		return cs35l43_pair_off(cs35l43, 0);
+		return cs35l43_pair_stop(cs35l43, 0);
 	}
 	if (prot_sleeping())
 		return -EBUSY;
@@ -2293,6 +2997,12 @@ int cs35l43_zero_tdm_clock(struct snd_soc_component *component, bool running)
 	/* A new stream: the attempts of the previous one do not carry over. */
 	cs35l43->protection->play_attempted = false;
 	cs35l43->protection->pause_attempted = false;
+	/* A new stream: its own stop. */
+	if (!rango_amps[0]->clock_pending && !rango_amps[1]->clock_pending &&
+	    !rango_daily.active) {
+		scoped_guard(mutex, &rango_daily.gate)
+			rango_daily.halted = false;
+	}
 	cs35l43->protection->epoch = atomic64_read(&zero_generation);
 	cs35l43->clock_due = ktime_get_boottime_ns() + 3000 * NSEC_PER_MSEC;
 	/* Retain the media delay. No PLL lock claim with GLOBAL clear. */
@@ -2302,7 +3012,7 @@ int cs35l43_zero_tdm_clock(struct snd_soc_component *component, bool running)
 	hrtimer_start(&cs35l43->clock_timer, ns_to_ktime(cs35l43->clock_due), HRTIMER_MODE_ABS);
 	return 0;
 }
-EXPORT_SYMBOL_GPL(cs35l43_zero_tdm_clock);
+EXPORT_SYMBOL_GPL(cs35l43_set_tdm_clock);
 
 static const char * const cs35l43_window_names[] = {
 	[CS35L43_WINDOW_NONE] = "none",
@@ -3235,7 +3945,7 @@ static void cs35l43_component_remove(struct snd_soc_component *component)
 		cs35l43->component = NULL;
 		cs35l43->amp_requested = false;
 	}
-	cs35l43_zero_tdm_clock(component, false);
+	cs35l43_set_tdm_clock(component, false);
 	wm_adsp2_component_remove(&cs35l43->dsp, component);
 }
 
@@ -3448,14 +4158,18 @@ static void cs35l43_pair_leave(struct cs35l43_private *amp)
 	unsigned int side = spi_get_chipselect(amp->protection->spi, 0);
 
 	/* Never wait for rango_lock with the cutoff armed. */
-	cs35l43_cutoff_fire("remove");
+	if (READ_ONCE(rango_daily.active))
+		cs35l43_cutoff_trip("remove");
+	else
+		cs35l43_cutoff_fire("remove");
+	cs35l43_daily_halt();
 	atomic64_inc(&zero_generation);
 	guard(mutex)(&rango_lock);
 	if (rango_amps[side] == amp) {
 		amp->clock_pending = false;
 		amp->protection->tdm_running = false;
 		amp->clock_ready = false;
-		cs35l43_pair_off(amp, 0);
+		cs35l43_pair_stop(amp, 0);
 		rango_amps[side] = NULL;
 	}
 }
@@ -3661,6 +4375,21 @@ static int cs35l43_reset_arm(u64 deadline)
 		return ret;
 
 	return cs35l43_cutoff_arm(rango_reset.gpio, deadline);
+}
+
+static int cs35l43_reset_guard(u64 gen, u64 deadline)
+{
+	int ret;
+
+	lockdep_assert_held(&rango_lock);
+	guard(mutex)(&rango_reset_lock);
+	if (rango_reset.members != (BIT(0) | BIT(1)))
+		return -ENODEV;
+	ret = cs35l43_reset_sample(rango_reset.gpio, 1);
+	if (ret)
+		return ret;
+
+	return cs35l43_cutoff_guard(rango_reset.gpio, gen, deadline);
 }
 
 static int cs35l43_reset_get(struct device *dev)

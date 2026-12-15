@@ -1220,7 +1220,8 @@ static ssize_t protection_show(struct device *dev, struct device_attribute *attr
 	int len;
 
 	guard(mutex)(&rango_lock);
-	if (prot_sleeping())
+	/* The daily guard owns a running stream; never stop it from here. */
+	if (prot_sleeping() || prot_daily_active())
 		return -EBUSY;
 	if (prot_preloaded(p) || prot_peak_check(amp) || p->playing != amp->amp_powered ||
 	    prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, amp->amp_powered) ||

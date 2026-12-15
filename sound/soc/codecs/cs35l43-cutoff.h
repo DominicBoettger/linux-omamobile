@@ -14,7 +14,7 @@ int cs35l43_cutoff_init(void);
 void cs35l43_cutoff_exit(void);
 int cs35l43_cutoff_arm(struct gpio_desc *reset, u64 deadline_ns);
 int cs35l43_cutoff_guard(struct gpio_desc *reset, u64 generation, u64 deadline_ns);
-int cs35l43_cutoff_live(u64 generation);
+int cs35l43_cutoff_live(u64 generation, u64 since);
 int cs35l43_cutoff_renew(u64 generation, u64 begin, u64 span);
 void cs35l43_cutoff_stopping(u64 span);
 int cs35l43_cutoff_disarm(u64 limit);

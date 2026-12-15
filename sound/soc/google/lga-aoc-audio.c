@@ -1217,7 +1217,7 @@ static int lga_aoc_amp_clock(struct lga_aoc_stream *st, bool running)
 
 	/* Always attempt both shutdowns, even if the first one fails. */
 	for_each_rtd_codec_dais(audio->tdm0, i, dai) {
-		int err = cs35l43_zero_tdm_clock(dai->component, running);
+		int err = cs35l43_set_tdm_clock(dai->component, running);
 
 		if (err) {
 			dev_err(dai->dev, "TDM0 clock %s failed: %d\n",
