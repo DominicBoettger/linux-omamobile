@@ -195,6 +195,7 @@ struct brcmf_bus {
 	struct list_head list;
 };
 
+void brcmf_bus_block_reset_work(struct brcmf_bus *bus_if);
 void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if);
 void brcmf_bus_allow_reset_work(struct brcmf_bus *bus_if);
 
