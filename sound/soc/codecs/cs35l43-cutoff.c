@@ -202,14 +202,12 @@ static enum hrtimer_restart cutoff_expired(struct hrtimer *timer)
 
 /*
  * A sleep transition must never start with the cutoff armed, firing or
- * latched. A guarded stream refuses it and keeps playing, as does a disarm
- * in progress: the robust PM chain does not call a failed notifier back,
- * so nothing is blocked for those.
- * The cutoff is armed only through cs35l43_cutoff_guard(), so ARMED without
- * a guard phase is an inconsistent state: fire it as a safety shutdown,
- * wait a bounded time for the edge, and refuse the transition in every case
- * where the cutoff was used without a verified shutdown: the edge does not
- * prove retention across sleep.
+ * latched. The guarded stream refuses it and keeps playing, as does a
+ * disarm in progress: the robust PM chain does not call a failed notifier
+ * back, so nothing is blocked for those.
+ * Otherwise block new arms, wait a bounded time for an edge in progress, and
+ * refuse the transition in every case where the cutoff was used without a
+ * verified shutdown: the edge does not prove retention across sleep.
  */
 static int cutoff_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
@@ -223,22 +221,20 @@ static int cutoff_pm_notify(struct notifier_block *nb, unsigned long action, voi
 	case PM_SUSPEND_PREPARE:
 		spin_lock_irqsave(&cutoff.pm_lock, flags);
 		/*
-		 * A guarded stream or a disarm deciding on another CPU refuses
+		 * The guarded stream or a disarm deciding on another CPU refuses
 		 * the transition before anything is blocked: a failed notifier
 		 * is not called back, so pm_blocked would never be cleared.
 		 */
 		raw_spin_lock(&cutoff.guard_lock);
 		state = atomic_read(&cutoff.state);
-		busy = state == CUTOFF_DISARMING ||
-		       (state == CUTOFF_ARMED && cutoff.phase != GUARD_OFF);
+		busy = state == CUTOFF_ARMED || state == CUTOFF_DISARMING;
 		if (busy) {
 			raw_spin_unlock(&cutoff.guard_lock);
 			spin_unlock_irqrestore(&cutoff.pm_lock, flags);
 			return notifier_from_errno(-EBUSY);
 		}
-		/* Still under guard_lock: a disarm cannot decide in between. */
+		/* Still under guard_lock: no arm or disarm in between. */
 		cutoff.pm_blocked = true;
-		cutoff_claim("system sleep");
 		raw_spin_unlock(&cutoff.guard_lock);
 		spin_unlock_irqrestore(&cutoff.pm_lock, flags);
 
@@ -263,8 +259,18 @@ static int cutoff_pm_notify(struct notifier_block *nb, unsigned long action, voi
 	}
 }
 
-static int cutoff_arm(struct gpio_desc *reset, u64 deadline_ns,
-		      enum cs35l43_cutoff_phase phase, u64 generation)
+/**
+ * cs35l43_cutoff_guard() - arm the guarded mode before powering up the pair
+ * @reset: the pair's reset descriptor, verified as output and high
+ * @generation: the stream generation the guard belongs to
+ * @deadline_ns: absolute CLOCK_BOOTTIME deadline for the start, up to the
+ *		 confirmed amplifier pair, independent of any later renewal
+ *
+ * Return: 0 if armed, -EINVAL if @reset is not the descriptor handed over
+ * at join, -EIO if latched, -EBUSY during a system sleep transition or
+ * while another window is open, -ETIME if the deadline has already passed.
+ */
+int cs35l43_cutoff_guard(struct gpio_desc *reset, u64 generation, u64 deadline_ns)
 {
 	unsigned long flags;
 	int ret = 0;
@@ -281,7 +287,7 @@ static int cutoff_arm(struct gpio_desc *reset, u64 deadline_ns,
 	} else {
 		raw_spin_lock(&cutoff.guard_lock);
 		WRITE_ONCE(cutoff.deadline, deadline_ns);
-		cutoff.phase = phase;
+		cutoff.phase = GUARD_STARTING;
 		cutoff.generation = generation;
 		cutoff.last_begin = 0;
 		cutoff.armed_at = ktime_get_boottime_ns();
@@ -292,22 +298,6 @@ static int cutoff_arm(struct gpio_desc *reset, u64 deadline_ns,
 	spin_unlock_irqrestore(&cutoff.pm_lock, flags);
 
 	return ret;
-}
-
-/**
- * cs35l43_cutoff_guard() - arm the guarded mode before powering up the pair
- * @reset: the pair's reset descriptor, verified as output and high
- * @generation: the stream generation the guard belongs to
- * @deadline_ns: absolute CLOCK_BOOTTIME deadline for the start, up to the
- *		 confirmed amplifier pair, independent of any later renewal
- *
- * Return: 0 if armed, -EINVAL if @reset is not the descriptor handed over
- * at join, -EIO if latched, -EBUSY during a system sleep transition or
- * while another window is open, -ETIME if the deadline has already passed.
- */
-int cs35l43_cutoff_guard(struct gpio_desc *reset, u64 generation, u64 deadline_ns)
-{
-	return cutoff_arm(reset, deadline_ns, GUARD_STARTING, generation);
 }
 
 /**
@@ -438,9 +428,9 @@ int cs35l43_cutoff_disarm(u64 limit)
 		raw_spin_unlock_irqrestore(&cutoff.guard_lock, flags);
 		return -ETIMEDOUT;
 	}
-	/* A guarded stream disarms only from a stop, never while LIVE. */
+	/* The guarded stream disarms only from a stop, never while LIVE. */
 	done = ktime_get_boottime_ns() < min(limit, cutoff.deadline) &&
-	       (cutoff.phase == GUARD_OFF || cutoff.phase == GUARD_STOPPING);
+	       cutoff.phase == GUARD_STOPPING;
 	if (!done && atomic_cmpxchg(&cutoff.state, CUTOFF_DISARMING, CUTOFF_FIRING) ==
 		     CUTOFF_DISARMING) {
 		cutoff.reason = "late disarm";
