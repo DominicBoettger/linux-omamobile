@@ -120,6 +120,7 @@ static struct {
 	bool was_warm;		/* rango_lock: common history before this start */
 	unsigned int played;	/* rango_lock: completed PLAYs in this start */
 	bool cancelled;		/* rango_lock: a halt refused a step or sample */
+	bool ended;		/* rango_lock: an EP1 check of this pass refused the end */
 	bool starting;		/* rango_lock: a start runs, its guard does not yet */
 	atomic_t live;		/* guard ticks allowed */
 	atomic_t missed;	/* ticks that found the guard work still pending */
@@ -142,7 +143,10 @@ static struct {
 	u64 first_at, run_at;	/* the first advance of @read; of its current run */
 	u64 run_from;		/* @read after the first advance of that run */
 	u64 second;		/* the bytes of a second of the stream */
+	u64 oldest;		/* the highest age of @read_at that a check passed */
 	unsigned int run;	/* advances of @read without a gap */
+	bool ended;		/* all data was read; final, even if more is written */
+	bool end_sent;		/* the stop for it was handed over */
 	int error;
 } rango_ep1;
 
@@ -2091,6 +2095,8 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 /* The AoC reads a period every 10 ms; clients write in quanta up to ~21 ms. */
 #define CS35L43_EP1_READ_NS	(20 * NSEC_PER_MSEC)
 #define CS35L43_EP1_WRITE_NS	(100 * NSEC_PER_MSEC)
+/* Nothing left to read for so long: the stream has ended, before its stop. */
+#define CS35L43_EP1_END_NS	(15 * NSEC_PER_MSEC)
 /*
  * A start needs this many advances of the AoC's reading in a row, over real
  * time, and that much of the stream after the first. It shows that the AoC
@@ -2131,6 +2137,9 @@ void cs35l43_ep1_begin(u64 epoch, u64 second)
 		rango_ep1.run_from = 0;
 		rango_ep1.run = 0;
 		rango_ep1.second = second;
+		rango_ep1.oldest = 0;
+		rango_ep1.ended = false;
+		rango_ep1.end_sent = false;
 		rango_ep1.error = second ? 0 : -EINVAL;
 	} else {
 		rango_ep1.error = -EPROTO;
@@ -2234,6 +2243,82 @@ void cs35l43_ep1_read(u64 epoch, u64 before, u64 total)
 }
 EXPORT_SYMBOL_GPL(cs35l43_ep1_read);
 
+static void cs35l43_ep1_end(void);
+
+/*
+ * Under rango_ep1.lock: the stream has read all its data and nothing came
+ * for longer than a turn of the AoC. Final once found: data written later
+ * belongs to a stream whose stop is on its way.
+ */
+static bool cs35l43_ep1_at_end(u64 now)
+{
+	if (rango_ep1.read && rango_ep1.read == rango_ep1.written &&
+	    (now - rango_ep1.read_at >= CS35L43_EP1_END_NS ||
+	     now - rango_ep1.written_at >= CS35L43_EP1_WRITE_NS))
+		rango_ep1.ended = true;
+	return rango_ep1.ended;
+}
+
+/**
+ * cs35l43_ep1_ended() - whether a card playback stream is at its end
+ * @epoch: the stream, as given to cs35l43_ep1_begin()
+ *
+ * Asked by the card right before each write, so that no data revives a stream
+ * which no check has looked at since it ran empty. If true, the pair's stop
+ * is on its way and the card takes no more data for the stream. May sleep.
+ */
+bool cs35l43_ep1_ended(u64 epoch)
+{
+	bool end = false;
+
+	scoped_guard(raw_spinlock_irqsave, &rango_ep1.lock) {
+		if (epoch != rango_ep1.epoch)
+			return false;
+		if (epoch != rango_ep1.bound)
+			return rango_ep1.ended;
+		if (!rango_ep1.error)
+			cs35l43_ep1_at_end(ktime_get_boottime_ns());
+		end = rango_ep1.ended;
+	}
+	if (end)
+		cs35l43_ep1_end();
+	return end;
+}
+EXPORT_SYMBOL_GPL(cs35l43_ep1_ended);
+
+/**
+ * cs35l43_ep1_idle() - the AoC has read nothing since the last look
+ * @epoch: the stream, as given to cs35l43_ep1_begin()
+ * @before: BOOTTIME taken before the ring's read counter was read
+ *
+ * With data left this is a fault at the age every check refuses, without
+ * waiting for the guard's next tick. With none left the sound is over and
+ * its stop has not come yet: the pair is stopped here as a controlled stop
+ * does it. That is all an empty ring may ever cause. It proves no reading,
+ * so no start and no renewal may rest on it, and the decision stands for the
+ * stream even if its client writes on.
+ */
+void cs35l43_ep1_idle(u64 epoch, u64 before)
+{
+	bool trip = false, end = false;
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&rango_ep1.lock, flags);
+	if (epoch && epoch == rango_ep1.epoch && epoch == rango_ep1.bound &&
+	    !rango_ep1.error && rango_ep1.read && before > rango_ep1.read_at &&
+	    before >= rango_ep1.written_at) {
+		end = cs35l43_ep1_at_end(before);
+		if (!end && before - rango_ep1.read_at >= CS35L43_EP1_READ_NS)
+			trip = cs35l43_ep1_error(-ENODATA);
+	}
+	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
+	if (trip)
+		cs35l43_cutoff_trip("EP1");
+	else if (end)
+		cs35l43_ep1_end();
+}
+EXPORT_SYMBOL_GPL(cs35l43_ep1_idle);
+
 /**
  * cs35l43_ep1_write() - the publication of a card playback stream
  * @epoch: the stream, as given to cs35l43_ep1_begin()
@@ -2268,6 +2353,12 @@ void cs35l43_ep1_fault(u64 epoch, int err)
 }
 EXPORT_SYMBOL_GPL(cs35l43_ep1_fault);
 
+static u64 cs35l43_ep1_oldest(void)
+{
+	guard(raw_spinlock_irqsave)(&rango_ep1.lock);
+	return rango_ep1.oldest;
+}
+
 static void cs35l43_ep1_unbind(void)
 {
 	unsigned long flags;
@@ -2281,6 +2372,9 @@ static void cs35l43_ep1_unbind(void)
  * The bound stream still advances both ways, without error: no zero
  * totals, consumption never ahead of publication, and both stamps fresh.
  * The time is taken under the lock, so that every stored stamp precedes it.
+ * -ESTRPIPE with rango_daily.ended: the stream has read all its data. That
+ * is no fault, but nothing goes on from there: the caller stops the pair. The
+ * same error from anywhere else does not set the flag.
  */
 static int cs35l43_ep1_validate(bool prearm)
 {
@@ -2303,11 +2397,16 @@ static int cs35l43_ep1_validate(bool prearm)
 	else if (prearm && rango_ep1.stopping) {
 		rango_daily.cancelled = true;
 		ret = -ECANCELED;
+	} else if (cs35l43_ep1_at_end(now)) {
+		rango_daily.ended = true;
+		ret = -ESTRPIPE;
 	} else if (now - rango_ep1.read_at >= CS35L43_EP1_READ_NS ||
-		 now - rango_ep1.written_at >= CS35L43_EP1_WRITE_NS)
+		   now - rango_ep1.written_at >= CS35L43_EP1_WRITE_NS)
 		ret = -ENODATA;
 	else
 		ret = 0;
+	if (!ret)
+		rango_ep1.oldest = max(rango_ep1.oldest, now - rango_ep1.read_at);
 	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
 	return ret;
 }
@@ -2790,6 +2889,9 @@ static int cs35l43_daily_stop(struct cs35l43_private *amp, int fault)
 	rango_daily.rx = false;
 	dev_info(amp->dev, "%s stream off: %d generation=%llu ticks=%llu missed=%d\n",
 		 name, ret, rango_daily.gen, rango_daily.ticks, atomic_read(&rango_daily.missed));
+	dev_info(amp->dev, "%s oldest EP1 reading at a check: %llu us old, limit %llu us\n",
+		 name, div_u64(cs35l43_ep1_oldest(), NSEC_PER_USEC),
+		 div_u64(CS35L43_EP1_READ_NS, NSEC_PER_USEC));
 	cs35l43_report_flush(amp, t, !ret);
 	return ret;
 }
@@ -2877,6 +2979,8 @@ static void cs35l43_daily_fault(int err)
  * again at the renewal itself. Every failed check latches, also one that
  * runs into a controlled stop: a stop changes nothing a check reads before
  * it holds rango_lock. Only the renewal itself is skipped after a halt.
+ * A stream that has read all its data is no fault: it is stopped instead of
+ * renewed, and the deadline bounds that stop.
  */
 static void cs35l43_guard_work(struct work_struct *work)
 {
@@ -2886,6 +2990,7 @@ static void cs35l43_guard_work(struct work_struct *work)
 	guard(mutex)(&rango_lock);
 	if (!atomic_read(&rango_daily.live))
 		return;
+	rango_daily.ended = false;
 	ret = cs35l43_guard_check(&begin);
 	if (!ret) {
 		scoped_guard(mutex, &rango_daily.gate) {
@@ -2899,7 +3004,10 @@ static void cs35l43_guard_work(struct work_struct *work)
 		rango_daily.ticks++;
 		return;
 	}
-	cs35l43_daily_fault(ret);
+	if (ret == -ESTRPIPE && rango_daily.ended)
+		cs35l43_ep1_end();
+	else
+		cs35l43_daily_fault(ret);
 }
 
 /* Only queues the work; a tick that finds it still pending is counted. */
@@ -2914,6 +3022,8 @@ static enum hrtimer_restart cs35l43_guard_tick(struct hrtimer *timer)
 }
 
 static void cs35l43_start_work(struct kthread_work *work);
+static void cs35l43_end_work(struct kthread_work *work);
+static struct cs35l43_stop rango_end;
 
 /*
  * A start reads its way through a 30 ms deadline and sleeps in every
@@ -2932,6 +3042,7 @@ int cs35l43_daily_init(void)
 	sched_set_fifo_low(worker->task);
 	rango_daily.starter = worker;
 	kthread_init_work(&rango_daily.start, cs35l43_start_work);
+	kthread_init_work(&rango_end.work, cs35l43_end_work);
 	raw_spin_lock_init(&rango_ep1.lock);
 	mutex_init(&rango_daily.gate);
 	mutex_init(&rango_daily.setup);
@@ -3441,6 +3552,11 @@ static int cs35l43_start_failed(struct cs35l43_private *amp, struct cs35l43_tria
 			cs35l43_cutoff_stopping(CS35L43_STOP_NS);
 		ret = 0;
 	}
+	/* An EP1 check found the end of the data: a controlled stop as well. */
+	if (ret == -ESTRPIPE && rango_daily.ended) {
+		cs35l43_daily_halt(NULL);
+		ret = 0;
+	}
 	if (t->armed)
 		return cs35l43_daily_stop(amp, ret);
 	ret = cs35l43_pair_off(amp, ret);
@@ -3587,6 +3703,7 @@ static int cs35l43_daily_start(struct cs35l43_private *amp)
 	rango_daily.starting = true;
 	rango_daily.played = 0;
 	rango_daily.cancelled = false;
+	rango_daily.ended = false;
 	for (i = 0; !ret && i < ARRAY_SIZE(rango_amps); i++)
 		ret = cs35l43_daily_levels(rango_amps[i], false) ?:
 		      cs35l43_tdm_check(rango_amps[i], i);
@@ -3687,6 +3804,7 @@ static int cs35l43_receiver_start(struct cs35l43_private *amp)
 	atomic_set(&rango_daily.missed, 0);
 	rango_daily.starting = true;
 	rango_daily.cancelled = false;
+	rango_daily.ended = false;
 	ret = cs35l43_receiver_levels(l, false) ?: cs35l43_tdm_check(l, 0) ?:
 	      cs35l43_stream_valid(U64_MAX);
 	if (!ret) {
@@ -3851,6 +3969,31 @@ static struct cs35l43_stop *cs35l43_stop_enter(struct kthread_work *work)
 	}
 	cs35l43_daily_drain();
 	return stop;
+}
+
+/* The stop of a stream that ended before its card stopped it. */
+static void cs35l43_end_work(struct kthread_work *work)
+{
+	struct cs35l43_stop *stop = cs35l43_stop_enter(work);
+
+	guard(mutex)(&rango_lock);
+	if (rango_daily.active && rango_amps[0])
+		stop->ret = cs35l43_pair_stop(rango_amps[0], 0);
+}
+
+/*
+ * Once per stream, from the card's reader or the guard work; never waits. The
+ * card's own stop waits for both and for whatever is queued on the thread, so
+ * a new stream only comes behind this stop.
+ */
+static void cs35l43_ep1_end(void)
+{
+	scoped_guard(raw_spinlock_irqsave, &rango_ep1.lock) {
+		if (rango_ep1.end_sent)
+			return;
+		rango_ep1.end_sent = true;
+	}
+	cs35l43_daily_halt(&rango_end);
 }
 
 static int cs35l43_request(struct cs35l43_private *amp, int event)
