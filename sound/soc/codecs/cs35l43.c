@@ -1538,10 +1538,18 @@ static int cs35l43_tdm_check(struct cs35l43_private *amp, unsigned int side)
 
 static int cs35l43_reset_guard(u64 gen, u64 deadline);
 
+#define CS35L43_OBS_STS	BIT(0)
+#define CS35L43_OBS_EN	BIT(1)
+#define CS35L43_OBS_WINDOW	BIT(2)
+
 struct cs35l43_observation {
 	struct prot_window window;
 	const char *phase;
 	u32 sts, en;
+	/* Taken around the sample; @valid: the reads that succeeded. */
+	u64 begin, end;
+	int rc;
+	u8 valid;
 };
 
 struct cs35l43_pause_sample {
@@ -1659,12 +1667,23 @@ static int cs35l43_pair_observe(struct cs35l43_trial *t, struct cs35l43_observat
 }
 
 /*
+ * The right amp in earpiece mode: never powered by the driver, its
+ * GLOBAL and AMP EN clear (prot_blocks() compares GLOBAL with the driver's
+ * own power state, so that state is checked first).
+ */
+static int cs35l43_right_off(struct cs35l43_private *r, u64 end)
+{
+	return r->amp_powered ? -EIO : prot_blocks(r, false, end);
+}
+
+/*
  * An earpiece sample: the right amp off (GLOBAL 0, AMP EN 0), the left as
- * a pair sample without PLAY. The firmware stays in its pre-PLAY state 1.
- * CLOCK_OK must read 0 while GLOBAL is clear, so a 1 after GLOBAL is a new
- * edge of this trial; a word that is 1 before GLOBAL stops the start.
- * Strict (confirm and from the AMP attempt on): PLL lock and CLOCK_OK.
- * Once seen, lock and CLOCK_OK hold. The DSP EN word is recorded only.
+ * a pair sample without PLAY. Without PLAY nothing is known of the
+ * firmware's state and last command (X2 before PLAY: 0 and 0): both are
+ * recorded only, as the DSP EN word. CLOCK_OK must read 0 while GLOBAL is
+ * clear, so a 1 after GLOBAL is a new edge of this trial; a word that is 1
+ * before GLOBAL stops the start. Strict (confirm and from the AMP attempt
+ * on): PLL lock and CLOCK_OK. Once seen, lock and CLOCK_OK hold.
  */
 static int cs35l43_receiver_observe(struct cs35l43_trial *t, struct cs35l43_observation *s,
 				    const char *phase)
@@ -1678,7 +1697,7 @@ static int cs35l43_receiver_observe(struct cs35l43_trial *t, struct cs35l43_obse
 	s[0].phase = phase;
 	s[1].phase = phase;
 	ret = cs35l43_trial_valid(t->end) ?:
-	      prot_blocks(r, false, t->end) ?:
+	      cs35l43_right_off(r, t->end) ?:
 	      cs35l43_trial_valid(t->end) ?:
 	      prot_blocks(l, t->enabled[0], t->end) ?:
 	      prot_live_until(l->protection, t->end) ?:
@@ -1689,6 +1708,7 @@ static int cs35l43_receiver_observe(struct cs35l43_trial *t, struct cs35l43_obse
 	ret = regmap_read_bypassed(l->regmap, CS35L43_IRQ1_STS_2, &s->sts);
 	if (ret)
 		return ret;
+	s->valid |= CS35L43_OBS_STS;
 	lock = (s->sts & 0x107) == 7;
 	ret = cs35l43_trial_valid(t->end);
 	if (ret)
@@ -1697,12 +1717,14 @@ static int cs35l43_receiver_observe(struct cs35l43_trial *t, struct cs35l43_obse
 	ret = regmap_read_bypassed(l->protection->dsp.regmap, 0x02801030, &s->en);
 	if (ret)
 		return ret;
+	s->valid |= CS35L43_OBS_EN;
 	if (s->en > 0xffffff)
 		return -EPROTO;
 	ret = cs35l43_trial_valid(t->end) ?: prot_window_read(l->protection, w);
 	if (ret)
 		return ret;
-	if (w->last != 1 || w->state != 1 || w->clock > 1)
+	s->valid |= CS35L43_OBS_WINDOW;
+	if (w->clock > 1)
 		return -EPROTO;
 	if (!l->amp_powered)
 		return w->clock ? -EPROTO : cs35l43_trial_valid(t->end);
@@ -1722,8 +1744,11 @@ static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
 	if (t->count >= (t->attempt ? ARRAY_SIZE(t->samples) : 8))
 		return -ETIMEDOUT;
 	s = t->samples[t->count++];
-	return rango_daily.rx ? cs35l43_receiver_observe(t, s, phase) :
-	       cs35l43_pair_observe(t, s, phase);
+	s->begin = ktime_get_boottime_ns();
+	s->rc = rango_daily.rx ? cs35l43_receiver_observe(t, s, phase) :
+		cs35l43_pair_observe(t, s, phase);
+	s->end = ktime_get_boottime_ns();
+	return s->rc;
 }
 
 /* The last live EINT2 sample precedes the intentional PDN edge. */
@@ -2139,6 +2164,34 @@ static int cs35l43_daily_finish(int ret)
 	return ret;
 }
 
+/* The left amp after an earpiece stop: one sample, recorded only. */
+static void cs35l43_receiver_after(struct cs35l43_private *l)
+{
+	struct cs35l43_observation s = { .phase = "off" };
+	int ret;
+
+	s.begin = ktime_get_boottime_ns();
+	ret = regmap_read_bypassed(l->regmap, CS35L43_IRQ1_STS_2, &s.sts);
+	if (!ret) {
+		s.valid |= CS35L43_OBS_STS;
+		ret = regmap_read_bypassed(l->protection->dsp.regmap, 0x02801030, &s.en);
+	}
+	if (!ret) {
+		s.valid |= CS35L43_OBS_EN;
+		ret = prot_window_read(l->protection, &s.window);
+	}
+	if (!ret)
+		s.valid |= CS35L43_OBS_WINDOW;
+	s.end = ktime_get_boottime_ns();
+	dev_info(l->dev,
+		 "earpiece sample off generation=%llu rc=%d span=%llu valid=%x sts=%x en=%x state=%u last=%u clock=%u\n",
+		 rango_daily.gen, ret, s.end - s.begin, s.valid,
+		 s.valid & CS35L43_OBS_STS ? s.sts : 0, s.valid & CS35L43_OBS_EN ? s.en : 0,
+		 s.valid & CS35L43_OBS_WINDOW ? s.window.state : 0,
+		 s.valid & CS35L43_OBS_WINDOW ? s.window.last : 0,
+		 s.valid & CS35L43_OBS_WINDOW ? s.window.clock : 0);
+}
+
 /*
  * The paired stop of a daily stream, under rango_lock: AMP off on both
  * sides before PAUSE under GLOBAL, then PDN with PDN_DONE, GLOBAL off and
@@ -2154,6 +2207,20 @@ static int cs35l43_daily_stop(struct cs35l43_private *amp, int fault)
 
 	lockdep_assert_held(&rango_lock);
 	atomic_set(&rango_daily.live, 0);
+	/*
+	 * An earpiece stream never powers the right amp: found on at the stop
+	 * (after the last tick) it is a fault, latched before the write below
+	 * would hide it.
+	 */
+	if (rango_daily.rx && rango_amps[1]) {
+		err = cs35l43_right_off(rango_amps[1], 0);
+		if (err) {
+			cs35l43_cutoff_trip("earpiece right");
+			dev_err(rango_amps[1]->dev, "earpiece stop: right amplifier not off: %d\n",
+				err);
+			ret = ret ?: err;
+		}
+	}
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 		if (!rango_amps[i]) {
 			ret = ret ?: -ENODEV;
@@ -2173,6 +2240,8 @@ static int cs35l43_daily_stop(struct cs35l43_private *amp, int fault)
 	if (!ret && !rango_daily.rx)
 		ret = cs35l43_trial_pause(&t);
 	ret = cs35l43_pair_off(amp, ret);
+	if (rango_daily.rx && rango_amps[0])
+		cs35l43_receiver_after(rango_amps[0]);
 	ret = cs35l43_daily_finish(ret);
 	scoped_guard(mutex, &rango_daily.setup)
 		rango_daily.active = false;
@@ -2494,7 +2563,7 @@ static int cs35l43_receiver_power(struct cs35l43_trial *t, u64 gen)
 	int ret;
 
 	ret = cs35l43_ep1_check() ?: cs35l43_receiver_levels(l, false) ?:
-	      prot_blocks(r, false, 0);
+	      cs35l43_right_off(r, 0);
 	if (ret)
 		return ret;
 	start = ktime_get_boottime_ns();
@@ -2564,20 +2633,30 @@ static int cs35l43_receiver_power(struct cs35l43_trial *t, u64 gen)
 }
 
 /* Every left sample of an earpiece start: lock, DSP EN, state, CLOCK_OK. */
+/*
+ * One line per sample: its read result, its times from the first sample's
+ * begin and only the values whose read succeeded (@valid: STS2 1, DSP EN 2,
+ * window 4); a value not read stays out of every edge.
+ */
 static void cs35l43_receiver_report(struct cs35l43_private *l, struct cs35l43_trial *t, int ret)
 {
-	char buf[400];
+	u64 base = t->count ? t->samples[0][0].begin : 0;
 	unsigned int i;
-	int n = 0;
 
-	buf[0] = 0;
 	for (i = 0; i < t->count && i < ARRAY_SIZE(t->samples); i++) {
 		struct cs35l43_observation *s = &t->samples[i][0];
 
-		n += scnprintf(buf + n, sizeof(buf) - n, " %s=%x/%x/%u/%u",
-			       s->phase ?: "-", s->sts, s->en, s->window.state, s->window.clock);
+		dev_info(l->dev,
+			 "earpiece sample %u generation=%llu %s rc=%d at=%llu..%llu valid=%x sts=%x en=%x state=%u last=%u clock=%u\n",
+			 i, rango_daily.gen, s->phase ?: "-", s->rc, s->begin - base, s->end - base,
+			 s->valid, s->valid & CS35L43_OBS_STS ? s->sts : 0,
+			 s->valid & CS35L43_OBS_EN ? s->en : 0,
+			 s->valid & CS35L43_OBS_WINDOW ? s->window.state : 0,
+			 s->valid & CS35L43_OBS_WINDOW ? s->window.last : 0,
+			 s->valid & CS35L43_OBS_WINDOW ? s->window.clock : 0);
 	}
-	dev_info(l->dev, "earpiece start %d generation=%llu:%s\n", ret, rango_daily.gen, buf);
+	dev_info(l->dev, "earpiece start %d generation=%llu samples=%u\n",
+		 ret, rango_daily.gen, t->count);
 }
 
 /*
@@ -2688,18 +2767,27 @@ static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
 
+	bool right = !cs35l43_left(cs35l43);
+
 	/*
-	 * A power-down ends the daily guard first, outside rango_lock; so does
-	 * a right request in earpiece mode, which stops the left stream. The
-	 * mode cannot change while a stream is active.
+	 * A power-down ends the daily guard first, outside rango_lock. In
+	 * earpiece mode the right amp never halts the left stream: any event
+	 * of it over that stream is a fault, latched below. The mode cannot
+	 * change while a stream is active.
 	 */
-	if (event != SND_SOC_DAPM_POST_PMU ||
-	    (READ_ONCE(rango_daily.receiver) && !cs35l43_left(cs35l43)))
+	if (event != SND_SOC_DAPM_POST_PMU && !(right && READ_ONCE(rango_daily.receiver)))
 		cs35l43_daily_halt();
 	guard(mutex)(&rango_lock);
 	if (prot_sleeping())
 		return -EBUSY;
 	cs35l43->amp_requested = event == SND_SOC_DAPM_POST_PMU;
+	if (right && rango_daily.receiver && rango_daily.active) {
+		/* Latch first, as cs35l43_daily_fault() logs after the cutoff. */
+		cs35l43_daily_fault(-EPERM);
+		dev_err(cs35l43->dev, "earpiece mode: right amplifier event %d over the stream\n",
+			event);
+		return -EPERM;
+	}
 	return cs35l43_amp_sync(cs35l43);
 }
 
