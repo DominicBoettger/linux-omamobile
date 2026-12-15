@@ -344,6 +344,17 @@ struct lga_aoc_stream {
 	u64 published;
 	/* Playback on the speakers: this stream's number for the amplifiers */
 	u64 ep1_epoch;
+	/*
+	 * AoC obligations: each is set before its command goes out and
+	 * cleared only by a confirmed reply, so that an unanswered command is
+	 * owed its undo. active_in_aoc and powered_mics follow the same rule.
+	 * stop_error keeps the first failed undo until every obligation is
+	 * confirmed; no prepare and no system sleep before that.
+	 */
+	bool unbind_pending;
+	bool idle_pending;
+	u8 pending_sink;
+	int stop_error;
 	u32 rd_last;		/* the ring's DOWN read counter, last seen */
 	u64 period_seen;	/* periods reported since prepare */
 	u32 mbox_seen;		/* the ring mailbox's signal count, last seen */
@@ -623,6 +634,39 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 	ssize_t ret;
 	int i;
 	u8 seq;
+	/*
+	 * The commands whose reply confirms an obligation or a level are
+	 * bound strictly to their own complete reply: a clean queue before
+	 * the request, the exact request length on the wire, and the reply's
+	 * header. An undo goes out even after a stale queue, but only a clean
+	 * one confirms it.
+	 */
+	bool stopping = is_input && (cmd_id == LGA_AOC_CMD_IN_AP_STOP ||
+				     cmd_id == LGA_AOC_CMD_IN_MIC_PWR_OFF);
+	bool strict_input = stopping || (is_input &&
+					 (cmd_id == LGA_AOC_CMD_IN_AP_START ||
+					  cmd_id == LGA_AOC_CMD_IN_MIC_START_DATA));
+	bool level = !is_input && cmd_id == LGA_AOC_CMD_OUT_SET_PARAM &&
+		     cmd_len == sizeof(struct lga_aoc_cmd_out_set_param);
+	/*
+	 * The source's replies echo id, sequence and length with status 0
+	 * (M3); the off is confirmed only by its exact echo (X2).
+	 */
+	bool source = !is_input && cmd_id == LGA_AOC_CMD_OUT_SOURCE &&
+		      cmd_len == sizeof(struct lga_aoc_cmd_out_source);
+	bool off = source && !((struct lga_aoc_cmd_out_source *)cmd_buf)->on;
+	bool on = source && !off;
+	bool undo_out = off || (!is_input &&
+			((cmd_id == LGA_AOC_CMD_OUT_BIND2 &&
+			  cmd_len == sizeof(struct lga_aoc_cmd_out_bind2) &&
+			  !((struct lga_aoc_cmd_out_bind2 *)cmd_buf)->bind) ||
+			 (cmd_id == LGA_AOC_CMD_OUT_SINK2 &&
+			  cmd_len == sizeof(struct lga_aoc_cmd_out_sink2) &&
+			  ((struct lga_aoc_cmd_out_sink2 *)cmd_buf)->mode ==
+				LGA_AOC_SINK_MODE_IDLE)));
+	bool undo = stopping || undo_out;
+	bool strict = strict_input || undo_out || on;
+	bool clean;
 
 	if (!lga_aoc_is_online(audio->aoc_dev))
 		return -ENODEV;
@@ -659,6 +703,12 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 				 (int)min_t(ssize_t, ret, 32), rx_buf);
 	}
 
+	/* A stale or unreadable queue could hand an old reply to this request. */
+	clean = !i && ret == -EAGAIN;
+	if ((level || on || (is_input && !stopping)) && !clean) {
+		ret = -EPROTO;
+		goto out_unlock;
+	}
 	seq = atomic_inc_return(&audio->cmd_seq) & 0xff;
 	if (!seq)
 		seq = atomic_inc_return(&audio->cmd_seq) & 0xff;
@@ -679,6 +729,10 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 	if (ret < 0) {
 		dev_warn(audio->dev, "cmd tx [%s] id=%u failed: %zd\n",
 			 ctrl->name, cmd_id, ret);
+		goto out_unlock;
+	}
+	if ((is_input || strict || level) && ret != cmd_len) {
+		ret = -EPROTO;
 		goto out_unlock;
 	}
 
@@ -717,6 +771,10 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 			goto out_unlock;
 		}
 
+		if ((is_input || level || strict) && ret < (ssize_t)sizeof(*rhdr)) {
+			ret = -EPROTO;
+			goto out_unlock;
+		}
 		if (ret < (ssize_t)sizeof(*rhdr)) {
 			if (debug_cmd)
 				dev_info(audio->dev,
@@ -737,6 +795,26 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		rhdr = (struct lga_aoc_audio_hdr *)rx_buf;
 		rx_id = le16_to_cpu(rhdr->id);
 		reply = (s16)le16_to_cpu(rhdr->reply);
+		if (strict_input && (rhdr->type != LGA_AOC_AUDIO_TYPE_CMD || reply > 0)) {
+			ret = -EPROTO;
+			goto out_unlock;
+		}
+		if (strict && (rx_id != cmd_id || rhdr->cntr != seq ||
+			       le16_to_cpu(rhdr->len) != ret || ret != cmd_len)) {
+			ret = -EPROTO;
+			goto out_unlock;
+		}
+		if ((undo_out || on) && (rhdr->type != LGA_AOC_AUDIO_TYPE_CMD || reply ||
+					 (off && memcmp(rx_buf, cmd_buf, cmd_len)))) {
+			ret = -EPROTO;
+			goto out_unlock;
+		}
+		/* OUT_SET_PARAM 209: no sequence equality is assumed. */
+		if (level && (rx_id != cmd_id || rhdr->type != LGA_AOC_AUDIO_TYPE_CMD ||
+			      le16_to_cpu(rhdr->len) != ret || ret != cmd_len || reply)) {
+			ret = -EPROTO;
+			goto out_unlock;
+		}
 		if (debug_cmd) {
 			if (rx_id != cmd_id || reply < 0)
 				dev_info(audio->dev,
@@ -755,7 +833,7 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 			memcpy(rsp_buf, rx_buf,
 			       min_t(size_t, ret, rsp_len));
 
-		ret = reply < 0 ? -EREMOTEIO : 0;
+		ret = reply < 0 ? -EREMOTEIO : undo && !clean ? -EPROTO : 0;
 		goto out_unlock;
 	}
 
@@ -784,6 +862,7 @@ static int lga_aoc_set_volume_hw(struct lga_aoc_audio *audio, u8 ep_idx,
 static int lga_aoc_set_mic_power(struct lga_aoc_audio *audio, u8 mic_mask,
 				 bool on)
 {
+	struct lga_aoc_stream *st = &audio->cap;
 	u16 cmd_id = on ? LGA_AOC_CMD_IN_MIC_PWR_ON : LGA_AOC_CMD_IN_MIC_PWR_OFF;
 	int ret = 0;
 	u8 i;
@@ -796,9 +875,16 @@ static int lga_aoc_set_mic_power(struct lga_aoc_audio *audio, u8 mic_mask,
 			continue;
 
 		cmd.mic_index = i;
+		/* An unanswered ON may still have powered the mic: owe its OFF. */
+		if (on)
+			st->powered_mics |= BIT(i);
 		rc = lga_aoc_audio_cmd(audio, true, cmd_id, &cmd, sizeof(cmd),
 				       NULL, 0);
-		if (rc < 0 && !ret)
+		if (rc && on)
+			return rc;
+		if (!rc && !on)
+			st->powered_mics &= ~BIT(i);
+		if (rc && !ret)
 			ret = rc;
 	}
 
@@ -851,6 +937,34 @@ static void lga_aoc_ep1_fault(struct lga_aoc_stream *st, int err)
 		cs35l43_ep1_fault(st->ep1_epoch, err);
 }
 
+static void lga_aoc_stop_error(struct lga_aoc_stream *st, int err)
+{
+	if (err && !st->stop_error)
+		st->stop_error = err;
+}
+
+/* Anything owed to the AoC for this stream, after a failed undo? */
+static bool lga_aoc_obliged(const struct lga_aoc_stream *st)
+{
+	return st->active_in_aoc || st->powered_mics || st->unbind_pending ||
+	       st->idle_pending;
+}
+
+/*
+ * The stream's error stays until a later undo confirmed every obligation;
+ * the error that left one owed was returned by the undo that failed.
+ */
+static int lga_aoc_settle(struct lga_aoc_stream *st)
+{
+	if (lga_aoc_obliged(st))
+		return st->stop_error ?: -EIO;
+	if (st->stop_error) {
+		dev_info(st->audio->dev, "AoC cleanup confirmed after %d\n", st->stop_error);
+		st->stop_error = 0;
+	}
+	return 0;
+}
+
 static int lga_aoc_playback_stop(struct lga_aoc_stream *st)
 {
 	struct lga_aoc_cmd_out_source cmd = { .source = st->ep_idx };
@@ -871,14 +985,49 @@ static int lga_aoc_playback_stop(struct lga_aoc_stream *st)
 				&cmd, sizeof(cmd), NULL, 0);
 	if (!ret)
 		st->active_in_aoc = false;
+	/* The source may still read EP1: keep it and its binding owed. */
+	lga_aoc_stop_error(st, ret);
 	return ret;
+}
+
+/* Unbind the EP from its sink and idle the sink, each until confirmed. */
+static int lga_aoc_playback_release(struct lga_aoc_stream *st)
+{
+	struct lga_aoc_audio *audio = st->audio;
+	int ret;
+
+	if (st->unbind_pending) {
+		struct lga_aoc_cmd_out_bind2 cmd = {
+			.src = st->ep_idx,
+			.dst = st->pending_sink,
+			.bind = 0,
+		};
+
+		ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_BIND2,
+					&cmd, sizeof(cmd), NULL, 0);
+		if (!ret)
+			st->unbind_pending = false;
+		lga_aoc_stop_error(st, ret);
+	}
+	if (st->idle_pending) {
+		struct lga_aoc_cmd_out_sink2 cmd = {
+			.sink = st->pending_sink,
+			.mode = LGA_AOC_SINK_MODE_IDLE,
+			.timestamping = 0,
+		};
+
+		ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SINK2,
+					&cmd, sizeof(cmd), NULL, 0);
+		if (!ret)
+			st->idle_pending = false;
+		lga_aoc_stop_error(st, ret);
+	}
+	return lga_aoc_settle(st);
 }
 
 static int lga_aoc_playback_teardown(struct lga_aoc_stream *st)
 {
 	struct lga_aoc_audio *audio = st->audio;
-	u8 sink;
-	bool was_configured;
 	int ret;
 
 	ret = lga_aoc_playback_stop(st);
@@ -886,33 +1035,11 @@ static int lga_aoc_playback_teardown(struct lga_aoc_stream *st)
 		return ret;
 
 	mutex_lock(&audio->mixer_lock);
-	was_configured = st->configured;
-	sink = st->bound_sink;
 	st->bound_sink = LGA_AOC_SINK_NONE;
 	st->configured = false;
 	mutex_unlock(&audio->mixer_lock);
 
-	if (!was_configured)
-		return 0;
-
-	if (sink < LGA_AOC_SINK_NONE) {
-		struct lga_aoc_cmd_out_bind2 bind_cmd = {
-			.src = st->ep_idx,
-			.dst = sink,
-			.bind = 0,
-		};
-		struct lga_aoc_cmd_out_sink2 sink_cmd = {
-			.sink = sink,
-			.mode = LGA_AOC_SINK_MODE_IDLE,
-			.timestamping = 0,
-		};
-
-		lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_BIND2,
-				  &bind_cmd, sizeof(bind_cmd), NULL, 0);
-		lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SINK2,
-				  &sink_cmd, sizeof(sink_cmd), NULL, 0);
-	}
-	return 0;
+	return lga_aoc_playback_release(st);
 }
 
 static void lga_aoc_capture_health(struct lga_aoc_audio *audio)
@@ -935,27 +1062,27 @@ static void lga_aoc_capture_health(struct lga_aoc_audio *audio)
 		dev_info(audio->dev, "mic health %#x\n", le32_to_cpu(rsp.val));
 }
 
-static void lga_aoc_capture_teardown(struct lga_aoc_stream *st)
+static int lga_aoc_capture_teardown(struct lga_aoc_stream *st)
 {
 	struct lga_aoc_audio *audio = st->audio;
+	int ret;
 
 	if (st->active_in_aoc) {
 		struct lga_aoc_audio_hdr stop_cmd = { };
 
-		lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_AP_STOP,
-				  &stop_cmd, sizeof(stop_cmd), NULL, 0);
-		st->active_in_aoc = false;
+		ret = lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_AP_STOP,
+					&stop_cmd, sizeof(stop_cmd), NULL, 0);
+		if (!ret)
+			st->active_in_aoc = false;
+		lga_aoc_stop_error(st, ret);
 	}
 
-	if (!st->configured)
-		return;
-
-	if (st->powered_mics) {
-		lga_aoc_set_mic_power(audio, st->powered_mics, false);
-		st->powered_mics = 0;
-	}
+	/* Every mic still owed, also when the stop above failed. */
+	if (st->powered_mics)
+		lga_aoc_stop_error(st, lga_aoc_set_mic_power(audio, st->powered_mics, false));
 
 	st->configured = false;
+	return lga_aoc_settle(st);
 }
 
 static int lga_aoc_playback_setup(struct lga_aoc_stream *st,
@@ -1025,17 +1152,18 @@ static int lga_aoc_playback_setup(struct lga_aoc_stream *st,
 			.bind = 1,
 		};
 
+		/* Each may take effect unanswered: owe its undo before it goes out. */
+		st->pending_sink = sink;
+		st->idle_pending = true;
 		ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SINK2,
 					&sink_cmd, sizeof(sink_cmd), NULL, 0);
-		if (ret < 0)
-			return ret;
-
-		ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_BIND2,
-					&bind_cmd, sizeof(bind_cmd), NULL, 0);
+		if (ret >= 0) {
+			st->unbind_pending = true;
+			ret = lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_BIND2,
+						&bind_cmd, sizeof(bind_cmd), NULL, 0);
+		}
 		if (ret < 0) {
-			sink_cmd.mode = LGA_AOC_SINK_MODE_IDLE;
-			lga_aoc_audio_cmd(audio, false, LGA_AOC_CMD_OUT_SINK2,
-					  &sink_cmd, sizeof(sink_cmd), NULL, 0);
+			lga_aoc_playback_release(st);
 			return ret;
 		}
 
@@ -1114,8 +1242,7 @@ static int lga_aoc_capture_setup(struct lga_aoc_stream *st,
 	if (cap_src == 0 && mic_mask) {
 		ret = lga_aoc_set_mic_power(audio, mic_mask, true);
 		if (ret < 0)
-			return ret;
-		st->powered_mics = mic_mask;
+			goto err_mics;
 	}
 
 	params_cmd.meta.chan = runtime->channels;
@@ -1179,11 +1306,12 @@ static int lga_aoc_capture_setup(struct lga_aoc_stream *st,
 	}
 
 	start_cmd.mic_input_source = lga_aoc_cap_src_to_fw(cap_src);
+	/* An unanswered start may still have started: owe its IN_AP_STOP. */
+	st->active_in_aoc = true;
 	ret = lga_aoc_audio_cmd(audio, true, LGA_AOC_CMD_IN_AP_START,
 				&start_cmd, sizeof(start_cmd), NULL, 0);
 	if (ret < 0)
 		goto err_mics;
-	st->active_in_aoc = true;
 	st->cap_builtin_mic = cap_src == 0;
 	lga_aoc_capture_cfg(st, runtime, &st->cap_cfg);
 	st->cap_cfg.cap_src = cap_src;
@@ -1193,10 +1321,8 @@ static int lga_aoc_capture_setup(struct lga_aoc_stream *st,
 	return lga_aoc_capture_flush(st);
 
 err_mics:
-	if (st->powered_mics) {
-		lga_aoc_set_mic_power(audio, st->powered_mics, false);
-		st->powered_mics = 0;
-	}
+	/* Undo what may have reached the AoC; a failed undo stays owed. */
+	lga_aoc_capture_teardown(st);
 	return ret;
 }
 
@@ -1491,7 +1617,7 @@ static int lga_aoc_pcm_close(struct snd_soc_component *component,
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		ret = lga_aoc_playback_teardown(st);
 	else
-		lga_aoc_capture_teardown(st);
+		ret = lga_aoc_capture_teardown(st);
 
 	guard(mutex)(&audio->sleep_lock);
 	st->substream = NULL;
@@ -1588,8 +1714,8 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 			return lga_aoc_capture_flush(st);
 	}
 
-	lga_aoc_capture_teardown(st);
-	return lga_aoc_capture_setup(st, substream->runtime);
+	/* No restart on an unconfirmed stop. */
+	return lga_aoc_capture_teardown(st) ?: lga_aoc_capture_setup(st, substream->runtime);
 }
 
 /* A DOWN ring write publishes the entire span or fails. */
@@ -1651,13 +1777,20 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 			    queued > runtime->buffer_size)
 				return -EPIPE;
 
+			/* An unanswered start may still have started: owe the off. */
+			st->active_in_aoc = true;
 			ret = lga_aoc_audio_cmd(audio, false,
 						LGA_AOC_CMD_OUT_SOURCE,
 						&src_cmd, sizeof(src_cmd),
 						NULL, 0);
-			if (ret < 0)
+			if (ret < 0) {
+				int err = lga_aoc_playback_stop(st);
+
+				if (err)
+					dev_err_ratelimited(audio->dev, "source stop failed: %d\n",
+							    err);
 				return ret;
-			st->active_in_aoc = true;
+			}
 			/*
 			 * Do not assume EP1 preserves data present at
 			 * source activation. Publish the prefill only
@@ -2499,9 +2632,12 @@ static int lga_aoc_sleep_prepare(struct device *dev)
 	struct lga_aoc_audio *a = snd_soc_card_get_drvdata(card);
 
 	guard(mutex)(&a->sleep_lock);
-	if (a->pb.substream || a->cap.substream ||
-	    a->pb.active_in_aoc || a->cap.active_in_aoc)
+	if (a->pb.substream || a->cap.substream)
 		return -EBUSY;
+	/* Never sleep on an unconfirmed stop. */
+	if (lga_aoc_obliged(&a->pb) || lga_aoc_obliged(&a->cap) ||
+	    a->pb.stop_error || a->cap.stop_error)
+		return -EIO;
 	a->sleep_prepared = true;
 	return 0;
 }
