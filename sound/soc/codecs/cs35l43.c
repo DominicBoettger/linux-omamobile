@@ -72,6 +72,20 @@ void cs35l43_generation_init(void)
 }
 
 /*
+ * A point in time of a start or stop, and who ran there. @delay counts the
+ * time this thread was runnable without a CPU since it was created: two
+ * marks of one thread (@pid) give what it waited in between. It is the
+ * scheduler's clock, not BOOTTIME.
+ */
+struct cs35l43_mark {
+	u64 at, delay;
+	char comm[TASK_COMM_LEN];
+	pid_t pid;
+	int cpu, nice;
+	unsigned int policy, rt_priority;
+};
+
+/*
  * The daily speaker stream and its guard; see cs35l43_daily_start().
  *
  * @gate orders every positive step of a start or renewal against a
@@ -91,6 +105,8 @@ static struct {
 	struct mutex gate;
 	struct mutex setup;
 	bool halted;		/* gate: a controlled stop of this stream began */
+	/* gate: the first halt, as it was called and as it moved the deadline */
+	struct cs35l43_mark halt_call, halt;
 	bool active;		/* setup + rango_lock: a start began; its stop owes the off */
 	unsigned int puts;	/* setup: level puts in flight */
 	bool receiver;		/* setup + rango_lock: earpiece mode, the left amp alone */
@@ -1563,6 +1579,8 @@ struct cs35l43_observation {
 	u32 sts, en;
 	/* Taken around the sample; @valid: the reads that succeeded. */
 	u64 begin, end;
+	/* cs35l43_mark.delay at @begin and @end */
+	u64 delay[2];
 	int rc;
 	u8 valid;
 };
@@ -1572,19 +1590,20 @@ struct cs35l43_pause_sample {
 	u32 state;
 };
 
-/* A speaker start's points in time, with the CPU and nice level it ran at. */
+/* The points in time of a speaker start and of a stream's stop. */
 enum cs35l43_mark_id {
 	CS35L43_MARK_START,	/* before the first pair */
 	CS35L43_MARK_ARMED,	/* the start deadline counts from here */
 	CS35L43_MARK_ATTEMPT,	/* before the first AMP write */
 	CS35L43_MARK_LIVE,	/* the confirmed pair went live */
 	CS35L43_MARK_RENEWED,	/* the first renewal replaced the deadline */
+	CS35L43_MARK_CALLED,	/* the first halt, before it waited for the gate */
+	CS35L43_MARK_HALT,	/* the stop deadline counts from here */
+	CS35L43_MARK_STOP,	/* the guard ended, rango_lock taken */
+	CS35L43_MARK_OFF,	/* both AMPs verified off */
+	CS35L43_MARK_PAUSED,	/* PAUSE and its poll are over */
+	CS35L43_MARK_DISARMED,	/* the verified off ended the deadline */
 	CS35L43_MARKS
-};
-
-struct cs35l43_mark {
-	u64 at;
-	int cpu, nice;
 };
 
 struct cs35l43_trial {
@@ -1605,18 +1624,69 @@ struct cs35l43_trial {
 	bool stop;
 };
 
-/* Costs no transfer and prints nothing; cs35l43_report_flush() logs it. */
-static u64 cs35l43_mark(struct cs35l43_trial *t, enum cs35l43_mark_id id)
+/* rango_lock; too large for the stack. A failed start or guard runs a stop. */
+static struct {
+	struct cs35l43_trial start, guard, stop;
+} rango_trials;
+
+/* The caller holds rango_lock until it is done with the trial. */
+static struct cs35l43_trial *cs35l43_trial_init(struct cs35l43_trial *t)
 {
-	/* The time and the CPU belong together. */
+	lockdep_assert_held(&rango_lock);
+	memset(t, 0, sizeof(*t));
+	return t;
+}
+
+static u64 cs35l43_run_delay(void)
+{
+#ifdef CONFIG_SCHED_INFO
+	return current->sched_info.run_delay;
+#else
+	return 0;
+#endif
+}
+
+/* Costs no transfer and prints nothing; cs35l43_report_flush() logs it. */
+static struct cs35l43_mark cs35l43_mark_now(void)
+{
+	struct cs35l43_mark m;
+
+	/* The time, the CPU and the delay belong together. */
 	preempt_disable();
-	t->marks[id] = (struct cs35l43_mark) {
+	m = (struct cs35l43_mark) {
 		.at = ktime_get_boottime_ns(),
+		.delay = cs35l43_run_delay(),
+		.pid = task_pid_nr(current),
 		.cpu = smp_processor_id(),
 		.nice = task_nice(current),
+		.policy = current->policy,
+		.rt_priority = current->rt_priority,
 	};
 	preempt_enable();
+	get_task_comm(m.comm, current);
+	return m;
+}
+
+static u64 cs35l43_mark(struct cs35l43_trial *t, enum cs35l43_mark_id id)
+{
+	t->marks[id] = cs35l43_mark_now();
 	return t->marks[id].at;
+}
+
+static void cs35l43_observe_begin(struct cs35l43_observation *s)
+{
+	preempt_disable();
+	s->begin = ktime_get_boottime_ns();
+	s->delay[0] = cs35l43_run_delay();
+	preempt_enable();
+}
+
+static void cs35l43_observe_end(struct cs35l43_observation *s)
+{
+	preempt_disable();
+	s->end = ktime_get_boottime_ns();
+	s->delay[1] = cs35l43_run_delay();
+	preempt_enable();
 }
 
 static int cs35l43_stream_valid(u64 end)
@@ -1671,7 +1741,7 @@ static int cs35l43_pair_observe(struct cs35l43_trial *t, struct cs35l43_observat
 
 		a = rango_amps[i];
 		s->phase = phase;
-		s->begin = ktime_get_boottime_ns();
+		cs35l43_observe_begin(s);
 		ret = cs35l43_trial_valid(t->end) ?:
 		      prot_blocks(a, t->enabled[i], t->end) ?:
 		      prot_live_until(a->protection, t->end) ?:
@@ -1705,7 +1775,7 @@ static int cs35l43_pair_observe(struct cs35l43_trial *t, struct cs35l43_observat
 			return ret;
 
 		ret = prot_window_read(a->protection, w);
-		s->end = ktime_get_boottime_ns();
+		cs35l43_observe_end(s);
 		if (ret)
 			return ret;
 		s->valid |= CS35L43_OBS_WINDOW;
@@ -1807,14 +1877,14 @@ static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
 	if (t->count >= (t->attempt ? ARRAY_SIZE(t->samples) : 8))
 		return -ETIMEDOUT;
 	s = t->samples[t->count++];
-	s->begin = ktime_get_boottime_ns();
+	cs35l43_observe_begin(s);
 	ret = rango_daily.rx ? cs35l43_receiver_observe(t, s, phase) :
 	      cs35l43_pair_observe(t, s, phase);
 	/* The last side begun is the one that ended the sample. */
 	last = s[1].begin ? 1 : 0;
 	s[last].rc = ret;
 	if (!s[last].end)
-		s[last].end = ktime_get_boottime_ns();
+		cs35l43_observe_end(&s[last]);
 	return ret;
 }
 
@@ -2169,34 +2239,35 @@ static int cs35l43_guard_route(struct cs35l43_private *a, u32 source)
 /* One full sample of the live pair; @begin is taken before any read. */
 static int cs35l43_guard_check(u64 *begin)
 {
-	struct cs35l43_trial t = {
-		.enabled = { true, true },
-		.locked = { true, true },
-		.running = { true, true },
-	};
-	struct cs35l43_observation s[2] = {};
+	struct cs35l43_trial *t = cs35l43_trial_init(&rango_trials.guard);
+	struct cs35l43_observation *s = t->samples[0];
 	int i, ret;
 
 	lockdep_assert_held(&rango_lock);
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		t->enabled[i] = true;
+		t->locked[i] = true;
+		t->running[i] = true;
+	}
 	*begin = ktime_get_boottime_ns();
-	t.attempt = *begin;
-	t.end = *begin + CS35L43_GUARD_SPAN_NS;
+	t->attempt = *begin;
+	t->end = *begin + CS35L43_GUARD_SPAN_NS;
 	if (rango_daily.gen != atomic64_read(&rango_generation))
 		return -ESTALE;
 	if (rango_daily.rx) {
 		/* The right side's off is part of every earpiece sample. */
-		t.clocked = true;
-		return cs35l43_ep1_check() ?: cs35l43_receiver_observe(&t, s, "guard") ?:
+		t->clocked = true;
+		return cs35l43_ep1_check() ?: cs35l43_receiver_observe(t, s, "guard") ?:
 		       cs35l43_guard_route(rango_amps[0], CS35L43_INPUT_SRC_ASPRX1) ?:
-		       cs35l43_trial_valid(t.end);
+		       cs35l43_trial_valid(t->end);
 	}
-	ret = cs35l43_ep1_check() ?: cs35l43_pair_observe(&t, s, "guard");
+	ret = cs35l43_ep1_check() ?: cs35l43_pair_observe(t, s, "guard");
 	for (i = 0; !ret && i < ARRAY_SIZE(rango_amps); i++) {
 		struct cs35l43_private *a = rango_amps[i];
 
 		/* The pair sample read blocks and latches 1 and 3 already. */
 		ret = cs35l43_guard_route(a, CS35L43_INPUT_DSP_TX5) ?:
-		      cs35l43_trial_valid(t.end);
+		      cs35l43_trial_valid(t->end);
 	}
 	return ret;
 }
@@ -2267,26 +2338,38 @@ static void cs35l43_report_window(struct device *dev, const char *side, const ch
 		 w->rc ? 0 : w->state, w->rc ? 0 : w->last, w->rc ? 0 : w->clock);
 }
 
+static void cs35l43_report_marks(struct device *dev, const struct cs35l43_trial *t)
+{
+	static const char * const name[CS35L43_MARKS] = {
+		"start", "armed", "attempt", "live", "renewed",
+		"called", "halt", "stop", "off", "paused", "disarmed",
+	};
+	const struct cs35l43_mark *m = t->marks;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(name); i++, m++)
+		if (m->at)
+			dev_info(dev,
+				 "mark %s generation=%llu at=%llu cpu=%d nice=%d policy=%u rtprio=%u delay=%llu pid=%d comm=%s\n",
+				 name[i], rango_report.gen, m->at, m->cpu, m->nice,
+				 m->policy, m->rt_priority, m->delay, m->pid, m->comm);
+}
+
 static void cs35l43_report_flush(struct cs35l43_private *amp, const struct cs35l43_trial *stop,
 				 bool clean)
 {
 	const char *mode = rango_report.rx ? "earpiece" : "speaker";
 	const struct cs35l43_trial *t = &rango_report.t;
 	static const char * const side[] = { "L", "R" };
-	static const char * const mark[CS35L43_MARKS] = {
-		"start", "armed", "attempt", "live", "renewed",
-	};
 	unsigned int i, j;
 
 	lockdep_assert_held(&rango_lock);
 	if (!rango_report.pending)
 		return;
 	rango_report.pending = false;
-	for (i = 0; i < ARRAY_SIZE(mark); i++)
-		if (t->marks[i].at)
-			dev_info(amp->dev, "mark %s generation=%llu at=%llu cpu=%d nice=%d\n",
-				 mark[i], rango_report.gen, t->marks[i].at,
-				 t->marks[i].cpu, t->marks[i].nice);
+	cs35l43_report_marks(amp->dev, t);
+	if (stop)
+		cs35l43_report_marks(amp->dev, stop);
 	for (i = 0; i < t->count && i < ARRAY_SIZE(t->samples); i++) {
 		for (j = 0; j < 2; j++) {
 			const struct cs35l43_observation *s = &t->samples[i][j];
@@ -2294,8 +2377,9 @@ static void cs35l43_report_flush(struct cs35l43_private *amp, const struct cs35l
 			if (!s->begin)
 				continue;
 			dev_info(amp->dev,
-				 "sample %u %s side=%s phase=%s rc=%d at=%llu..%llu valid=%x sts=%x en=%x state=%u last=%u clock=%u\n",
-				 i, mode, side[j], s->phase ?: "-", s->rc, s->begin, s->end, s->valid,
+				 "sample %u %s side=%s phase=%s rc=%d at=%llu..%llu delay=%llu..%llu valid=%x sts=%x en=%x state=%u last=%u clock=%u\n",
+				 i, mode, side[j], s->phase ?: "-", s->rc, s->begin, s->end,
+				 s->delay[0], s->delay[1], s->valid,
 				 s->valid & CS35L43_OBS_STS ? s->sts : 0,
 				 s->valid & CS35L43_OBS_EN ? s->en : 0,
 				 s->valid & CS35L43_OBS_WINDOW ? s->window.state : 0,
@@ -2392,13 +2476,22 @@ static void cs35l43_receiver_after(struct cs35l43_private *l)
 static int cs35l43_daily_stop(struct cs35l43_private *amp, int fault)
 {
 	const struct reg_sequence off = { CS35L43_BLOCK_ENABLES, 0x3720 };
-	struct cs35l43_trial t = { .stop = true, .end = U64_MAX };
+	struct cs35l43_trial *t = cs35l43_trial_init(&rango_trials.stop);
 	const char *name = rango_daily.rx ? "earpiece" : "daily";
 	bool rx = rango_daily.rx;
 	int i, ret = fault, err;
 
 	lockdep_assert_held(&rango_lock);
+	t->stop = true;
+	t->end = U64_MAX;
 	atomic_set(&rango_daily.live, 0);
+	scoped_guard(mutex, &rango_daily.gate) {
+		if (rango_daily.halted) {
+			t->marks[CS35L43_MARK_CALLED] = rango_daily.halt_call;
+			t->marks[CS35L43_MARK_HALT] = rango_daily.halt;
+		}
+	}
+	cs35l43_mark(t, CS35L43_MARK_STOP);
 	/*
 	 * An earpiece stream never powers the right amp: found on at the stop
 	 * (after the last tick) it is a fault, latched before the write below
@@ -2428,11 +2521,17 @@ static int cs35l43_daily_stop(struct cs35l43_private *amp, int fault)
 				  CS35L43_AMP_EN_MASK, 0);
 		ret = ret ?: err;
 	}
+	if (!ret)
+		cs35l43_mark(t, CS35L43_MARK_OFF);
 	/* PAUSE only with both AMPs verified off, and only after a PLAY. */
-	if (!ret && !rango_daily.rx)
-		ret = cs35l43_trial_pause(&t);
+	if (!ret && !rango_daily.rx) {
+		ret = cs35l43_trial_pause(t);
+		cs35l43_mark(t, CS35L43_MARK_PAUSED);
+	}
 	ret = cs35l43_pair_off(amp, ret);
 	ret = cs35l43_daily_finish(ret);
+	if (!ret)
+		cs35l43_mark(t, CS35L43_MARK_DISARMED);
 	/* The left amp's off sample: after the disarm, only after a clean stop. */
 	if (rx && !ret && rango_amps[0] && !cs35l43_cutoff_latched() &&
 	    !atomic_read(&rango_irq_error))
@@ -2443,7 +2542,7 @@ static int cs35l43_daily_stop(struct cs35l43_private *amp, int fault)
 	 * reports success only with both READY in time. An earpiece stream
 	 * sends no PLAY and leaves them as they were.
 	 */
-	if (!ret && !rx && t.pause_n)
+	if (!ret && !rx && t->pause_n)
 		for (i = 0; i < ARRAY_SIZE(rango_amps); i++)
 			WRITE_ONCE(rango_amps[i]->protection->rested, true);
 	scoped_guard(mutex, &rango_daily.setup)
@@ -2451,7 +2550,7 @@ static int cs35l43_daily_stop(struct cs35l43_private *amp, int fault)
 	rango_daily.rx = false;
 	dev_info(amp->dev, "%s stream off: %d generation=%llu ticks=%llu missed=%d\n",
 		 name, ret, rango_daily.gen, rango_daily.ticks, atomic_read(&rango_daily.missed));
-	cs35l43_report_flush(amp, &t, !ret);
+	cs35l43_report_flush(amp, t, !ret);
 	return ret;
 }
 
@@ -2473,7 +2572,14 @@ static int cs35l43_pair_stop(struct cs35l43_private *amp, int fault)
  */
 static void cs35l43_daily_halt(void)
 {
+	struct cs35l43_mark call = cs35l43_mark_now();
+
 	scoped_guard(mutex, &rango_daily.gate) {
+		/* A stop has several callers; only the first moves the deadline. */
+		if (!rango_daily.halted) {
+			rango_daily.halt_call = call;
+			rango_daily.halt = cs35l43_mark_now();
+		}
 		rango_daily.halted = true;
 		atomic_set(&rango_daily.live, 0);
 		cs35l43_cutoff_stopping(CS35L43_STOP_NS);
@@ -2777,7 +2883,7 @@ static int cs35l43_daily_start(struct cs35l43_private *amp)
 {
 	struct cs35l43_private *l = rango_amps[0], *r = rango_amps[1];
 	u64 since = ktime_get_boottime_ns();
-	struct cs35l43_trial t = {};
+	struct cs35l43_trial *t = cs35l43_trial_init(&rango_trials.start);
 	u64 gen = atomic64_read(&rango_generation);
 	int i, ret;
 
@@ -2799,13 +2905,13 @@ static int cs35l43_daily_start(struct cs35l43_private *amp)
 		      cs35l43_stream_valid(U64_MAX) ?:
 		      cs35l43_daily_step(prot_command(rango_amps[i], true));
 	if (!ret)
-		ret = cs35l43_daily_power(&t, gen);
-	cs35l43_report_save(&t, since, ret);
+		ret = cs35l43_daily_power(t, gen);
+	cs35l43_report_save(t, since, ret);
 	if (!ret) {
 		dev_info(amp->dev, "daily stream on generation=%llu\n", gen);
 		return 0;
 	}
-	return cs35l43_start_failed(amp, &t, ret);
+	return cs35l43_start_failed(amp, t, ret);
 }
 
 /*
@@ -2905,7 +3011,7 @@ static int cs35l43_receiver_start(struct cs35l43_private *amp)
 {
 	struct cs35l43_private *l = rango_amps[0];
 	u64 since = ktime_get_boottime_ns();
-	struct cs35l43_trial t = {};
+	struct cs35l43_trial *t = cs35l43_trial_init(&rango_trials.start);
 	u64 gen = atomic64_read(&rango_generation);
 	int ret;
 
@@ -2922,13 +3028,13 @@ static int cs35l43_receiver_start(struct cs35l43_private *amp)
 	ret = cs35l43_ep1_bind() ?: cs35l43_ep1_check() ?:
 	      cs35l43_receiver_levels(l, false) ?: cs35l43_tdm_check(l, 0) ?:
 	      cs35l43_stream_valid(U64_MAX) ?:
-	      cs35l43_receiver_power(&t, gen);
-	cs35l43_report_save(&t, since, ret);
+	      cs35l43_receiver_power(t, gen);
+	cs35l43_report_save(t, since, ret);
 	if (!ret) {
 		dev_info(amp->dev, "earpiece stream on generation=%llu\n", gen);
 		return 0;
 	}
-	return cs35l43_start_failed(amp, &t, ret);
+	return cs35l43_start_failed(amp, t, ret);
 }
 
 /*
