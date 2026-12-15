@@ -65,6 +65,8 @@ struct cpm_iface_req {
  * initiated request with corresponding @src_id. @context indicate whether clients need to
  * respond to CPM's request - 0 for oneway request from CPM, otherwise client need to respond with
  * @msg_type assign to RESPONSE_MSG.
+ *
+ * It runs in the mailbox interrupt and must not sleep.
  */
 typedef void (*cpm_iface_cb_t)(u32 context, void *msg, void *priv_data);
 
@@ -102,6 +104,9 @@ struct cpm_iface_client *cpm_iface_request_client(struct device *dev,
 /*
  * cpm_iface_free_client - Free resources and refcount from CPM interface device.
  * @client:			Handle of `cpm_iface_client` used for CPM message operations.
+ *
+ * Waits for a running callback of the client, so it may sleep. When it returns, the callback
+ * does not run any more and its private data can go.
  */
 void cpm_iface_free_client(struct cpm_iface_client *client);
 

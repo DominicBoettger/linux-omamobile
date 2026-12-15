@@ -14,6 +14,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/rcupdate.h>
 #include <linux/spinlock.h>
 
 #include <soc/google/goog_mba_q_xport.h>
@@ -610,6 +611,8 @@ void cpm_iface_free_client(struct cpm_iface_client *client)
 	list_del(&client->entry);
 	spin_unlock_irqrestore(&cpm_iface_data->lock, flags);
 
+	/* A callback that found the client before may still run. */
+	synchronize_rcu();
 }
 EXPORT_SYMBOL_GPL(cpm_iface_free_client);
 
@@ -865,6 +868,9 @@ static void cpm_iface_handle_host_tx(void *msg)
 	struct cpm_iface_payload *msg_payload = msg;
 	unsigned long flags;
 	u32 resp_context = 0;
+
+	/* Keeps the client from being freed until its callback has returned. */
+	guard(rcu)();
 
 	spin_lock_irqsave(&cpm_iface_data->lock, flags);
 	client = cpm_iface_search_client_by_id(dst_id);
