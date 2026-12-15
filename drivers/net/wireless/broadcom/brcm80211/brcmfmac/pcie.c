@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/completion.h>
 #include <linux/firmware.h>
+#include <linux/suspend.h>
 #include <linux/pci.h>
 #include <linux/vmalloc.h>
 #include <linux/delay.h>
@@ -146,6 +147,9 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
 
 #define BRCMF_PCIE_BAR0_WRAPBASE_DMP_OFFSET	0x1000
 #define BRCMF_PCIE_BARO_PCIE_ENUM_OFFSET	0x2000
+
+/* A firmware load takes a few seconds */
+#define BRCMF_PCIE_SETUP_TIMEOUT_MS		8000
 
 #define BRCMF_PCIE_ARMCR4REG_BANKIDX		0x40
 #define BRCMF_PCIE_ARMCR4REG_BANKPDA		0x4C
@@ -424,6 +428,7 @@ struct brcmf_pciedev_info {
 	bool wowl_enabled;
 	/* Completed while no firmware load is under way */
 	struct completion setup_done;
+	struct notifier_block pm_notifier;
 	u8 dma_idx_sz;
 	void *idxbuf;
 	u32 idxbuf_sz;
@@ -1089,8 +1094,6 @@ static void brcmf_pcie_attach(struct brcmf_pciedev_info *devinfo)
 	brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_CONFIGADDR, 0x4e0);
 	config = brcmf_pcie_read_reg32(devinfo, BRCMF_PCIE_PCIE2REG_CONFIGDATA);
 	brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_CONFIGDATA, config);
-
-	device_wakeup_enable(&devinfo->pdev->dev);
 }
 
 
@@ -1358,6 +1361,10 @@ static void brcmf_pcie_hostready(struct brcmf_pciedev_info *devinfo)
 static irqreturn_t brcmf_pcie_quick_check_isr(int irq, void *arg)
 {
 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)arg;
+
+	/* The chip may have no power, e.g. for another device's interrupt. */
+	if (READ_ONCE(devinfo->state) != BRCMFMAC_PCIE_STATE_UP)
+		return IRQ_NONE;
 
 	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->mailboxint)) {
 		brcmf_pcie_intr_disable(devinfo);
@@ -2116,6 +2123,8 @@ static void brcmf_pcie_wowl_config(struct device *dev, bool enabled)
 
 	brcmf_dbg(PCIE, "Configuring WOWL, enabled=%d\n", enabled);
 	devinfo->wowl_enabled = enabled;
+	/* A host may cut the power in sleep unless the chip is to wake it. */
+	device_set_wakeup_enable(dev, enabled);
 }
 
 
@@ -3327,6 +3336,26 @@ static void brcmf_pcie_tcm_win_setup(struct brcmf_pciedev_info *devinfo)
 		  devinfo->ci->rambase, end, devinfo->tcm_size / 1024);
 }
 
+/* A sleep must not cut a firmware load, which runs on its own for seconds. */
+static int brcmf_pcie_pm_notify(struct notifier_block *nb,
+				unsigned long action, void *data)
+{
+	struct brcmf_pciedev_info *devinfo =
+		container_of(nb, struct brcmf_pciedev_info, pm_notifier);
+
+	if (action != PM_SUSPEND_PREPARE && action != PM_HIBERNATION_PREPARE)
+		return NOTIFY_DONE;
+
+	if (!wait_for_completion_timeout(&devinfo->setup_done,
+					 msecs_to_jiffies(BRCMF_PCIE_SETUP_TIMEOUT_MS))) {
+		dev_warn(&devinfo->pdev->dev,
+			 "firmware load still running, refusing to sleep\n");
+		return notifier_from_errno(-EBUSY);
+	}
+
+	return NOTIFY_DONE;
+}
+
 static int
 brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
@@ -3454,8 +3483,18 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto fail_brcmf;
 	}
 
+	devinfo->pm_notifier.notifier_call = brcmf_pcie_pm_notify;
+	/* Wait before others prepare, such as a watchdog that then stops its pings */
+	devinfo->pm_notifier.priority = 1;
+	ret = register_pm_notifier(&devinfo->pm_notifier);
+	if (ret) {
+		kfree(fwreq);
+		goto fail_brcmf;
+	}
+
 	ret = brcmf_fw_get_firmwares(bus->dev, fwreq, brcmf_pcie_setup);
 	if (ret < 0) {
+		unregister_pm_notifier(&devinfo->pm_notifier);
 		kfree(fwreq);
 		goto fail_brcmf;
 	}
@@ -3464,6 +3503,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 fail_brcmf:
 	brcmf_free(&devinfo->pdev->dev);
 fail_bus:
+	dev_set_drvdata(&pdev->dev, NULL);
 	kfree(bus->msgbuf);
 	kfree(bus);
 fail:
@@ -3499,8 +3539,10 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	 */
 	brcmf_bus_cancel_reset_work(bus);
 	wait_for_completion(&devinfo->setup_done);
+	unregister_pm_notifier(&devinfo->pm_notifier);
 
-	brcmf_pcie_bus_console_read(devinfo, false);
+	if (devinfo->ci)
+		brcmf_pcie_bus_console_read(devinfo, false);
 	brcmf_pcie_fwcon_timer(devinfo, false);
 
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
@@ -3519,7 +3561,9 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	kfree(bus->msgbuf);
 	kfree(bus);
 
-	brcmf_pcie_db7_trap(devinfo);
+	/* There is no firmware to trap in a chip that was without power. */
+	if (devinfo->ci)
+		brcmf_pcie_db7_trap(devinfo);
 	brcmf_pcie_release_irq(devinfo);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
@@ -3572,7 +3616,21 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	brcmf_dbg(PCIE, "Enter\n");
 
 	bus = dev_get_drvdata(dev);
+	/* Probing again after an earlier resume has failed */
+	if (!bus)
+		return 0;
 	devinfo = bus->bus_priv.pcie->devinfo;
+
+	/*
+	 * Only a running firmware can answer. A reset may have started a load
+	 * since brcmf_pcie_pm_notify(), or a load may have failed.
+	 */
+	if (!completion_done(&devinfo->setup_done) ||
+	    devinfo->state != BRCMFMAC_PCIE_STATE_UP ||
+	    bus->state != BRCMF_BUS_UP) {
+		dev_warn(dev, "firmware not running, refusing to sleep\n");
+		return -EBUSY;
+	}
 
 	brcmf_pcie_fwcon_timer(devinfo, false);
 	brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
@@ -3636,16 +3694,26 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	struct brcmf_pciedev_info *devinfo;
 	struct brcmf_bus *bus;
 	struct pci_dev *pdev;
+	u32 intmask;
 	int err;
 
 	brcmf_dbg(PCIE, "Enter\n");
 
 	bus = dev_get_drvdata(dev);
+	/* Probing again after an earlier resume has failed */
+	if (!bus)
+		return 0;
 	devinfo = bus->bus_priv.pcie->devinfo;
 	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
 
-	/* Check if device is still up and running, if so we are ready */
-	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask) != 0) {
+	/*
+	 * Check if device is still up and running, if so we are ready. A chip
+	 * that was without power reads zero, or all ones if it isn't back. It
+	 * has also lost the BAR0 window that this register is read through.
+	 */
+	brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
+	intmask = brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask);
+	if (intmask != 0 && intmask != U32_MAX) {
 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
 		/*
 		 * With mailbox data as control messages there is no D0 inform:
@@ -3689,10 +3757,7 @@ cleanup:
 
 
 static const struct dev_pm_ops brcmf_pciedrvr_pm = {
-	.suspend = brcmf_pcie_pm_enter_D3,
-	.resume = brcmf_pcie_pm_leave_D3,
-	.freeze = brcmf_pcie_pm_enter_D3,
-	.restore = brcmf_pcie_pm_leave_D3,
+	SYSTEM_SLEEP_PM_OPS(brcmf_pcie_pm_enter_D3, brcmf_pcie_pm_leave_D3)
 };
 
 
