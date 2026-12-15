@@ -1076,16 +1076,30 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	WRITE_ONCE(priv->active_mask, priv->active_mask & ~BIT(id));
 	pipe->boost = false;
-	if (!priv->active_mask) {
+	/*
+	 * Bridge post_disable has already powered this pipe's DSI2H host and
+	 * D-PHY down. Stop its output clock and isolate its DSI clock domain
+	 * also while another pipe keeps the DPU running, so that its next link
+	 * start begins from the same state as after the last disable. A pipe
+	 * left un-isolated with its output clock running cannot start its link
+	 * again while the other pipe runs: the DSI2H CRI never goes idle and
+	 * every link start fails until the DPU power-cycles.
+	 * dc9x00_prepare_active_pipe_clocks() releases the domain before the
+	 * next bridge pre_enable.
+	 */
+	iso = readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
+	if (priv->active_mask) {
+		writel(0, priv->base + DC9X00_SH_OUTPUT_CLK_EN(id));
+		iso |= DC9X00_CLK_DOMAIN_ISO_DSI(id);
+	} else {
 		unsigned int i;
 
-		iso = readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
 		for (i = 0; i < priv->num_pipes; i++) {
 			writel(0, priv->base + DC9X00_SH_OUTPUT_CLK_EN(i));
 			iso |= DC9X00_CLK_DOMAIN_ISO_DSI(i);
 		}
-		writel(iso, priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
 	}
+	writel(iso, priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION);
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
 
 	if (!READ_ONCE(pipe->needs_reset))
@@ -1259,8 +1273,13 @@ static void dc9x00_prepare_active_pipe_clocks(struct dc9x00_drm *priv, u32 enabl
 
 	spin_lock_irqsave(&priv->intr_lock, flags);
 	for (i = 0; i < priv->num_pipes; i++) {
-		if (enabling & BIT(i))
-			dc9x00_enable_output_clock(priv, i);
+		if (!(enabling & BIT(i)))
+			continue;
+		drm_dbg_kms(&priv->drm, "pipe%u link start: iso=%#x clk_en=%u active_mask=%#x\n", i,
+			    readl(priv->base + DC9X00_CLOCK_DOMAIN_ISOLATION),
+			    readl(priv->base + DC9X00_SH_OUTPUT_CLK_EN(i)),
+			    priv->active_mask);
+		dc9x00_enable_output_clock(priv, i);
 	}
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
 }
