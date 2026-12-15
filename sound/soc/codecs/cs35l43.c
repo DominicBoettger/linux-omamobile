@@ -42,7 +42,10 @@
 #include <linux/err.h>
 #include <linux/firmware.h>
 #include <linux/timekeeping.h>
+#include <linux/preempt.h>
 #include <linux/random.h>
+#include <linux/sched.h>
+#include <linux/smp.h>
 
 #include "wm_adsp.h"
 #include "cs35l43.h"
@@ -1565,7 +1568,23 @@ struct cs35l43_pause_sample {
 	u32 state;
 };
 
+/* A speaker start's points in time, with the CPU and nice level it ran at. */
+enum cs35l43_mark_id {
+	CS35L43_MARK_START,	/* before the first pair */
+	CS35L43_MARK_ARMED,	/* the start deadline counts from here */
+	CS35L43_MARK_ATTEMPT,	/* before the first AMP write */
+	CS35L43_MARK_LIVE,	/* the confirmed pair went live */
+	CS35L43_MARK_RENEWED,	/* the first renewal replaced the deadline */
+	CS35L43_MARKS
+};
+
+struct cs35l43_mark {
+	u64 at;
+	int cpu, nice;
+};
+
 struct cs35l43_trial {
+	struct cs35l43_mark marks[CS35L43_MARKS];
 	u64 attempt;
 	bool enabled[2];
 	struct cs35l43_pause_sample pause[4][2];
@@ -1581,6 +1600,20 @@ struct cs35l43_trial {
 	/* A stop: the stream is gone, only the cutoff and faults bound PAUSE. */
 	bool stop;
 };
+
+/* Costs no transfer and prints nothing; cs35l43_report_flush() logs it. */
+static u64 cs35l43_mark(struct cs35l43_trial *t, enum cs35l43_mark_id id)
+{
+	/* The time and the CPU belong together. */
+	preempt_disable();
+	t->marks[id] = (struct cs35l43_mark) {
+		.at = ktime_get_boottime_ns(),
+		.cpu = smp_processor_id(),
+		.nice = task_nice(current),
+	};
+	preempt_enable();
+	return t->marks[id].at;
+}
 
 static int cs35l43_stream_valid(u64 end)
 {
@@ -2236,12 +2269,20 @@ static void cs35l43_report_flush(struct cs35l43_private *amp, const struct cs35l
 	const char *mode = rango_report.rx ? "earpiece" : "speaker";
 	const struct cs35l43_trial *t = &rango_report.t;
 	static const char * const side[] = { "L", "R" };
+	static const char * const mark[CS35L43_MARKS] = {
+		"start", "armed", "attempt", "live", "renewed",
+	};
 	unsigned int i, j;
 
 	lockdep_assert_held(&rango_lock);
 	if (!rango_report.pending)
 		return;
 	rango_report.pending = false;
+	for (i = 0; i < ARRAY_SIZE(mark); i++)
+		if (t->marks[i].at)
+			dev_info(amp->dev, "mark %s generation=%llu at=%llu cpu=%d nice=%d\n",
+				 mark[i], rango_report.gen, t->marks[i].at,
+				 t->marks[i].cpu, t->marks[i].nice);
 	for (i = 0; i < t->count && i < ARRAY_SIZE(t->samples); i++) {
 		for (j = 0; j < 2; j++) {
 			const struct cs35l43_observation *s = &t->samples[i][j];
@@ -2550,7 +2591,7 @@ static int cs35l43_daily_arm(struct cs35l43_trial *t, u64 gen, u64 *start)
 
 	if (gen != atomic64_read(&rango_generation))
 		return -ECANCELED;
-	*start = ktime_get_boottime_ns();
+	*start = cs35l43_mark(t, CS35L43_MARK_ARMED);
 	ret = cs35l43_ep1_check() ?: cs35l43_stream_valid(t->end);
 	if (ret)
 		return ret;
@@ -2589,7 +2630,7 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++)
 		t->running[i] = rango_amps[i]->protection->trace.active.state ==
 				CS35L43_AUDIO_STATE_RUNNING;
-	t->end = ktime_get_boottime_ns() + CS35L43_TRIAL_NS;
+	t->end = cs35l43_mark(t, CS35L43_MARK_START) + CS35L43_TRIAL_NS;
 	rango_daily.prearm = true;
 	ret = cs35l43_pair_sample(t, "pre-pup");
 	rango_daily.prearm = false;
@@ -2645,7 +2686,7 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 			return ret;
 	}
 
-	t->attempt = ktime_get_boottime_ns();
+	t->attempt = cs35l43_mark(t, CS35L43_MARK_ATTEMPT);
 	t->end = min(t->end, t->attempt + CS35L43_AMP_RIGHT_NS);
 	for (i = 0; i < 2; i++) {
 		ret = cs35l43_daily_armed(t) ?:
@@ -2667,10 +2708,15 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 	scoped_guard(mutex, &rango_daily.gate) {
 		if (rango_daily.halted)
 			return -ECANCELED;
-		ret = cs35l43_cutoff_live(gen, begin) ?: cs35l43_ep1_check() ?:
+		ret = cs35l43_cutoff_live(gen, begin);
+		if (ret)
+			return ret;
+		cs35l43_mark(t, CS35L43_MARK_LIVE);
+		ret = cs35l43_ep1_check() ?:
 		      cs35l43_cutoff_renew(gen, begin, CS35L43_GUARD_SPAN_NS);
 		if (ret)
 			return ret;
+		cs35l43_mark(t, CS35L43_MARK_RENEWED);
 		atomic_set(&rango_daily.live, 1);
 		hrtimer_start(&rango_daily.timer, ns_to_ktime(begin + CS35L43_GUARD_TICK_NS),
 			      HRTIMER_MODE_ABS);
