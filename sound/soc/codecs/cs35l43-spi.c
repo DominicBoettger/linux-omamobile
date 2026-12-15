@@ -28,7 +28,6 @@
 #include "wm_adsp.h"
 #include "cs35l43.h"
 #include "cs35l43-cutoff.h"
-#include "cs35l43-tone.h"
 #include <sound/cs35l43.h>
 
 static struct regmap_config cs35l43_regmap_spi = {
@@ -130,7 +129,6 @@ static void cs35l43_spi_shutdown(struct spi_device *spi)
 
 static struct attribute *cs35l43_attrs[] = {
 	&dev_attr_protection.attr,
-	&dev_attr_window.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(cs35l43);
@@ -155,8 +153,7 @@ static int __init cs35l43_spi_init(void)
 	ret = cs35l43_cutoff_init();
 	if (ret)
 		return ret;
-	cs35l43_tone_init();
-	cs35l43_window_init();
+	cs35l43_generation_init();
 	cs35l43_daily_init();
 	ret = spi_register_driver(&cs35l43_spi_driver);
 	if (ret)
@@ -169,7 +166,6 @@ static void __exit cs35l43_spi_exit(void)
 {
 	spi_unregister_driver(&cs35l43_spi_driver);
 	cs35l43_daily_exit();
-	cs35l43_tone_exit();
 	cs35l43_cutoff_exit();
 }
 module_exit(cs35l43_spi_exit);

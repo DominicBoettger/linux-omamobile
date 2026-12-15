@@ -59,7 +59,7 @@
 #define CUTOFF_PM_WAIT_MS	100
 
 enum cs35l43_cutoff_phase {
-	GUARD_OFF,		/* a fixed window, or idle */
+	GUARD_OFF,		/* idle */
 	GUARD_STARTING,		/* before the confirmed amplifier pair */
 	GUARD_LIVE,		/* renewals allowed */
 	GUARD_STOPPING,		/* no renewal; the deadline only shortens */
@@ -205,9 +205,11 @@ static enum hrtimer_restart cutoff_expired(struct hrtimer *timer)
  * latched. A guarded stream refuses it and keeps playing, as does a disarm
  * in progress: the robust PM chain does not call a failed notifier back,
  * so nothing is blocked for those.
- * Otherwise fire an armed window, wait a bounded time for the edge, and
- * refuse the transition in every case where the cutoff was used without a
- * verified shutdown: the edge does not prove retention across sleep.
+ * The cutoff is armed only through cs35l43_cutoff_guard(), so ARMED without
+ * a guard phase is an inconsistent state: fire it as a safety shutdown,
+ * wait a bounded time for the edge, and refuse the transition in every case
+ * where the cutoff was used without a verified shutdown: the edge does not
+ * prove retention across sleep.
  */
 static int cutoff_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
@@ -261,16 +263,6 @@ static int cutoff_pm_notify(struct notifier_block *nb, unsigned long action, voi
 	}
 }
 
-/**
- * cs35l43_cutoff_arm() - arm the cutoff before powering up the pair
- * @reset: the pair's reset descriptor, verified as output and high
- * @deadline_ns: absolute CLOCK_BOOTTIME deadline covering the transition
- *		 and the verified paired shutdown
- *
- * Return: 0 if armed, -EINVAL if @reset is not the descriptor handed over
- * at join, -EIO if latched, -EBUSY during a system sleep transition or
- * while another window is open, -ETIME if the deadline has already passed.
- */
 static int cutoff_arm(struct gpio_desc *reset, u64 deadline_ns,
 		      enum cs35l43_cutoff_phase phase, u64 generation)
 {
@@ -302,19 +294,16 @@ static int cutoff_arm(struct gpio_desc *reset, u64 deadline_ns,
 	return ret;
 }
 
-int cs35l43_cutoff_arm(struct gpio_desc *reset, u64 deadline_ns)
-{
-	return cutoff_arm(reset, deadline_ns, GUARD_OFF, 0);
-}
-
 /**
  * cs35l43_cutoff_guard() - arm the guarded mode before powering up the pair
- * @reset: as for cs35l43_cutoff_arm()
+ * @reset: the pair's reset descriptor, verified as output and high
  * @generation: the stream generation the guard belongs to
  * @deadline_ns: absolute CLOCK_BOOTTIME deadline for the start, up to the
  *		 confirmed amplifier pair, independent of any later renewal
  *
- * Return: as cs35l43_cutoff_arm().
+ * Return: 0 if armed, -EINVAL if @reset is not the descriptor handed over
+ * at join, -EIO if latched, -EBUSY during a system sleep transition or
+ * while another window is open, -ETIME if the deadline has already passed.
  */
 int cs35l43_cutoff_guard(struct gpio_desc *reset, u64 generation, u64 deadline_ns)
 {
@@ -518,10 +507,11 @@ int cs35l43_cutoff_set_reset(struct gpio_desc *reset)
  * cs35l43_cutoff_fire() - fire an armed cutoff now
  * @reason: static string for the log
  *
- * Non-blocking and lock-free; a no-op unless the cutoff is armed. Use it
- * where the pair is known to be off outside a window, such as a stream
- * stop that only ends the current window. A controlled stop of a guarded
- * stream uses cs35l43_cutoff_stopping() instead.
+ * Non-blocking and lock-free; a no-op unless the cutoff is armed. A safety
+ * net where no guarded stream is expected to hold the cutoff, such as a
+ * clock stop or a removal without an active stream: an armed cutoff found
+ * there is fired. A controlled stop of a guarded stream uses
+ * cs35l43_cutoff_stopping(), a fault cs35l43_cutoff_trip().
  */
 void cs35l43_cutoff_fire(const char *reason)
 {

@@ -55,8 +55,7 @@ struct cs35l43_protection {
 	struct prot_trace trace;
 	struct cs_dsp dsp;
 	struct spi_device *spi;
-	struct delayed_work monitor;
-	u64 zero_deadline, epoch;
+	u64 epoch;
 	bool pup_pending, pause_attempted;
 	int off_error;
 	u32 play_state;
@@ -68,7 +67,6 @@ struct cs35l43_protection {
 	bool status_sampled;
 	unsigned int active_count;
 	bool play_sampled;
-	bool reported;
 	const struct firmware *delta;
 	const struct firmware *loading_model;
 	size_t model_pos;
@@ -476,7 +474,7 @@ static int prot_coeff(struct cs_dsp *dsp, const struct firmware *fw,
 				struct cs35l43_protection *p;
 
 				p = container_of(dsp, struct cs35l43_protection, dsp);
-				if (atomic64_read(&zero_generation) != p->epoch)
+				if (atomic64_read(&rango_generation) != p->epoch)
 					return -ECANCELED;
 			}
 			ret = regmap_raw_write(dsp->regmap, reg + addr, item->data, len);
@@ -853,7 +851,8 @@ static int prot_route_check(struct cs35l43_private *amp, u32 reg, u32 mask, u32 
 /*
  * Keep the original read order. The first active check follows delta
  * verification and prot_live(). Subsequent checks include the pair
- * validation and monitor. Do not retry a transient or print before PAUSE.
+ * validation and the daily guard. Do not retry a transient or print before
+ * PAUSE.
  */
 static int prot_window_read(struct cs35l43_protection *p, struct prot_window *w)
 {
@@ -909,77 +908,6 @@ static int prot_audio_sample(struct cs35l43_protection *p)
 	p->active_count++;
 	p->active_last = state;
 	return state == 2 ? 0 : -EIO;
-}
-
-static void prot_print_window(struct cs35l43_protection *p, const char *phase,
-			      const struct prot_window *w)
-{
-	if (!w->end)
-		return;
-	if (w->rc) {
-		dev_err(p->dsp.dev, "digital window %s failed: %d\n", phase, w->rc);
-		return;
-	}
-	dev_info(p->dsp.dev,
-		 "digital window %s ns=%llu-%llu CLOCK_OK=%06x AUDIO_STATE=%u LAST_CMD=%06x\n",
-		 phase, w->begin, w->end, w->clock, w->state, w->last);
-}
-
-static void prot_print_trace(struct cs35l43_protection *p)
-{
-	const struct prot_trace *t = &p->trace;
-
-	if (!t->begin)
-		return;
-	if (t->rc)
-		dev_err(p->dsp.dev, "digital snapshot failed: %d\n", t->rc);
-	else
-		dev_info(p->dsp.dev,
-			 "digital pre ns=%llu REF=%08x STS2=%08x AUDIO_EN_STATUS=%06x\n",
-			 t->begin, t->ref, t->sts, t->before);
-	prot_print_window(p, "pre", &t->pre);
-	prot_print_window(p, "mailbox", &t->mailbox);
-	if (!t->rc && t->verified)
-		dev_info(p->dsp.dev,
-			 "digital times PLAY=%llu-%llu EN=%llu-%llu AUDIO_EN_STATUS=%06x PLL_SAMPLE=%llu-%llu STS2=%08x DELTA=%llu-%llu\n",
-			 t->play, t->sent, t->enable_begin, t->enable_end, t->after,
-			 t->pll_begin, t->pll_end, t->pll_sts, t->delta, t->verified);
-	prot_print_window(p, "waiting", &t->active);
-}
-
-static void prot_report(struct cs35l43_protection *p)
-{
-	unsigned int i;
-
-	if (p->reported || (!p->trace.begin && !p->route_reg))
-		return;
-	p->reported = true;
-	if (p->pause_attempted && !p->playing)
-		dev_info(p->dsp.dev, "digital PAUSE verified, audio=0\n");
-	prot_print_trace(p);
-	if (p->play_sampled)
-		dev_info(p->dsp.dev, "digital sample mailbox AUDIO_STATE=%u expected=1\n",
-			 p->play_state);
-	if (p->status_sampled)
-		dev_info(p->dsp.dev, "digital sample status AUDIO_STATE=%u expected=2\n",
-			 p->status_state);
-	if (p->active_rc)
-		dev_err(p->dsp.dev, "digital active[%u] AUDIO_STATE read failed: %d\n",
-			p->active_count, p->active_rc);
-	if (p->route_rc)
-		dev_err(p->dsp.dev, "digital route[%u] reg=%#x read failed: %d\n",
-			p->route_count - 1, p->route_reg, p->route_rc);
-	else if (p->route_reg)
-		dev_err(p->dsp.dev,
-			"digital route[%u] reg=%#x mask=%#x expected=%#x actual=%#x\n",
-			p->route_count - 1, p->route_reg, p->route_mask,
-			p->route_expected, p->route_actual);
-	for (i = 0; i < p->active_count && i < ARRAY_SIZE(p->active_state); i++)
-		dev_info(p->dsp.dev, "digital sample active[%u] AUDIO_STATE=%u expected=2\n",
-			 i, p->active_state[i]);
-	if (p->active_count > ARRAY_SIZE(p->active_state) && p->active_last != 2)
-		dev_info(p->dsp.dev, "digital sample active[%u] AUDIO_STATE=%u expected=2\n",
-			 p->active_count - 1, p->active_last);
 }
 
 static int prot_active(struct cs35l43_protection *p)
@@ -1043,21 +971,19 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		if (ret)
 			goto fail;
 		/* Even a failed PLAY may have reached the device. */
-		if (atomic64_read(&zero_generation) != p->epoch)
+		if (atomic64_read(&rango_generation) != p->epoch)
 			return -ECANCELED;
-		p->zero_deadline = ktime_get_boottime_ns() + 5ULL * NSEC_PER_SEC;
 		p->play_attempted = true;
 		p->pause_attempted = false;
 		p->playing = true;
 	} else {
-		cancel_delayed_work(&p->monitor);
 		if (!p->playing || !p->initialized)
 			return 0;
 	}
 	phase = "mailbox";
 	if (play) {
 		t->play = ktime_get_boottime_ns();
-		if (atomic64_read(&zero_generation) != p->epoch) {
+		if (atomic64_read(&rango_generation) != p->epoch) {
 			p->playing = false;
 			return -ECANCELED;
 		}
@@ -1082,7 +1008,7 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		p->play_state = state;
 		p->play_sampled = true;
 	}
-	/* Only WAITING identifies the pre-GLOBAL transition under test. */
+	/* Only WAITING identifies the pre-GLOBAL transition. */
 	if (play && t->mailbox.last != 1) {
 		ret = -EPROTO;
 		goto fail;
@@ -1108,7 +1034,10 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 
 	/* A single fixed media profile per side, reset on each preload. */
 	if (!p->applied) {
-		/* Never span the unrelated words between EN and CLOCK_OK. */
+		/*
+		 * Never span the unrelated words between EN and CLOCK_OK. The
+		 * read must succeed and fit 24 bits; its value is not judged.
+		 */
 		phase = "pre-delta enable";
 		t->enable_begin = ktime_get_boottime_ns();
 		t->rc = regmap_read(map, 0x02801030, &t->after);
@@ -1118,7 +1047,7 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		ret = t->rc;
 		if (ret)
 			goto fail;
-		/* One status observation before the delta, without polling. */
+		/* One status read before the delta, without polling; only its success counts. */
 		phase = "pre-delta STS2";
 		t->pll_begin = ktime_get_boottime_ns();
 		t->rc = regmap_read_bypassed(amp->regmap, CS35L43_IRQ1_STS_2, &t->pll_sts);
@@ -1126,7 +1055,7 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		ret = t->rc;
 		if (ret)
 			goto fail;
-		if (atomic64_read(&zero_generation) != p->epoch)
+		if (atomic64_read(&rango_generation) != p->epoch)
 			return -ECANCELED;
 		phase = "media delta";
 		t->delta = ktime_get_boottime_ns();
@@ -1136,7 +1065,7 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		if (ret)
 			goto fail;
 		t->verified = ktime_get_boottime_ns();
-		if (atomic64_read(&zero_generation) != p->epoch)
+		if (atomic64_read(&rango_generation) != p->epoch)
 			return -ECANCELED;
 		p->applied = true;
 	}
@@ -1158,7 +1087,7 @@ fail:
 	return prot_error(p, ret);
 }
 
-/* GLOBAL is allowed only inside the paired zero-stream observation. */
+/* GLOBAL is allowed only inside the paired daily start. */
 static int prot_blocks(struct cs35l43_private *amp, bool enabled, u64 end)
 {
 	return prot_peak_check(amp) ?:
@@ -1181,36 +1110,10 @@ static int prot_levels(struct cs35l43_private *amp)
 
 static int prot_power(struct cs35l43_private *amp)
 {
-	if (amp->amp_powered) {
-		if (ktime_get_boottime_ns() >= amp->protection->zero_deadline)
-			return -ETIMEDOUT;
+	if (amp->amp_powered)
 		return prot_expect(amp->regmap, CS35L43_IRQ1_STS_2, 0x107, 7) ?:
 		       prot_levels(amp);
-	}
 	return prot_levels(amp);
-}
-
-static void prot_monitor(struct work_struct *work)
-{
-	struct cs35l43_protection *p = container_of(to_delayed_work(work),
-						   struct cs35l43_protection, monitor);
-	struct cs35l43_private *amp = spi_get_drvdata(p->spi);
-
-	guard(mutex)(&rango_lock);
-	if (!p->playing)
-		return;
-	/* Bound both DSPs independently of the PCM writer and FE pump. */
-	if (ktime_get_boottime_ns() >= p->zero_deadline) {
-		dev_err(amp->dev, "digital PLAY deadline exceeded\n");
-		cs35l43_pair_off(amp, -ETIMEDOUT);
-		return;
-	}
-	if (!amp->amp_powered || prot_power(amp) || prot_route(amp) || prot_active(p)) {
-		dev_err(amp->dev, "protection lost\n");
-		cs35l43_pair_off(amp, -EIO);
-		return;
-	}
-	schedule_delayed_work(&p->monitor, msecs_to_jiffies(200));
 }
 
 static ssize_t protection_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -1251,7 +1154,6 @@ static void prot_exit(struct cs35l43_private *amp)
 
 	if (!p || !p->initialized)
 		return;
-	disable_delayed_work_sync(&p->monitor);
 	guard(mutex)(&rango_lock);
 	amp->clock_pending = false;
 	amp->clock_ready = false;
@@ -1305,7 +1207,6 @@ static int prot_init(struct cs35l43_private *amp)
 		return -ENOMEM;
 	amp->protection = p;
 	p->spi = spi;
-	INIT_DELAYED_WORK(&p->monitor, prot_monitor);
 	if (prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ||
 	    prot_expect(amp->regmap, CS35L43_BLOCK_ENABLES, U32_MAX, 0x20) ||
 	    prot_expect(amp->regmap, CS35L43_DSP1_WDT_CONTROL, BIT(0), 0) ||
