@@ -1172,7 +1172,7 @@ static int prot_command_run(struct cs35l43_private *amp, bool play)
 
 	lockdep_assert_held(&rango_lock);
 	if (play) {
-		ret = prot_prepare_play(amp) ?: prot_send_play(amp);
+		ret = prot_prepare_play(amp) ?: cs35l43_play_permitted() ?: prot_send_play(amp);
 		if (ret)
 			return ret;
 		usleep_range(2000, 2200);

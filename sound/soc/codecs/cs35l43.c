@@ -964,6 +964,8 @@ static bool prot_daily_active(void)
 	return READ_ONCE(rango_daily.active);
 }
 
+static int cs35l43_play_permitted(void);
+
 #include "cs35l43-protect.h"
 
 static void cs35l43_inhibit(struct cs35l43_private *amp)
@@ -2262,7 +2264,7 @@ static void cs35l43_ep1_unbind(void)
  * totals, consumption never ahead of publication, and both stamps fresh.
  * The time is taken under the lock, so that every stored stamp precedes it.
  */
-static int cs35l43_ep1_check(void)
+static int cs35l43_ep1_validate(bool prearm)
 {
 	unsigned long flags;
 	u64 now;
@@ -2280,13 +2282,31 @@ static int cs35l43_ep1_check(void)
 		ret = -EPIPE;
 	else if (rango_ep1.read_at > now || rango_ep1.written_at > now)
 		ret = -EPROTO;
-	else if (now - rango_ep1.read_at >= CS35L43_EP1_READ_NS ||
+	else if (prearm && rango_ep1.stopping) {
+		rango_daily.cancelled = true;
+		ret = -ECANCELED;
+	} else if (now - rango_ep1.read_at >= CS35L43_EP1_READ_NS ||
 		 now - rango_ep1.written_at >= CS35L43_EP1_WRITE_NS)
 		ret = -ENODATA;
 	else
 		ret = 0;
 	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
 	return ret;
+}
+
+static int cs35l43_ep1_check(void)
+{
+	return cs35l43_ep1_validate(false);
+}
+
+/*
+ * Last decision before a warm PLAY or arming. No SPI between it and
+ * the command. A request after this point can stop the next step only.
+ */
+static int cs35l43_play_permitted(void)
+{
+	lockdep_assert_held(&rango_daily.gate);
+	return cs35l43_stream_valid(U64_MAX) ?: cs35l43_ep1_validate(true);
 }
 
 /*
@@ -2313,7 +2333,10 @@ static int cs35l43_ep1_ready(const struct cs35l43_private *amp, bool bind, u64 r
 		ret = -EPIPE;
 	else if (rango_ep1.read_at > now || rango_ep1.written_at > now)
 		ret = -EPROTO;
-	else if (rango_ep1.run < CS35L43_EP1_RUN || rango_ep1.run_at < amp->clock_edge ||
+	else if (bind && rango_ep1.stopping) {
+		rango_daily.cancelled = true;
+		ret = -ECANCELED;
+	} else if (rango_ep1.run < CS35L43_EP1_RUN || rango_ep1.run_at < amp->clock_edge ||
 		 rango_ep1.read_at - rango_ep1.run_at < CS35L43_EP1_RUN_NS ||
 		 rango_ep1.read - rango_ep1.run_from <
 		 div_u64(rango_ep1.second * CS35L43_EP1_RUN_NS, NSEC_PER_SEC) ||
@@ -3051,7 +3074,7 @@ static int cs35l43_daily_arm(struct cs35l43_trial *t, u64 gen, u64 *start)
 	if (gen != atomic64_read(&rango_generation))
 		return -ECANCELED;
 	*start = cs35l43_mark(t, CS35L43_MARK_ARMED);
-	ret = cs35l43_ep1_check() ?: cs35l43_stream_valid(t->end);
+	ret = cs35l43_stream_valid(t->end) ?: cs35l43_ep1_validate(true);
 	if (ret)
 		return ret;
 	t->end = *start + CS35L43_TRIAL_NS;
@@ -3066,7 +3089,7 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 	int i, ret;
 
 	/* Before the deadline starts: EP1, both levels and routes, the stream. */
-	ret = cs35l43_ep1_check();
+	ret = cs35l43_ep1_validate(true);
 	for (i = 0; !ret && i < ARRAY_SIZE(rango_amps); i++)
 		ret = cs35l43_daily_levels(rango_amps[i], false);
 	if (ret)
@@ -3080,8 +3103,7 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 	ret = cs35l43_pair_sample(t, "pre-pup");
 	rango_daily.prearm = false;
 	ret = ret ?: abort_boundary(t, 3);
-	ret = ret ?: cs35l43_daily_step(cs35l43_stop_before_arm() ?:
-					cs35l43_daily_arm(t, gen, &start));
+	ret = ret ?: cs35l43_daily_step(cs35l43_daily_arm(t, gen, &start));
 	if (ret)
 		return ret;
 	t->armed = true;
@@ -3328,6 +3350,8 @@ static int cs35l43_start_refused(int ret)
 	scoped_guard(mutex, &rango_daily.setup)
 		rango_daily.active = false;
 	l->clock_ready = false;
+	if (ret == -ECANCELED && rango_daily.cancelled && cs35l43_stop_requested())
+		return 0;
 	if (ret != -EAGAIN)
 		return ret;
 	dev_info(l->dev, "EP1 reading not steady before the start, looking again\n");
