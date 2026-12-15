@@ -2253,7 +2253,7 @@ static int cs35l43_ep1_check(void)
  * else the error. Before a start no answer trips anything; with @bind the
  * guard is bound to just the stream that was found steady.
  */
-static int cs35l43_ep1_steady(const struct cs35l43_private *amp, bool bind)
+static int cs35l43_ep1_ready(const struct cs35l43_private *amp, bool bind, u64 reserve)
 {
 	unsigned long flags;
 	u64 now;
@@ -2275,8 +2275,8 @@ static int cs35l43_ep1_steady(const struct cs35l43_private *amp, bool bind)
 		 rango_ep1.read_at - rango_ep1.run_at < CS35L43_EP1_RUN_NS ||
 		 rango_ep1.read - rango_ep1.run_from <
 		 div_u64(rango_ep1.second * CS35L43_EP1_RUN_NS, NSEC_PER_SEC) ||
-		 now - rango_ep1.read_at >= CS35L43_EP1_READ_NS ||
-		 now - rango_ep1.written_at >= CS35L43_EP1_WRITE_NS)
+		 now - rango_ep1.read_at >= CS35L43_EP1_READ_NS - reserve ||
+		 now - rango_ep1.written_at >= CS35L43_EP1_WRITE_NS - reserve)
 		ret = -EAGAIN;
 	else
 		ret = 0;
@@ -2284,6 +2284,11 @@ static int cs35l43_ep1_steady(const struct cs35l43_private *amp, bool bind)
 		rango_ep1.bound = rango_ep1.epoch;
 	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
 	return ret;
+}
+
+static int cs35l43_ep1_steady(const struct cs35l43_private *amp, bool bind)
+{
+	return cs35l43_ep1_ready(amp, bind, 0);
 }
 
 /* The daily levels with the AMP output of each side as expected now. */
@@ -3175,28 +3180,54 @@ static int cs35l43_start_refused(int ret)
 }
 
 /*
- * A cold L-only stop would leave L with a verified delta and R pristine.
- * Serialize the cold pair against halt while GLOBAL and AMP are still off.
- * The card keeps the source bound until clock stop returns. That alone
- * does not prove progress: check EP1 and the stream again before R.
- * Never complete a failed command or repair a partial pair by retrying.
+ * Finish both prechecks before binding EP1. Reserve half the read age
+ * for the writes, but never assume that the first SPI transfer was fast.
+ * Halt can win before the pair or after R, not between the two writes.
  */
-static int cs35l43_play_cold(void)
+static int cs35l43_play_cold(bool *refused)
 {
 	struct cs35l43_private *l = rango_amps[0], *r = rango_amps[1];
 	int ret;
 
 	lockdep_assert_held(&rango_lock);
 	lockdep_assert_held(&rango_daily.gate);
-	ret = prot_command(l, true);
+	ret = cs35l43_stream_valid(U64_MAX);
+	if (ret)
+		return ret;
+	ret = cs35l43_ep1_ready(l, true, CS35L43_EP1_READ_NS / 2);
+	if (ret) {
+		*refused = true;
+		return ret;
+	}
+	ret = prot_send_play(l);
 	if (ret)
 		return ret;
 	rango_daily.played = BIT(0);
-	ret = cs35l43_daily_levels(l, false) ?: cs35l43_daily_levels(r, false) ?:
-	      cs35l43_stream_valid(U64_MAX) ?: cs35l43_ep1_check() ?:
-	      prot_command(r, true);
+	ret = cs35l43_stream_valid(U64_MAX) ?: cs35l43_ep1_check() ?: prot_send_play(r);
 	if (!ret)
 		rango_daily.played |= BIT(1);
+	return ret;
+}
+
+static int cs35l43_cold_pair(bool *refused)
+{
+	struct cs35l43_private *l = rango_amps[0], *r = rango_amps[1];
+	int ret;
+
+	ret = prot_prepare_play(l) ?: prot_prepare_play(r) ?:
+	      cs35l43_daily_levels(l, false) ?: cs35l43_daily_levels(r, false);
+	if (ret)
+		return ret;
+	ret = cs35l43_daily_step(cs35l43_play_cold(refused));
+	if (ret)
+		return ret;
+
+	/* Both mailboxes must answer before writing either media delta. */
+	usleep_range(2000, 2200);
+	ret = prot_play_reply(l) ?: prot_play_reply(r) ?:
+	      prot_apply_play(l) ?: prot_apply_play(r);
+	l->protection->trace.result = ret;
+	r->protection->trace.result = ret;
 	return ret;
 }
 
@@ -3235,13 +3266,20 @@ static int cs35l43_daily_start(struct cs35l43_private *amp)
 		      cs35l43_stream_valid(U64_MAX);
 		/* Now, not at the clock point: the checks since took their time. */
 		if (!ret && !i) {
+			if (!rango_daily.was_warm) {
+				bool refused = false;
+
+				ret = cs35l43_cold_pair(&refused);
+				if (refused)
+					return cs35l43_start_refused(ret);
+				/* Honour a halt during the replies before sampling EP1 again. */
+				if (!ret)
+					ret = cs35l43_daily_step(0);
+				break;
+			}
 			ret = cs35l43_ep1_steady(l, true);
 			if (ret)
 				return cs35l43_start_refused(ret);
-			if (!rango_daily.was_warm) {
-				ret = cs35l43_daily_step(cs35l43_play_cold());
-				break;
-			}
 		}
 		ret = ret ?: cs35l43_daily_step(prot_command(rango_amps[i], true));
 		if (!ret)

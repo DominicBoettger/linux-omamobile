@@ -1030,100 +1030,77 @@ static int prot_pause_poll(struct cs35l43_protection *p, u32 *state)
 	return -ETIMEDOUT;
 }
 
-static int prot_command_run(struct cs35l43_private *amp, bool play)
+static int prot_play_error(struct cs35l43_private *amp, const char *phase, int ret)
+{
+	dev_err(amp->dev, "protection PLAY %s failed: %d\n", phase, ret);
+	return prot_error(amp->protection, ret);
+}
+
+static int prot_prepare_play(struct cs35l43_private *amp)
+{
+	struct cs35l43_protection *p = amp->protection;
+	int ret;
+
+	lockdep_assert_held(&rango_lock);
+	memset(&p->trace, 0, sizeof(p->trace));
+	ret = prot_preloaded(p) ?: prot_route(amp) ?:
+	      prot_expect(p->dsp.regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ?:
+	      prot_expect(p->dsp.regmap, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0);
+	if (ret)
+		return prot_play_error(amp, "precondition", ret);
+	ret = prot_before_play(amp);
+	return ret ? prot_play_error(amp, "pre-PLAY snapshot", ret) : 0;
+}
+
+static int prot_send_play(struct cs35l43_private *amp)
+{
+	struct cs35l43_protection *p = amp->protection;
+	int ret;
+
+	if (atomic64_read(&rango_generation) != p->epoch)
+		return -ECANCELED;
+	p->trace.play = ktime_get_boottime_ns();
+	if (atomic64_read(&rango_generation) != p->epoch)
+		return -ECANCELED;
+	/* Even a failed write may have reached the device. */
+	p->play_attempted = true;
+	p->pause_attempted = false;
+	p->playing = true;
+	WRITE_ONCE(p->rested, false);
+	ret = regmap_write(p->dsp.regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
+			   CS35L43_MBOX_CMD_AUDIO_PLAY);
+	p->trace.sent = ktime_get_boottime_ns();
+	return ret ? prot_play_error(amp, "mailbox", ret) : 0;
+}
+
+static int prot_play_reply(struct cs35l43_private *amp)
+{
+	struct cs35l43_protection *p = amp->protection;
+	struct prot_window *m = &p->trace.mailbox;
+	int ret;
+
+	ret = prot_window_read(p, m);
+	if (ret)
+		return prot_play_error(amp, "audio state", ret);
+	p->play_state = m->state;
+	p->play_sampled = true;
+	if (m->last != PROT_LAST_PLAY)
+		return prot_play_error(amp, "audio state", -EPROTO);
+	if (!prot_play_state(p, m->state, false)) {
+		dev_err(amp->dev, "protection unexpected audio state %u\n", m->state);
+		return prot_play_error(amp, "audio state", -EIO);
+	}
+	ret = prot_live(p);
+	return ret ? prot_play_error(amp, "DSP status", ret) : 0;
+}
+
+static int prot_apply_play(struct cs35l43_private *amp)
 {
 	struct cs35l43_protection *p = amp->protection;
 	struct regmap *map = p->dsp.regmap;
 	struct prot_trace *t = &p->trace;
-	const char *phase = "precondition";
-	u32 state, allowed = play ? 0 : BIT(CS35L43_AUDIO_STATE_READY) |
-				      BIT(CS35L43_AUDIO_STATE_RAMPDOWN);
+	const char *phase;
 	int ret;
-
-	lockdep_assert_held(&rango_lock);
-	if (play) {
-		ret = prot_preloaded(p);
-		if (!ret)
-			ret = prot_route(amp);
-		if (!ret)
-			ret = prot_expect(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0);
-		if (!ret)
-			ret = prot_expect(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0);
-		if (ret)
-			goto fail;
-		phase = "pre-PLAY snapshot";
-		ret = prot_before_play(amp);
-		if (ret)
-			goto fail;
-		/* Even a failed PLAY may have reached the device. */
-		if (atomic64_read(&rango_generation) != p->epoch)
-			return -ECANCELED;
-		p->play_attempted = true;
-		p->pause_attempted = false;
-		p->playing = true;
-	} else {
-		if (!p->playing || !p->initialized)
-			return 0;
-	}
-	phase = "mailbox";
-	if (play) {
-		t->play = ktime_get_boottime_ns();
-		if (atomic64_read(&rango_generation) != p->epoch) {
-			p->playing = false;
-			return -ECANCELED;
-		}
-	}
-	if (play)
-		WRITE_ONCE(p->rested, false);
-	else
-		p->pause_count = 0;
-	ret = regmap_write(map, CS35L43_DSP_VIRTUAL1_MBOX_1,
-			   play ? CS35L43_MBOX_CMD_AUDIO_PLAY : CS35L43_MBOX_CMD_AUDIO_PAUSE);
-	if (play)
-		t->sent = ktime_get_boottime_ns();
-	else if (!ret)
-		p->pause_sent = ktime_get_boottime_ns();
-	if (ret)
-		goto fail;
-	usleep_range(2000, 2200);
-	phase = "audio state";
-	if (play) {
-		ret = prot_window_read(p, &t->mailbox);
-		state = t->mailbox.state;
-	} else {
-		ret = prot_pause_poll(p, &state);
-	}
-	if (ret)
-		goto fail;
-	if (play) {
-		p->play_state = state;
-		p->play_sampled = true;
-	}
-	/* A fresh answer to this PLAY: LAST_CMD is PLAY. */
-	if (play && t->mailbox.last != PROT_LAST_PLAY) {
-		ret = -EPROTO;
-		goto fail;
-	}
-	if (play && prot_play_state(p, state, false))
-		allowed = BIT(state);
-	if (state > 7 || !(allowed & BIT(state))) {
-		dev_err(amp->dev, "protection unexpected audio state %u\n", state);
-		ret = -EIO;
-		goto fail;
-	}
-	phase = "DSP status";
-	ret = prot_live(p);
-	if (ret)
-		goto fail;
-	if (!play) {
-		/* A transition is not evidence that the FE can drop BCLK. */
-		if (state) {
-			ret = -EAGAIN;
-			goto fail;
-		}
-		p->playing = false;
-		return 0;
-	}
 
 	/* A single fixed media profile per side, reset on each preload. */
 	if (!p->applied) {
@@ -1177,8 +1154,52 @@ static int prot_command_run(struct cs35l43_private *amp, bool play)
 	return 0;
 
 fail:
-	dev_err(amp->dev, "protection %s %s failed: %d\n",
-		play ? "PLAY" : "PAUSE", phase, ret);
+	return prot_play_error(amp, phase, ret);
+}
+
+static int prot_command_run(struct cs35l43_private *amp, bool play)
+{
+	struct cs35l43_protection *p = amp->protection;
+	const char *phase = "mailbox";
+	u32 state;
+	int ret;
+
+	lockdep_assert_held(&rango_lock);
+	if (play) {
+		ret = prot_prepare_play(amp) ?: prot_send_play(amp);
+		if (ret)
+			return ret;
+		usleep_range(2000, 2200);
+		return prot_play_reply(amp) ?: prot_apply_play(amp);
+	}
+	if (!p->playing || !p->initialized)
+		return 0;
+	p->pause_count = 0;
+	ret = regmap_write(p->dsp.regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
+			   CS35L43_MBOX_CMD_AUDIO_PAUSE);
+	if (ret)
+		goto fail;
+	p->pause_sent = ktime_get_boottime_ns();
+	usleep_range(2000, 2200);
+	phase = "audio state";
+	ret = prot_pause_poll(p, &state);
+	if (ret)
+		goto fail;
+	if (state != CS35L43_AUDIO_STATE_READY && state != CS35L43_AUDIO_STATE_RAMPDOWN) {
+		dev_err(amp->dev, "protection unexpected audio state %u\n", state);
+		ret = -EIO;
+		goto fail;
+	}
+	phase = "DSP status";
+	ret = prot_live(p);
+	if (!ret && state != CS35L43_AUDIO_STATE_READY)
+		ret = -EAGAIN;
+	if (!ret) {
+		p->playing = false;
+		return 0;
+	}
+fail:
+	dev_err(amp->dev, "protection PAUSE %s failed: %d\n", phase, ret);
 	return prot_error(p, ret);
 }
 
@@ -1188,8 +1209,6 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 	struct prot_trace *t = &amp->protection->trace;
 	int ret;
 
-	if (play)
-		memset(t, 0, sizeof(*t));
 	ret = prot_command_run(amp, play);
 	if (play)
 		t->result = ret;
