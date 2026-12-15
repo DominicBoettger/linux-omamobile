@@ -920,16 +920,19 @@ static void dc9x00_arm_output(struct dc9x00_pipe *pipe)
 {
 	struct dc9x00_drm *priv = pipe->priv;
 	unsigned long flags;
+	u32 pending;
 
 	spin_lock_irqsave(&priv->intr_lock, flags);
 	writel(1, priv->base + DC9X00_OUTPUT_START(pipe->id));
 	readl(priv->base + DC9X00_OUTPUT_START(pipe->id));
-	/* Drop a TE edge that is already pending. */
+	/* Drop a TE edge that is already pending, but record it. */
+	pending = readl(priv->base + DC9X00_BE_INTR_STATUS);
 	writel(DC9X00_BE_OUTPATH_TE_RISING(pipe->id), priv->base + DC9X00_BE_INTR_STATUS);
 	pipe->armed_ns = ktime_get_ns();
 	if (dc9x00_frame_trace_enabled())
 		dc9x00_trace_emit(&priv->drm, NULL, DC9X00_TRACE_OUTPUT_START,
-				  pipe->crtc.base.id, pipe->armed_ns, 0, 0, 0, 0, 0, pipe->id);
+				  pipe->crtc.base.id, pipe->armed_ns, 0, pending, 0, 0, 0,
+				  pipe->id);
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
 }
 
@@ -999,13 +1002,20 @@ static bool dc9x00_first_waits_for_low(const struct dc9x00_pipe *pipe)
 /* TEST ONLY: a frame handed over with START needs this time before the next TE. */
 #define DC9X00_FIRST_END_MARGIN_US	3000
 
-static bool dc9x00_in_te_low(struct dc9x00_pipe *pipe, const struct dc9x00_te_window *win, s64 now)
+static bool dc9x00_in_te_low(struct dc9x00_pipe *pipe, const struct dc9x00_te_window *win, s64 *now)
 {
+	struct dc9x00_drm *priv = pipe->priv;
 	s64 phase;
+	u32 pending;
 
-	if (!pipe->te_ref_ns || now < pipe->te_ref_ns)
+	lockdep_assert_held(&priv->intr_lock);
+	/* The handler needs intr_lock: look for an edge it has not seen yet. */
+	pending = readl(priv->base + DC9X00_BE_INTR_STATUS) &
+		  DC9X00_BE_OUTPATH_TE_RISING(pipe->id);
+	*now = ktime_get_ns();
+	if (pending || !pipe->te_ref_ns || *now < pipe->te_ref_ns)
 		return false;
-	div64_s64_rem(now - pipe->te_ref_ns, (s64)win->period_us * NSEC_PER_USEC, &phase);
+	div64_s64_rem(*now - pipe->te_ref_ns, (s64)win->period_us * NSEC_PER_USEC, &phase);
 	return phase >= win->begin_ns && phase < win->end_ns;
 }
 
@@ -1024,7 +1034,7 @@ static int dc9x00_lock_first_frame(struct dc9x00_pipe *pipe, struct dc9x00_te_wi
 	s64 high = win->begin_ns - DC9X00_TE_LOW_BEGIN_MARGIN_US * NSEC_PER_USEC;
 	s64 from = pipe->armed_ns ? pipe->armed_ns + NSEC_PER_MSEC : pipe->programmed_ns;
 	bool falling = pipe->first_mode == DC9X00_FIRST_P;
-	s64 phase;
+	s64 phase, now;
 
 	win->end_ns = period - DC9X00_FIRST_END_MARGIN_US * NSEC_PER_USEC;
 	*info = pipe->first_mode;
@@ -1045,14 +1055,13 @@ static int dc9x00_lock_first_frame(struct dc9x00_pipe *pipe, struct dc9x00_te_wi
 		}
 		if (atomic64_read(&pipe->last_te_ns) >= from) {
 			*info |= DC9X00_FIRST_SAW_RISING;
-			if (pipe->first_mode != DC9X00_FIRST_R)
-				pipe->te_ref_ns = atomic64_read(&pipe->last_te_ns);
+			pipe->te_ref_ns = atomic64_read(&pipe->last_te_ns);
 		}
 		if (!dc9x00_first_waits_for_low(pipe))
 			return 0;
 		if (!pipe->te_ref_ns)
 			return -ETIMEDOUT;
-		if (dc9x00_in_te_low(pipe, win, ktime_get_ns()))
+		if (dc9x00_in_te_low(pipe, win, &now))
 			return 0;
 		if (pipe->needs_reset || *tries == DC9X00_FIRST_FRAME_TRIES + 1)
 			return -EAGAIN;
@@ -1177,7 +1186,8 @@ static void dc9x00_learn_te(struct dc9x00_pipe *pipe, const struct drm_display_m
 	unsigned long flags;
 	s64 edge = 0;
 
-	if (priv->active_mask != BIT(pipe->id))
+	/* After a failed reset the next one must not hide it. */
+	if (pipe->needs_reset || priv->active_mask != BIT(pipe->id))
 		return;
 	dc9x00_arm_output(pipe);
 	if (wait_event_timeout(*drm_crtc_vblank_waitqueue(&pipe->crtc),
@@ -1439,8 +1449,8 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 	if (first) {
 		/* The hand-over must also have ended in TE low. */
 		readl(priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
-		now = ktime_get_ns();
-		if (!miss && dc9x00_first_waits_for_low(pipe) && !dc9x00_in_te_low(pipe, &win, now))
+		if (!dc9x00_in_te_low(pipe, &win, &now) && !miss &&
+		    dc9x00_first_waits_for_low(pipe))
 			miss = -EAGAIN;
 		if (miss)
 			atomic64_inc(&pipe->first_frame_misses);
