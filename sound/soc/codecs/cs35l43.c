@@ -41,6 +41,7 @@
 #include <linux/spi/spi.h>
 #include <linux/err.h>
 #include <linux/firmware.h>
+#include <linux/kthread.h>
 #include <linux/timekeeping.h>
 #include <linux/preempt.h>
 #include <linux/random.h>
@@ -85,6 +86,8 @@ void cs35l43_generation_init(void)
 static struct {
 	struct hrtimer timer;
 	struct work_struct work;
+	struct kthread_worker *starter;
+	struct kthread_work start;
 	struct mutex gate;
 	struct mutex setup;
 	bool halted;		/* gate: a controlled stop of this stream began */
@@ -98,6 +101,7 @@ static struct {
 	atomic_t live;		/* guard ticks allowed */
 	atomic_t missed;	/* ticks that found the guard work still pending */
 	u64 gen;		/* rango_lock */
+	u64 start_gen;		/* rango_lock: the stream @start was queued for */
 	u64 ticks;		/* rango_lock */
 } rango_daily;
 
@@ -2530,13 +2534,30 @@ static enum hrtimer_restart cs35l43_guard_tick(struct hrtimer *timer)
 	return HRTIMER_RESTART;
 }
 
-void cs35l43_daily_init(void)
+static void cs35l43_start_work(struct kthread_work *work);
+
+/*
+ * A start reads its way through a 30 ms deadline and sleeps in every
+ * transfer. On a workqueue it competes again after each one with any other
+ * task of its nice level. The thread runs it ahead of those and behind the
+ * cutoff's worker, which must always be able to interrupt it.
+ */
+int cs35l43_daily_init(void)
 {
+	struct kthread_worker *worker;
+
+	worker = kthread_run_worker(0, "cs35l43-start");
+	if (IS_ERR(worker))
+		return PTR_ERR(worker);
+	sched_set_fifo_low(worker->task);
+	rango_daily.starter = worker;
+	kthread_init_work(&rango_daily.start, cs35l43_start_work);
 	raw_spin_lock_init(&rango_ep1.lock);
 	mutex_init(&rango_daily.gate);
 	mutex_init(&rango_daily.setup);
 	INIT_WORK(&rango_daily.work, cs35l43_guard_work);
 	hrtimer_setup(&rango_daily.timer, cs35l43_guard_tick, CLOCK_BOOTTIME, HRTIMER_MODE_ABS);
+	return 0;
 }
 
 void cs35l43_daily_exit(void)
@@ -2544,6 +2565,7 @@ void cs35l43_daily_exit(void)
 	atomic_set(&rango_daily.live, 0);
 	hrtimer_cancel(&rango_daily.timer);
 	cancel_work_sync(&rango_daily.work);
+	kthread_destroy_worker(rango_daily.starter);
 }
 
 /*
@@ -2910,11 +2932,31 @@ static int cs35l43_receiver_start(struct cs35l43_private *amp)
 }
 
 /*
+ * Once everything a start needs is there, it is left to the start work:
+ * the last condition may come from a clock point or from a DAPM event, in
+ * any thread. Nobody waits for the work under rango_lock, which it takes.
+ *
+ * Nothing is queued after a halt, which a new stream alone clears. A clock
+ * stop halts first and then cancels the work, so none is left behind it.
+ * Queued twice the work finds the stream active.
+ */
+static int cs35l43_start_queue(void)
+{
+	lockdep_assert_held(&rango_lock);
+	guard(mutex)(&rango_daily.gate);
+	if (rango_daily.halted)
+		return 0;
+	rango_daily.start_gen = atomic64_read(&rango_generation);
+	kthread_queue_work(rango_daily.starter, &rango_daily.start);
+	return 0;
+}
+
+/*
  * Earpiece mode, keyed on the left amp: the right amp's own clock point
  * and events never start or stop anything, but a right request stops the
  * left stream and is refused.
  */
-static int cs35l43_receiver_sync(struct cs35l43_private *amp)
+static int cs35l43_receiver_sync(struct cs35l43_private *amp, bool start)
 {
 	struct cs35l43_private *l = rango_amps[0], *r = rango_amps[1];
 	int i;
@@ -2939,17 +2981,22 @@ static int cs35l43_receiver_sync(struct cs35l43_private *amp)
 		if (a->amp_powered || a->protection->playing || prot_power(a))
 			return cs35l43_pair_stop(amp, -EIO);
 	}
-	return cs35l43_receiver_start(amp);
+	return start ? cs35l43_receiver_start(amp) : cs35l43_start_queue();
 }
 
-static int cs35l43_amp_sync(struct cs35l43_private *amp)
+/*
+ * Every change of a request or a clock point: stop the pair unless this side
+ * has both, else have it started once both sides do. Only the start work
+ * passes @start.
+ */
+static int cs35l43_amp_sync(struct cs35l43_private *amp, bool start)
 {
 	struct cs35l43_private *a;
 	int i;
 
 	lockdep_assert_held(&rango_lock);
 	if (rango_daily.receiver)
-		return cs35l43_receiver_sync(amp);
+		return cs35l43_receiver_sync(amp, start);
 	if (!amp->amp_requested || !amp->clock_ready)
 		return cs35l43_pair_stop(amp, 0);
 	/* A daily stream is checked by its guard alone, without the 5 s bound. */
@@ -2974,7 +3021,32 @@ static int cs35l43_amp_sync(struct cs35l43_private *amp)
 	}
 	if (amp->protection->playing)
 		return cs35l43_pair_stop(amp, -EALREADY);
-	return cs35l43_daily_start(amp);
+	return start ? cs35l43_daily_start(amp) : cs35l43_start_queue();
+}
+
+/*
+ * All may have changed since it was queued: another stream, a request or
+ * clock point gone, a halt or a removed amp leave nothing to start, and
+ * whoever did that stopped the pair. cs35l43_amp_sync() checks the rest
+ * again. The system does not sleep over a running TDM clock; a work that is
+ * still queued when it does returns here.
+ */
+static void cs35l43_start_work(struct kthread_work *work)
+{
+	struct cs35l43_private *amp;
+	int ret;
+
+	guard(mutex)(&rango_lock);
+	amp = rango_amps[0];
+	if (prot_sleeping() || !amp || !amp->amp_requested || !amp->clock_ready ||
+	    rango_daily.start_gen != atomic64_read(&rango_generation))
+		return;
+	scoped_guard(mutex, &rango_daily.gate)
+		if (rango_daily.halted)
+			return;
+	ret = cs35l43_amp_sync(amp, true);
+	if (ret)
+		dev_err(amp->dev, "delayed digital check failed: %d\n", ret);
 }
 
 static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
@@ -3004,7 +3076,7 @@ static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
 			event);
 		return -EPERM;
 	}
-	return cs35l43_amp_sync(cs35l43);
+	return cs35l43_amp_sync(cs35l43, false);
 }
 
 /* This amp still holds its slot of the pair (rango_lock). */
@@ -3051,7 +3123,7 @@ static void cs35l43_clock_work(struct work_struct *work)
 		return;
 	}
 	cs35l43->clock_ready = true;
-	ret = cs35l43_amp_sync(cs35l43);
+	ret = cs35l43_amp_sync(cs35l43, false);
 	if (ret)
 		dev_err(cs35l43->dev, "delayed digital check failed: %d\n", ret);
 }
@@ -3080,6 +3152,7 @@ int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running)
 		/* The timer first: a late expiry cannot queue the work again. */
 		hrtimer_cancel(&cs35l43->clock_timer);
 		cancel_work_sync(&cs35l43->clock_work);
+		kthread_cancel_work_sync(&rango_daily.start);
 	}
 
 	guard(mutex)(&rango_lock);
@@ -4294,6 +4367,8 @@ static void cs35l43_quiesce(struct cs35l43_private *cs35l43)
 	/* After the leave no start arms the timer again; the timer first. */
 	hrtimer_cancel(&cs35l43->clock_timer);
 	disable_work_sync(&cs35l43->clock_work);
+	/* A pair with a side gone queues no start. */
+	kthread_cancel_work_sync(&rango_daily.start);
 }
 
 static void cs35l43_release_dsp(struct cs35l43_private *cs35l43)

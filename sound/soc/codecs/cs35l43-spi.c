@@ -154,10 +154,18 @@ static int __init cs35l43_spi_init(void)
 	if (ret)
 		return ret;
 	cs35l43_generation_init();
-	cs35l43_daily_init();
+	ret = cs35l43_daily_init();
+	if (ret)
+		goto err_cutoff;
 	ret = spi_register_driver(&cs35l43_spi_driver);
 	if (ret)
-		cs35l43_cutoff_exit();
+		goto err_daily;
+	return 0;
+
+err_daily:
+	cs35l43_daily_exit();
+err_cutoff:
+	cs35l43_cutoff_exit();
 	return ret;
 }
 module_init(cs35l43_spi_init);

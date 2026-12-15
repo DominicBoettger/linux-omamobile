@@ -158,7 +158,7 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 				struct cs35l43_platform_data *pdata);
 extern struct device_attribute dev_attr_protection;
 void cs35l43_generation_init(void);
-void cs35l43_daily_init(void);
+int cs35l43_daily_init(void);
 void cs35l43_daily_exit(void);
 void cs35l43_shutdown(struct cs35l43_private *amp);
 int cs35l43_remove(struct cs35l43_private *cs35l43);
