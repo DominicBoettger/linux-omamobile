@@ -98,7 +98,8 @@ struct cs35l43_protection {
 	bool rested, warm;
 	/* The fault path's PAUSE poll, logged after the stop. */
 	struct prot_pause_read {
-		u64 at;
+		/* after the sleep, and around the read; no @begin: not read */
+		u64 wake, begin, at;
 		u32 state;
 		int rc;
 	} pause_reads[4];
@@ -1005,13 +1006,17 @@ static int prot_pause_poll(struct cs35l43_protection *p, u32 *state)
 {
 	u64 end = p->pause_sent + PROT_PAUSE_NS;
 	struct prot_pause_read *r;
+	u64 begin;
 
 	for (p->pause_count = 0; p->pause_count < ARRAY_SIZE(p->pause_reads);) {
 		if (p->pause_count)
 			usleep_range(400, 500);
-		if (ktime_get_boottime_ns() >= end)
-			return -ETIMEDOUT;
 		r = &p->pause_reads[p->pause_count++];
+		*r = (struct prot_pause_read) { .wake = ktime_get_boottime_ns() };
+		begin = ktime_get_boottime_ns();
+		if (begin >= end)
+			return -ETIMEDOUT;
+		r->begin = begin;
 		r->rc = regmap_read(p->dsp.regmap, 0x280105c, &r->state);
 		r->at = ktime_get_boottime_ns();
 		if (r->rc)

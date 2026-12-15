@@ -91,7 +91,8 @@ struct cs35l43_mark {
  * @gate orders every positive step of a start or renewal against a
  * controlled stop: a step runs only under @gate with @halted clear, and
  * cs35l43_daily_halt() sets @halted under @gate. After the halt no AMP,
- * arm, renewal or tick starts any more. @setup orders the level puts
+ * arm, renewal or tick starts any more. @starter runs the starts and the
+ * controlled stops, one after the other. @setup orders the level puts
  * against a start: a put reserves itself under @setup and runs without
  * it (the source put takes the DAPM mutex, which nests outside rango_lock),
  * a start refuses while a put is in flight, and once a start set @active
@@ -107,6 +108,8 @@ static struct {
 	bool halted;		/* gate: a controlled stop of this stream began */
 	/* gate: the first halt, as it was called and as it moved the deadline */
 	struct cs35l43_mark halt_call, halt;
+	/* gate: the first stop handed to @starter, and taken by it */
+	struct cs35l43_mark halt_queued, halt_entry;
 	bool active;		/* setup + rango_lock: a start began; its stop owes the off */
 	unsigned int puts;	/* setup: level puts in flight */
 	bool receiver;		/* setup + rango_lock: earpiece mode, the left amp alone */
@@ -114,6 +117,7 @@ static struct {
 	bool rx;		/* rango_lock: the active stream is the earpiece's */
 	bool r_refused;		/* rango_lock: the right request refusal was logged */
 	bool prearm;		/* rango_lock: the start's first pair, before the arm */
+	bool starting;		/* rango_lock: a start runs, its guard does not yet */
 	atomic_t live;		/* guard ticks allowed */
 	atomic_t missed;	/* ticks that found the guard work still pending */
 	u64 gen;		/* rango_lock */
@@ -1585,9 +1589,15 @@ struct cs35l43_observation {
 	u8 valid;
 };
 
+/*
+ * One read of a PAUSE poll: @wake after the sleep before it, @begin and @end
+ * around the transfer, @delay as in cs35l43_mark at @end. Without @begin it
+ * was not read.
+ */
 struct cs35l43_pause_sample {
-	u64 at;
+	u64 wake, begin, end, delay;
 	u32 state;
+	int rc;
 };
 
 /* The points in time of a speaker start and of a stream's stop. */
@@ -1599,7 +1609,10 @@ enum cs35l43_mark_id {
 	CS35L43_MARK_RENEWED,	/* the first renewal replaced the deadline */
 	CS35L43_MARK_CALLED,	/* the first halt, before it waited for the gate */
 	CS35L43_MARK_HALT,	/* the stop deadline counts from here */
+	CS35L43_MARK_QUEUED,	/* handed to the start thread */
+	CS35L43_MARK_ENTERED,	/* the start thread took the stop */
 	CS35L43_MARK_STOP,	/* the guard ended, rango_lock taken */
+	CS35L43_MARK_WRITTEN,	/* both AMPs written off */
 	CS35L43_MARK_OFF,	/* both AMPs verified off */
 	CS35L43_MARK_PAUSED,	/* PAUSE and its poll are over */
 	CS35L43_MARK_DISARMED,	/* the verified off ended the deadline */
@@ -1673,20 +1686,22 @@ static u64 cs35l43_mark(struct cs35l43_trial *t, enum cs35l43_mark_id id)
 	return t->marks[id].at;
 }
 
-static void cs35l43_observe_begin(struct cs35l43_observation *s)
+static void cs35l43_note_time(u64 *at, u64 *delay)
 {
 	preempt_disable();
-	s->begin = ktime_get_boottime_ns();
-	s->delay[0] = cs35l43_run_delay();
+	*at = ktime_get_boottime_ns();
+	*delay = cs35l43_run_delay();
 	preempt_enable();
+}
+
+static void cs35l43_observe_begin(struct cs35l43_observation *s)
+{
+	cs35l43_note_time(&s->begin, &s->delay[0]);
 }
 
 static void cs35l43_observe_end(struct cs35l43_observation *s)
 {
-	preempt_disable();
-	s->end = ktime_get_boottime_ns();
-	s->delay[1] = cs35l43_run_delay();
-	preempt_enable();
+	cs35l43_note_time(&s->end, &s->delay[1]);
 }
 
 static int cs35l43_stream_valid(u64 end)
@@ -1722,6 +1737,9 @@ static int cs35l43_trial_valid(u64 end)
 
 	if (ret)
 		return ret;
+	/* A start ends at a halt. A guard's sample runs on: it may find a fault. */
+	if (rango_daily.starting && READ_ONCE(rango_daily.halted))
+		return -ECANCELED;
 	if (rango_daily.prearm)
 		return cs35l43_cutoff_latched() ? -EIO : 0;
 	return cs35l43_cutoff_armed() ? 0 : -ECANCELED;
@@ -1928,7 +1946,7 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 {
 	struct cs35l43_protection *p;
 	bool ready[2] = {};
-	u64 end;
+	u64 end, wake, begin;
 	int i, j, ret;
 
 	for (i = 0; i < 2; i++) {
@@ -1966,6 +1984,9 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 			usleep_range(2000, 2200);
 		else
 			usleep_range(400, 500);
+		wake = ktime_get_boottime_ns();
+		for (i = 0; i < 2; i++)
+			t->pause[j][i].wake = wake;
 		for (i = 0; i < 2; i++) {
 			struct cs35l43_pause_sample *s = &t->pause[j][i];
 
@@ -1973,10 +1994,15 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 			ret = cs35l43_pause_valid(t, end);
 			if (ret)
 				return ret;
-			ret = regmap_read(p->dsp.regmap, 0x0280105c, &s->state);
-			if (ret)
-				return ret;
-			s->at = ktime_get_boottime_ns();
+			/* No read begins at the deadline or after it. */
+			begin = ktime_get_boottime_ns();
+			if (begin >= end)
+				return -ETIMEDOUT;
+			s->begin = begin;
+			s->rc = regmap_read(p->dsp.regmap, 0x0280105c, &s->state);
+			cs35l43_note_time(&s->end, &s->delay);
+			if (s->rc)
+				return s->rc;
 			ret = cs35l43_pause_valid(t, end);
 			if (ret)
 				return ret;
@@ -2019,11 +2045,12 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
  * CS35L43_GUARD_SPAN_NS. A late work, a stuck sample or a stuck bus lets
  * the cutoff fire on its own.
  *
- * A controlled stop first ends the guard (cs35l43_daily_halt) outside
- * rango_lock. It then switches both AMPs off, pauses under GLOBAL, powers
- * down with PDN_DONE and disarms only after the verified off. Any fault
- * trips the cutoff and latches until the next boot; there is no automatic
- * restart.
+ * A controlled stop shortens the deadline at once (cs35l43_daily_halt) and
+ * leaves the rest to the start thread (cs35l43_stop_run), which first ends
+ * the guard outside rango_lock. It then switches both AMPs off, pauses under
+ * GLOBAL, powers down with PDN_DONE and disarms only after the verified off.
+ * Any fault trips the cutoff and latches until the next boot; there is no
+ * automatic restart.
  *
  * Tick, span and the EP1 limits are model values until the silent
  * measurement, not a hardware latency guarantee.
@@ -2342,7 +2369,8 @@ static void cs35l43_report_marks(struct device *dev, const struct cs35l43_trial 
 {
 	static const char * const name[CS35L43_MARKS] = {
 		"start", "armed", "attempt", "live", "renewed",
-		"called", "halt", "stop", "off", "paused", "disarmed",
+		"called", "halt", "queued", "entered", "stop", "written", "off", "paused",
+		"disarmed",
 	};
 	const struct cs35l43_mark *m = t->marks;
 	unsigned int i;
@@ -2410,18 +2438,22 @@ static void cs35l43_report_flush(struct cs35l43_private *amp, const struct cs35l
 		if (stop && stop->pause_n) {
 			dev_info(amp->dev, "command PAUSE side=%s generation=%llu paired=1 sent=%llu reads=%u\n",
 				 side[j], rango_report.gen, stop->pause_start, stop->pause_n);
-			for (i = 0; i < stop->pause_n; i++)
-				if (stop->pause[i][j].at)
-					dev_info(amp->dev, "command read pause side=%s generation=%llu at=%llu state=%u\n",
-						 side[j], rango_report.gen, stop->pause[i][j].at,
-						 stop->pause[i][j].state);
+			for (i = 0; i < stop->pause_n; i++) {
+				const struct cs35l43_pause_sample *s = &stop->pause[i][j];
+
+				if (s->wake)
+					dev_info(amp->dev, "command read pause side=%s generation=%llu wake=%llu at=%llu..%llu delay=%llu rc=%d state=%u\n",
+						 side[j], rango_report.gen, s->wake, s->begin,
+						 s->end, s->delay, s->rc, s->rc ? 0 : s->state);
+			}
 		} else if (p->pause_count && p->pause_sent >= rango_report.since) {
 			dev_info(amp->dev, "command PAUSE side=%s generation=%llu paired=0 sent=%llu reads=%u\n",
 				 side[j], rango_report.gen, p->pause_sent, p->pause_count);
 			for (i = 0; i < p->pause_count; i++)
-				dev_info(amp->dev, "command read pause side=%s generation=%llu rc=%d at=%llu state=%u\n",
-					 side[j], rango_report.gen, p->pause_reads[i].rc,
-					 p->pause_reads[i].at,
+				dev_info(amp->dev, "command read pause side=%s generation=%llu wake=%llu at=%llu..%llu rc=%d state=%u\n",
+					 side[j], rango_report.gen, p->pause_reads[i].wake,
+					 p->pause_reads[i].begin, p->pause_reads[i].at,
+					 p->pause_reads[i].rc,
 					 p->pause_reads[i].rc ? 0 : p->pause_reads[i].state);
 		}
 		/*
@@ -2489,6 +2521,8 @@ static int cs35l43_daily_stop(struct cs35l43_private *amp, int fault)
 		if (rango_daily.halted) {
 			t->marks[CS35L43_MARK_CALLED] = rango_daily.halt_call;
 			t->marks[CS35L43_MARK_HALT] = rango_daily.halt;
+			t->marks[CS35L43_MARK_QUEUED] = rango_daily.halt_queued;
+			t->marks[CS35L43_MARK_ENTERED] = rango_daily.halt_entry;
 		}
 	}
 	cs35l43_mark(t, CS35L43_MARK_STOP);
@@ -2514,6 +2548,7 @@ static int cs35l43_daily_stop(struct cs35l43_private *amp, int fault)
 		err = regmap_multi_reg_write_bypassed(rango_amps[i]->regmap, &off, 1);
 		ret = ret ?: err;
 	}
+	cs35l43_mark(t, CS35L43_MARK_WRITTEN);
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 		if (!rango_amps[i])
 			continue;
@@ -2564,26 +2599,56 @@ static int cs35l43_pair_stop(struct cs35l43_private *amp, int fault)
 }
 
 /*
- * The first step of a controlled stop, outside rango_lock and never from
- * the guard work: no renewal and no new tick, the cutoff's deadline
- * shortened for the paired stop, then wait for a running guard sample.
+ * A controlled stop on the start thread, for one caller that waits for it. A
+ * caller may be any task at any load, and each of its transfers would wait
+ * for its CPU again while the deadline runs.
+ */
+struct cs35l43_stop {
+	struct kthread_work work;
+	struct cs35l43_private *amp;
+	struct cs35l43_mark queued;
+	int ret;
+};
+
+/*
+ * The first step of a controlled stop, in its caller's thread and outside
+ * rango_lock: no renewal, no new tick and no new step of a start, the
+ * cutoff's deadline shortened for the paired stop. The deadline runs from
+ * the first halt, whatever the stop then has to wait for.
  * The cutoff is STOPPING before the gate shows the halt: a start that sees
  * the halt stops the pair, and its disarm must find a controlled stop.
+ *
+ * The caller does not lose its CPU between the deadline and the hand-over of
+ * @stop, if any. The gate is free by then: the thread takes it too, and would
+ * wait there for a caller that it has just preempted.
  */
-static void cs35l43_daily_halt(void)
+static void cs35l43_daily_halt(struct cs35l43_stop *stop)
 {
 	struct cs35l43_mark call = cs35l43_mark_now();
 
-	scoped_guard(mutex, &rango_daily.gate) {
-		/* A stop has several callers; only the first moves the deadline. */
-		if (!rango_daily.halted) {
-			rango_daily.halt_call = call;
-			rango_daily.halt = cs35l43_mark_now();
-		}
-		rango_daily.halted = true;
-		atomic_set(&rango_daily.live, 0);
-		cs35l43_cutoff_stopping(CS35L43_STOP_NS);
+	mutex_lock(&rango_daily.gate);
+	preempt_disable();
+	/* A stop has several callers; only the first moves the deadline. */
+	if (!rango_daily.halted) {
+		rango_daily.halt_call = call;
+		rango_daily.halt = cs35l43_mark_now();
+		rango_daily.halt_queued.at = 0;
+		rango_daily.halt_entry.at = 0;
 	}
+	atomic_set(&rango_daily.live, 0);
+	cs35l43_cutoff_stopping(CS35L43_STOP_NS);
+	WRITE_ONCE(rango_daily.halted, true);
+	mutex_unlock(&rango_daily.gate);
+	if (stop) {
+		stop->queued = cs35l43_mark_now();
+		kthread_queue_work(rango_daily.starter, &stop->work);
+	}
+	preempt_enable();
+}
+
+/* After a halt: wait for a running guard sample, never from the guard work. */
+static void cs35l43_daily_drain(void)
+{
 	hrtimer_cancel(&rango_daily.timer);
 	cancel_work_sync(&rango_daily.work);
 }
@@ -2644,9 +2709,10 @@ static void cs35l43_start_work(struct kthread_work *work);
 
 /*
  * A start reads its way through a 30 ms deadline and sleeps in every
- * transfer. On a workqueue it competes again after each one with any other
- * task of its nice level. The thread runs it ahead of those and behind the
- * cutoff's worker, which must always be able to interrupt it.
+ * transfer, and so does a controlled stop. On a workqueue or in the thread
+ * that closes the stream they compete again after each one with any other
+ * task there. This thread runs them ahead of those and behind the cutoff's
+ * worker, which must always be able to interrupt it.
  */
 int cs35l43_daily_init(void)
 {
@@ -2845,6 +2911,7 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 		if (ret)
 			return ret;
 		cs35l43_mark(t, CS35L43_MARK_RENEWED);
+		rango_daily.starting = false;
 		atomic_set(&rango_daily.live, 1);
 		hrtimer_start(&rango_daily.timer, ns_to_ktime(begin + CS35L43_GUARD_TICK_NS),
 			      HRTIMER_MODE_ABS);
@@ -2857,6 +2924,7 @@ static int cs35l43_start_failed(struct cs35l43_private *amp, struct cs35l43_tria
 {
 	bool halted;
 
+	rango_daily.starting = false;
 	scoped_guard(mutex, &rango_daily.gate)
 		halted = rango_daily.halted;
 	/* Only a step refused by a controlled stop is no fault. */
@@ -2896,6 +2964,7 @@ static int cs35l43_daily_start(struct cs35l43_private *amp)
 	rango_daily.gen = gen;
 	rango_daily.ticks = 0;
 	atomic_set(&rango_daily.missed, 0);
+	rango_daily.starting = true;
 	ret = cs35l43_ep1_bind() ?: cs35l43_ep1_check();
 	for (i = 0; !ret && i < ARRAY_SIZE(rango_amps); i++)
 		ret = cs35l43_daily_levels(rango_amps[i], false) ?:
@@ -2989,6 +3058,7 @@ static int cs35l43_receiver_power(struct cs35l43_trial *t, u64 gen)
 		      cs35l43_cutoff_renew(gen, begin, CS35L43_GUARD_SPAN_NS);
 		if (ret)
 			return ret;
+		rango_daily.starting = false;
 		atomic_set(&rango_daily.live, 1);
 		hrtimer_start(&rango_daily.timer, ns_to_ktime(begin + CS35L43_GUARD_TICK_NS),
 			      HRTIMER_MODE_ABS);
@@ -3025,6 +3095,7 @@ static int cs35l43_receiver_start(struct cs35l43_private *amp)
 	rango_daily.gen = gen;
 	rango_daily.ticks = 0;
 	atomic_set(&rango_daily.missed, 0);
+	rango_daily.starting = true;
 	ret = cs35l43_ep1_bind() ?: cs35l43_ep1_check() ?:
 	      cs35l43_receiver_levels(l, false) ?: cs35l43_tdm_check(l, 0) ?:
 	      cs35l43_stream_valid(U64_MAX) ?:
@@ -3042,8 +3113,8 @@ static int cs35l43_receiver_start(struct cs35l43_private *amp)
  * the last condition may come from a clock point or from a DAPM event, in
  * any thread. Nobody waits for the work under rango_lock, which it takes.
  *
- * Nothing is queued after a halt, which a new stream alone clears. A clock
- * stop halts first and then cancels the work, so none is left behind it.
+ * Nothing is queued after a halt, which a new stream alone clears, and a
+ * stop runs behind whatever was queued before it: no start is left then.
  * Queued twice the work finds the stream active.
  */
 static int cs35l43_start_queue(void)
@@ -3155,34 +3226,76 @@ static void cs35l43_start_work(struct kthread_work *work)
 		dev_err(amp->dev, "delayed digital check failed: %d\n", ret);
 }
 
+/*
+ * The halt at once and in the caller: it must not wait behind a start that
+ * still runs on the thread, and that start ends at it. The caller may hold
+ * the PCM and DAPM locks, which the stop never takes, but none of this
+ * file's. Never called from the thread itself: a start that fails stops its
+ * pair in place, as a fault does wherever it is found.
+ */
+static int cs35l43_stop_run(struct cs35l43_private *amp, kthread_work_func_t fn)
+{
+	struct cs35l43_stop stop = { .amp = amp };
+
+	kthread_init_work(&stop.work, fn);
+	cs35l43_daily_halt(&stop);
+	kthread_flush_work(&stop.work);
+	return stop.ret;
+}
+
+static struct cs35l43_stop *cs35l43_stop_enter(struct kthread_work *work)
+{
+	struct cs35l43_stop *stop = container_of(work, struct cs35l43_stop, work);
+	struct cs35l43_mark entry = cs35l43_mark_now();
+
+	scoped_guard(mutex, &rango_daily.gate) {
+		if (!rango_daily.halt_entry.at) {
+			rango_daily.halt_queued = stop->queued;
+			rango_daily.halt_entry = entry;
+		}
+	}
+	cs35l43_daily_drain();
+	return stop;
+}
+
+static int cs35l43_request(struct cs35l43_private *amp, int event)
+{
+	guard(mutex)(&rango_lock);
+	if (prot_sleeping())
+		return -EBUSY;
+	amp->amp_requested = event == SND_SOC_DAPM_POST_PMU;
+	if (!cs35l43_left(amp) && rango_daily.receiver && rango_daily.active) {
+		/* Latch first, as cs35l43_daily_fault() logs after the cutoff. */
+		cs35l43_daily_fault(-EPERM);
+		dev_err(amp->dev, "earpiece mode: right amplifier event %d over the stream\n",
+			event);
+		return -EPERM;
+	}
+	return cs35l43_amp_sync(amp, false);
+}
+
+static void cs35l43_request_stop_work(struct kthread_work *work)
+{
+	struct cs35l43_stop *stop = cs35l43_stop_enter(work);
+
+	stop->ret = cs35l43_request(stop->amp, SND_SOC_DAPM_POST_PMD);
+}
+
 static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
 				  struct snd_kcontrol *kcontrol, int event)
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
 
-	bool right = !cs35l43_left(cs35l43);
-
 	/*
-	 * A power-down ends the daily guard first, outside rango_lock. In
-	 * earpiece mode the right amp never halts the left stream: any event
-	 * of it over that stream is a fault, latched below. The mode cannot
-	 * change while a stream is active.
+	 * In earpiece mode the right amp never halts the left stream: any event
+	 * of it over that stream is a fault. The mode cannot change while a
+	 * stream is active.
 	 */
-	if (event != SND_SOC_DAPM_POST_PMU && !(right && READ_ONCE(rango_daily.receiver)))
-		cs35l43_daily_halt();
-	guard(mutex)(&rango_lock);
-	if (prot_sleeping())
-		return -EBUSY;
-	cs35l43->amp_requested = event == SND_SOC_DAPM_POST_PMU;
-	if (right && rango_daily.receiver && rango_daily.active) {
-		/* Latch first, as cs35l43_daily_fault() logs after the cutoff. */
-		cs35l43_daily_fault(-EPERM);
-		dev_err(cs35l43->dev, "earpiece mode: right amplifier event %d over the stream\n",
-			event);
-		return -EPERM;
-	}
-	return cs35l43_amp_sync(cs35l43, false);
+	if (event == SND_SOC_DAPM_POST_PMU ||
+	    (!cs35l43_left(cs35l43) && READ_ONCE(rango_daily.receiver)))
+		return cs35l43_request(cs35l43, event);
+	return cs35l43_stop_run(cs35l43, cs35l43_request_stop_work);
 }
 
 /* This amp still holds its slot of the pair (rango_lock). */
@@ -3234,42 +3347,46 @@ static void cs35l43_clock_work(struct work_struct *work)
 		dev_err(cs35l43->dev, "delayed digital check failed: %d\n", ret);
 }
 
+static void cs35l43_clock_stop_work(struct kthread_work *work)
+{
+	struct cs35l43_stop *stop = cs35l43_stop_enter(work);
+	struct cs35l43_private *amp = stop->amp;
+
+	/*
+	 * A daily stream stops below. Without one nothing is armed; firing then
+	 * only covers a cutoff armed against that.
+	 */
+	if (!READ_ONCE(rango_daily.active))
+		cs35l43_cutoff_fire("clock stop");
+	/* Only now: a guard sample checks the generation. */
+	atomic64_inc(&rango_generation);
+	/* Invalidate first: no clock point until both cancels returned. */
+	scoped_guard(mutex, &rango_lock) {
+		amp->clock_stopping = true;
+		amp->clock_pending = false;
+	}
+	/* The timer first: a late expiry cannot queue the work again. */
+	hrtimer_cancel(&amp->clock_timer);
+	cancel_work_sync(&amp->clock_work);
+
+	guard(mutex)(&rango_lock);
+	amp->clock_stopping = false;
+	amp->protection->tdm_running = false;
+	if (prot_sleeping())
+		return;
+	amp->clock_ready = false;
+	stop->ret = cs35l43_pair_stop(amp, 0);
+}
+
 /* The FE serializes clock edges. Never wait for work holding rango_lock. */
 int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running)
 {
 	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
 
-	if (!running) {
-		/*
-		 * A controlled stop: the daily stream shortens its deadline and
-		 * stops below. Without one nothing is armed; firing then only
-		 * covers a cutoff armed against that.
-		 */
-		cs35l43_daily_halt();
-		/* rango_lock is not taken here; a racing start sees halted. */
-		if (!READ_ONCE(rango_daily.active))
-			cs35l43_cutoff_fire("clock stop");
-		atomic64_inc(&rango_generation);
-		/* Invalidate first: no start until both cancels returned. */
-		scoped_guard(mutex, &rango_lock) {
-			cs35l43->clock_stopping = true;
-			cs35l43->clock_pending = false;
-		}
-		/* The timer first: a late expiry cannot queue the work again. */
-		hrtimer_cancel(&cs35l43->clock_timer);
-		cancel_work_sync(&cs35l43->clock_work);
-		kthread_cancel_work_sync(&rango_daily.start);
-	}
+	if (!running)
+		return cs35l43_stop_run(cs35l43, cs35l43_clock_stop_work);
 
 	guard(mutex)(&rango_lock);
-	if (!running) {
-		cs35l43->clock_stopping = false;
-		cs35l43->protection->tdm_running = false;
-		if (prot_sleeping())
-			return 0;
-		cs35l43->clock_ready = false;
-		return cs35l43_pair_stop(cs35l43, 0);
-	}
 	if (prot_sleeping())
 		return -EBUSY;
 	if (!cs35l43->protection->initialized || cs35l43->protection->error ||
@@ -3290,7 +3407,7 @@ int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running)
 	if (!rango_amps[0]->clock_pending && !rango_amps[1]->clock_pending &&
 	    !rango_daily.active) {
 		scoped_guard(mutex, &rango_daily.gate)
-			rango_daily.halted = false;
+			WRITE_ONCE(rango_daily.halted, false);
 	}
 	cs35l43->protection->epoch = atomic64_read(&rango_generation);
 	cs35l43->clock_due = ktime_get_boottime_ns() + 3000 * NSEC_PER_MSEC;
@@ -4449,7 +4566,8 @@ static void cs35l43_pair_leave(struct cs35l43_private *amp)
 		cs35l43_cutoff_trip("remove");
 	else
 		cs35l43_cutoff_fire("remove");
-	cs35l43_daily_halt();
+	cs35l43_daily_halt(NULL);
+	cs35l43_daily_drain();
 	atomic64_inc(&rango_generation);
 	guard(mutex)(&rango_lock);
 	if (rango_amps[side] == amp) {
