@@ -2192,6 +2192,8 @@ static int brcmf_pcie_reset(struct device *dev)
 	brcmf_pcie_release_irq(devinfo);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
+	kfree(bus_if->msgbuf->flowrings);
+	bus_if->msgbuf->flowrings = NULL;
 	brcmf_pcie_reset_device(devinfo);
 
 	fwreq = brcmf_pcie_prepare_fw_request(devinfo);
