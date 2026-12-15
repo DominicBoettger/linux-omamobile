@@ -48,7 +48,8 @@ struct prot_trace {
 	u64 begin, play, sent, enable_begin, enable_end;
 	u64 pll_begin, pll_end, delta, verified;
 	u32 ref, sts, before, after, pll_sts;
-	int rc;
+	/* @rc: the last single read; @result: the whole PLAY's return value. */
+	int rc, result;
 };
 
 struct cs35l43_protection {
@@ -85,6 +86,24 @@ struct cs35l43_protection {
 	bool initialized;
 	bool playing;
 	bool play_attempted;
+	/*
+	 * @rested: this side's DSP has played and paused since its preload,
+	 * and the paired stop was verified clean (cs35l43_daily_stop). Cleared
+	 * by each PLAY, by system sleep and by hibernate; a side that paused
+	 * any other way refuses PLAY until its next preload.
+	 * @warm: the current stream started from a rested side (set before
+	 * its PLAY); only then may PLAY find RUNNING at once instead of
+	 * WAITING. A fault is sticky in @error anyway.
+	 */
+	bool rested, warm;
+	/* The fault path's PAUSE poll, logged after the stop. */
+	struct prot_pause_read {
+		u64 at;
+		u32 state;
+		int rc;
+	} pause_reads[4];
+	unsigned int pause_count;
+	u64 pause_sent;
 };
 
 struct prot_inputs {
@@ -873,6 +892,22 @@ static int prot_window_read(struct cs35l43_protection *p, struct prot_window *w)
 	return w->rc;
 }
 
+/*
+ * PLAY's first answer: WAITING (1) before GLOBAL; on a warm side RUNNING
+ * (2) as well (stock GOS accepts 1/2/6/7 here; RAMPDOWN and AUX are never
+ * accepted). Never back from RUNNING to WAITING.
+ */
+static bool prot_play_state(struct cs35l43_protection *p, u32 state, bool running)
+{
+	if (state == CS35L43_AUDIO_STATE_RUNNING)
+		return p->warm;
+	return state == CS35L43_AUDIO_STATE_WAITING && !running;
+}
+
+/* The firmware's LAST_CMD: the mailbox command's low byte. */
+#define PROT_LAST_PLAY	(CS35L43_MBOX_CMD_AUDIO_PLAY & 0xff)
+#define PROT_LAST_PAUSE	(CS35L43_MBOX_CMD_AUDIO_PAUSE & 0xff)
+
 static int prot_before_play(struct cs35l43_private *amp)
 {
 	struct cs35l43_protection *p = amp->protection;
@@ -890,6 +925,17 @@ static int prot_before_play(struct cs35l43_private *amp)
 		prot_window_read(p, &t->pre);
 	if (t->before & 0xff000000)
 		t->rc = t->rc ?: -EIO;
+	/*
+	 * READY before every PLAY: after the preload no command yet (X2 cold
+	 * 0/0), on a rested side the verified PAUSE.
+	 */
+	p->warm = READ_ONCE(p->rested);
+	if (!t->rc && (t->pre.state != CS35L43_AUDIO_STATE_READY ||
+		       t->pre.last != (p->warm ? PROT_LAST_PAUSE : 0)))
+		t->rc = -EPROTO;
+	/* A rested side has played, so its delta is applied: never warm without. */
+	if (!t->rc && p->warm && !p->applied)
+		t->rc = -EPROTO;
 	return t->rc;
 }
 
@@ -946,13 +992,47 @@ static int prot_route(struct cs35l43_private *amp)
 				CS35L43_ASP_RX1_EN_MASK);
 }
 
-static int prot_command(struct cs35l43_private *amp, bool play)
+/*
+ * PAUSE outside the paired stop: after the caller's 2 ms, reads 400-500 us
+ * apart while RAMPDOWN, each begun and ended before 5 ms after the sent
+ * command (as cs35l43_trial_pause(); at the deadline is late). READY ends
+ * the poll. Stock samples once and accepts 0/2/6; here only a READY read
+ * in time lets the FE drop BCLK. The reads stay recorded on any failure.
+ */
+#define PROT_PAUSE_NS	(5 * NSEC_PER_MSEC)
+
+static int prot_pause_poll(struct cs35l43_protection *p, u32 *state)
+{
+	u64 end = p->pause_sent + PROT_PAUSE_NS;
+	struct prot_pause_read *r;
+
+	for (p->pause_count = 0; p->pause_count < ARRAY_SIZE(p->pause_reads);) {
+		if (p->pause_count)
+			usleep_range(400, 500);
+		if (ktime_get_boottime_ns() >= end)
+			return -ETIMEDOUT;
+		r = &p->pause_reads[p->pause_count++];
+		r->rc = regmap_read(p->dsp.regmap, 0x280105c, &r->state);
+		r->at = ktime_get_boottime_ns();
+		if (r->rc)
+			return r->rc;
+		if (r->at >= end)
+			return -ETIMEDOUT;
+		*state = r->state;
+		if (r->state != CS35L43_AUDIO_STATE_RAMPDOWN)
+			return 0;
+	}
+	return -ETIMEDOUT;
+}
+
+static int prot_command_run(struct cs35l43_private *amp, bool play)
 {
 	struct cs35l43_protection *p = amp->protection;
 	struct regmap *map = p->dsp.regmap;
 	struct prot_trace *t = &p->trace;
 	const char *phase = "precondition";
-	u32 state, allowed = play ? BIT(1) : BIT(0);
+	u32 state, allowed = play ? 0 : BIT(CS35L43_AUDIO_STATE_READY) |
+				      BIT(CS35L43_AUDIO_STATE_RAMPDOWN);
 	int ret;
 
 	lockdep_assert_held(&rango_lock);
@@ -988,10 +1068,16 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 			return -ECANCELED;
 		}
 	}
+	if (play)
+		WRITE_ONCE(p->rested, false);
+	else
+		p->pause_count = 0;
 	ret = regmap_write(map, CS35L43_DSP_VIRTUAL1_MBOX_1,
 			   play ? CS35L43_MBOX_CMD_AUDIO_PLAY : CS35L43_MBOX_CMD_AUDIO_PAUSE);
 	if (play)
 		t->sent = ktime_get_boottime_ns();
+	else if (!ret)
+		p->pause_sent = ktime_get_boottime_ns();
 	if (ret)
 		goto fail;
 	usleep_range(2000, 2200);
@@ -1000,7 +1086,7 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		ret = prot_window_read(p, &t->mailbox);
 		state = t->mailbox.state;
 	} else {
-		ret = regmap_read(map, 0x280105c, &state);
+		ret = prot_pause_poll(p, &state);
 	}
 	if (ret)
 		goto fail;
@@ -1008,11 +1094,13 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 		p->play_state = state;
 		p->play_sampled = true;
 	}
-	/* Only WAITING identifies the pre-GLOBAL transition. */
-	if (play && t->mailbox.last != 1) {
+	/* A fresh answer to this PLAY: LAST_CMD is PLAY. */
+	if (play && t->mailbox.last != PROT_LAST_PLAY) {
 		ret = -EPROTO;
 		goto fail;
 	}
+	if (play && prot_play_state(p, state, false))
+		allowed = BIT(state);
 	if (state > 7 || !(allowed & BIT(state))) {
 		dev_err(amp->dev, "protection unexpected audio state %u\n", state);
 		ret = -EIO;
@@ -1071,7 +1159,9 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 	}
 	phase = "post-delta waiting";
 	ret = prot_live(p) ?: prot_window_read(p, &t->active);
-	if (!ret && (t->active.state != 1 || t->active.last != 1))
+	if (!ret && (t->active.last != PROT_LAST_PLAY ||
+		     !prot_play_state(p, t->active.state,
+				      t->mailbox.state == CS35L43_AUDIO_STATE_RUNNING)))
 		ret = -EPROTO;
 	if (ret)
 		goto fail;
@@ -1085,6 +1175,20 @@ fail:
 	dev_err(amp->dev, "protection %s %s failed: %d\n",
 		play ? "PLAY" : "PAUSE", phase, ret);
 	return prot_error(p, ret);
+}
+
+/* Each PLAY records only its own reads and its own result. */
+static int prot_command(struct cs35l43_private *amp, bool play)
+{
+	struct prot_trace *t = &amp->protection->trace;
+	int ret;
+
+	if (play)
+		memset(t, 0, sizeof(*t));
+	ret = prot_command_run(amp, play);
+	if (play)
+		t->result = ret;
+	return ret;
 }
 
 /* GLOBAL is allowed only inside the paired daily start. */

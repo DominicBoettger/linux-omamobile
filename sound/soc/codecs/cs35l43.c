@@ -1145,6 +1145,10 @@ static int cs35l43_enter_hibernate(struct cs35l43_private *cs35l43)
 	if (cs35l43->hibernate_state != CS35L43_HIBERNATE_AWAKE)
 		return 0;
 
+	/* No warm PLAY across a hibernate: the DSP state is not ours to assume. */
+	if (cs35l43->protection)
+		WRITE_ONCE(cs35l43->protection->rested, false);
+
 	dev_info(cs35l43->dev, "%s\n", __func__);
 
 
@@ -1496,6 +1500,9 @@ static int cs35l43_pair_off(struct cs35l43_private *amp, int fault)
 	}
 	for (i = 0; i < n; i++) {
 		p = side[i]->protection;
+		/* A stop for a fault never leaves a side rested for a warm PLAY. */
+		if (fault || ret)
+			WRITE_ONCE(p->rested, false);
 		if (ret) {
 			p->off_error = ret;
 			prot_error(p, ret);
@@ -1561,6 +1568,7 @@ struct cs35l43_trial {
 	u64 attempt;
 	bool enabled[2];
 	struct cs35l43_pause_sample pause[4][2];
+	unsigned int pause_n;
 	u64 pause_start;
 	struct cs35l43_observation samples[10][2];
 	bool locked[2], running[2];
@@ -1616,6 +1624,7 @@ static int cs35l43_pair_observe(struct cs35l43_trial *t, struct cs35l43_observat
 
 		a = rango_amps[i];
 		s->phase = phase;
+		s->begin = ktime_get_boottime_ns();
 		ret = cs35l43_trial_valid(t->end) ?:
 		      prot_blocks(a, t->enabled[i], t->end) ?:
 		      prot_live_until(a->protection, t->end) ?:
@@ -1626,6 +1635,7 @@ static int cs35l43_pair_observe(struct cs35l43_trial *t, struct cs35l43_observat
 		ret = regmap_read_bypassed(a->regmap, CS35L43_IRQ1_STS_2, &s->sts);
 		if (ret)
 			return ret;
+		s->valid |= CS35L43_OBS_STS;
 		lock = (s->sts & 0x107) == 7;
 		if (a->amp_powered) {
 			if (strict && !lock)
@@ -1640,6 +1650,7 @@ static int cs35l43_pair_observe(struct cs35l43_trial *t, struct cs35l43_observat
 		ret = regmap_read_bypassed(a->protection->dsp.regmap, 0x02801030, &s->en);
 		if (ret)
 			return ret;
+		s->valid |= CS35L43_OBS_EN;
 		if (s->en > 0xffffff || (a->amp_powered && strict && s->en != 1))
 			return -EPROTO;
 		ret = cs35l43_trial_valid(t->end);
@@ -1647,13 +1658,17 @@ static int cs35l43_pair_observe(struct cs35l43_trial *t, struct cs35l43_observat
 			return ret;
 
 		ret = prot_window_read(a->protection, w);
+		s->end = ktime_get_boottime_ns();
 		if (ret)
 			return ret;
-		if (w->last != 1)
+		s->valid |= CS35L43_OBS_WINDOW;
+		if (w->last != PROT_LAST_PLAY)
 			return -EPROTO;
 		if (!a->amp_powered) {
-			if (w->state != 1)
+			/* WAITING, or RUNNING on a warm side; never back to WAITING. */
+			if (!prot_play_state(a->protection, w->state, t->running[i]))
 				return -EPROTO;
+			t->running[i] = w->state == CS35L43_AUDIO_STATE_RUNNING;
 			continue;
 		}
 		if (strict && (w->state != 2 || w->clock != 1))
@@ -1740,15 +1755,20 @@ static int cs35l43_receiver_observe(struct cs35l43_trial *t, struct cs35l43_obse
 static int cs35l43_pair_sample(struct cs35l43_trial *t, const char *phase)
 {
 	struct cs35l43_observation *s;
+	int last, ret;
 
 	if (t->count >= (t->attempt ? ARRAY_SIZE(t->samples) : 8))
 		return -ETIMEDOUT;
 	s = t->samples[t->count++];
 	s->begin = ktime_get_boottime_ns();
-	s->rc = rango_daily.rx ? cs35l43_receiver_observe(t, s, phase) :
-		cs35l43_pair_observe(t, s, phase);
-	s->end = ktime_get_boottime_ns();
-	return s->rc;
+	ret = rango_daily.rx ? cs35l43_receiver_observe(t, s, phase) :
+	      cs35l43_pair_observe(t, s, phase);
+	/* The last side begun is the one that ended the sample. */
+	last = s[1].begin ? 1 : 0;
+	s[last].rc = ret;
+	if (!s[last].end)
+		s[last].end = ktime_get_boottime_ns();
+	return ret;
 }
 
 /* The last live EINT2 sample precedes the intentional PDN edge. */
@@ -1821,6 +1841,7 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 	t->pause_start = ktime_get_boottime_ns();
 	end = t->pause_start + 5 * NSEC_PER_MSEC;
 	for (j = 0; j < ARRAY_SIZE(t->pause); j++) {
+		t->pause_n = j + 1;
 		ret = cs35l43_pause_valid(t, end);
 		if (ret)
 			return ret;
@@ -2106,7 +2127,7 @@ static int cs35l43_guard_check(u64 *begin)
 		.locked = { true, true },
 		.running = { true, true },
 	};
-	struct cs35l43_observation s[2];
+	struct cs35l43_observation s[2] = {};
 	int i, ret;
 
 	lockdep_assert_held(&rango_lock);
@@ -2164,6 +2185,121 @@ static int cs35l43_daily_finish(int ret)
 	return ret;
 }
 
+/*
+ * A start's samples and protection commands, logged once its stream is off
+ * so that no print runs under a start or guard deadline (rango_lock).
+ * Times are BOOTTIME ns; a value whose read did not succeed prints 0 and
+ * its valid bit or rc says so.
+ */
+static struct {
+	struct cs35l43_trial t;
+	u64 since, gen;
+	int rc;
+	bool rx, pending;
+} rango_report;
+
+static void cs35l43_report_save(struct cs35l43_trial *t, u64 since, int rc)
+{
+	lockdep_assert_held(&rango_lock);
+	rango_report.t = *t;
+	rango_report.since = since;
+	rango_report.gen = rango_daily.gen;
+	rango_report.rc = rc;
+	rango_report.rx = rango_daily.rx;
+	rango_report.pending = true;
+}
+
+static void cs35l43_report_window(struct device *dev, const char *side, const char *phase,
+				  const struct prot_window *w)
+{
+	if (!w->begin)
+		return;
+	dev_info(dev,
+		 "command read %s side=%s generation=%llu rc=%d at=%llu..%llu state=%u last=%u clock=%u\n",
+		 phase, side, rango_report.gen, w->rc, w->begin, w->end,
+		 w->rc ? 0 : w->state, w->rc ? 0 : w->last, w->rc ? 0 : w->clock);
+}
+
+static void cs35l43_report_flush(struct cs35l43_private *amp, const struct cs35l43_trial *stop,
+				 bool clean)
+{
+	const char *mode = rango_report.rx ? "earpiece" : "speaker";
+	const struct cs35l43_trial *t = &rango_report.t;
+	static const char * const side[] = { "L", "R" };
+	unsigned int i, j;
+
+	lockdep_assert_held(&rango_lock);
+	if (!rango_report.pending)
+		return;
+	rango_report.pending = false;
+	for (i = 0; i < t->count && i < ARRAY_SIZE(t->samples); i++) {
+		for (j = 0; j < 2; j++) {
+			const struct cs35l43_observation *s = &t->samples[i][j];
+
+			if (!s->begin)
+				continue;
+			dev_info(amp->dev,
+				 "sample %u %s side=%s phase=%s rc=%d at=%llu..%llu valid=%x sts=%x en=%x state=%u last=%u clock=%u\n",
+				 i, mode, side[j], s->phase ?: "-", s->rc, s->begin, s->end, s->valid,
+				 s->valid & CS35L43_OBS_STS ? s->sts : 0,
+				 s->valid & CS35L43_OBS_EN ? s->en : 0,
+				 s->valid & CS35L43_OBS_WINDOW ? s->window.state : 0,
+				 s->valid & CS35L43_OBS_WINDOW ? s->window.last : 0,
+				 s->valid & CS35L43_OBS_WINDOW ? s->window.clock : 0);
+		}
+	}
+	for (j = 0; j < ARRAY_SIZE(rango_amps); j++) {
+		struct cs35l43_protection *p;
+		const struct prot_trace *tr;
+		struct prot_window after = {};
+
+		if (!rango_amps[j])
+			continue;
+		p = rango_amps[j]->protection;
+		tr = &p->trace;
+		/* PLAY of this start: pre (with EN before it), mailbox, active. */
+		if (!rango_report.rx && tr->begin >= rango_report.since) {
+			dev_info(amp->dev,
+				 "command PLAY side=%s generation=%llu warm=%d rc=%d sent=%llu en=%x\n",
+				 side[j], rango_report.gen, p->warm, tr->result, tr->sent,
+				 tr->pre.begin ? tr->before : 0);
+			cs35l43_report_window(amp->dev, side[j], "pre", &tr->pre);
+			cs35l43_report_window(amp->dev, side[j], "mailbox", &tr->mailbox);
+			cs35l43_report_window(amp->dev, side[j], "active", &tr->active);
+		}
+		/* PAUSE: the paired stop's poll, or a single side's. */
+		if (stop && stop->pause_n) {
+			dev_info(amp->dev, "command PAUSE side=%s generation=%llu paired=1 sent=%llu reads=%u\n",
+				 side[j], rango_report.gen, stop->pause_start, stop->pause_n);
+			for (i = 0; i < stop->pause_n; i++)
+				if (stop->pause[i][j].at)
+					dev_info(amp->dev, "command read pause side=%s generation=%llu at=%llu state=%u\n",
+						 side[j], rango_report.gen, stop->pause[i][j].at,
+						 stop->pause[i][j].state);
+		} else if (p->pause_count && p->pause_sent >= rango_report.since) {
+			dev_info(amp->dev, "command PAUSE side=%s generation=%llu paired=0 sent=%llu reads=%u\n",
+				 side[j], rango_report.gen, p->pause_sent, p->pause_count);
+			for (i = 0; i < p->pause_count; i++)
+				dev_info(amp->dev, "command read pause side=%s generation=%llu rc=%d at=%llu state=%u\n",
+					 side[j], rango_report.gen, p->pause_reads[i].rc,
+					 p->pause_reads[i].at,
+					 p->pause_reads[i].rc ? 0 : p->pause_reads[i].state);
+		}
+		/*
+		 * The three words after a clean stop, as the next PLAY will find
+		 * them. After any fault or with the cutoff latched: no new read.
+		 */
+		if (clean && !cs35l43_cutoff_latched() && !atomic_read(&rango_irq_error) &&
+		    !p->error && !p->off_error) {
+			prot_window_read(p, &after);
+			cs35l43_report_window(amp->dev, side[j], "after", &after);
+		}
+	}
+	dev_info(amp->dev, "start %s generation=%llu warm=%d samples=%u rc=%d\n",
+		 mode, rango_report.gen, rango_amps[0] ? rango_amps[0]->protection->warm : 0,
+		 t->count, rango_report.rc);
+}
+
 /* The left amp after an earpiece stop: one sample, recorded only. */
 static void cs35l43_receiver_after(struct cs35l43_private *l)
 {
@@ -2203,6 +2339,7 @@ static int cs35l43_daily_stop(struct cs35l43_private *amp, int fault)
 	const struct reg_sequence off = { CS35L43_BLOCK_ENABLES, 0x3720 };
 	struct cs35l43_trial t = { .stop = true, .end = U64_MAX };
 	const char *name = rango_daily.rx ? "earpiece" : "daily";
+	bool rx = rango_daily.rx;
 	int i, ret = fault, err;
 
 	lockdep_assert_held(&rango_lock);
@@ -2240,14 +2377,26 @@ static int cs35l43_daily_stop(struct cs35l43_private *amp, int fault)
 	if (!ret && !rango_daily.rx)
 		ret = cs35l43_trial_pause(&t);
 	ret = cs35l43_pair_off(amp, ret);
-	if (rango_daily.rx && rango_amps[0])
-		cs35l43_receiver_after(rango_amps[0]);
 	ret = cs35l43_daily_finish(ret);
+	/* The left amp's off sample: after the disarm, only after a clean stop. */
+	if (rx && !ret && rango_amps[0] && !cs35l43_cutoff_latched() &&
+	    !atomic_read(&rango_irq_error))
+		cs35l43_receiver_after(rango_amps[0]);
+	/*
+	 * Only the verified clean speaker stop rests both DSPs for a warm
+	 * PLAY: cs35l43_trial_pause() refuses unless both sides played, and
+	 * reports success only with both READY in time. An earpiece stream
+	 * sends no PLAY and leaves them as they were.
+	 */
+	if (!ret && !rx && t.pause_n)
+		for (i = 0; i < ARRAY_SIZE(rango_amps); i++)
+			WRITE_ONCE(rango_amps[i]->protection->rested, true);
 	scoped_guard(mutex, &rango_daily.setup)
 		rango_daily.active = false;
 	rango_daily.rx = false;
 	dev_info(amp->dev, "%s stream off: %d generation=%llu ticks=%llu missed=%d\n",
 		 name, ret, rango_daily.gen, rango_daily.ticks, atomic_read(&rango_daily.missed));
+	cs35l43_report_flush(amp, &t, !ret);
 	return ret;
 }
 
@@ -2402,6 +2551,10 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 		ret = cs35l43_daily_levels(rango_amps[i], false);
 	if (ret)
 		return ret;
+	/* The state history continues from PLAY's last answer (prot_command). */
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++)
+		t->running[i] = rango_amps[i]->protection->trace.active.state ==
+				CS35L43_AUDIO_STATE_RUNNING;
 	start = ktime_get_boottime_ns();
 	t->end = start + CS35L43_TRIAL_NS;
 	ret = cs35l43_stream_valid(t->end) ?:
@@ -2508,6 +2661,7 @@ static int cs35l43_start_failed(struct cs35l43_private *amp, struct cs35l43_tria
 	scoped_guard(mutex, &rango_daily.setup)
 		rango_daily.active = false;
 	rango_daily.rx = false;
+	cs35l43_report_flush(amp, NULL, !ret);
 	return ret;
 }
 
@@ -2520,6 +2674,7 @@ static int cs35l43_start_failed(struct cs35l43_private *amp, struct cs35l43_tria
 static int cs35l43_daily_start(struct cs35l43_private *amp)
 {
 	struct cs35l43_private *l = rango_amps[0], *r = rango_amps[1];
+	u64 since = ktime_get_boottime_ns();
 	struct cs35l43_trial t = {};
 	u64 gen = atomic64_read(&rango_generation);
 	int i, ret;
@@ -2543,6 +2698,7 @@ static int cs35l43_daily_start(struct cs35l43_private *amp)
 		      cs35l43_daily_step(prot_command(rango_amps[i], true));
 	if (!ret)
 		ret = cs35l43_daily_power(&t, gen);
+	cs35l43_report_save(&t, since, ret);
 	if (!ret) {
 		dev_info(amp->dev, "daily stream on generation=%llu\n", gen);
 		return 0;
@@ -2638,27 +2794,6 @@ static int cs35l43_receiver_power(struct cs35l43_trial *t, u64 gen)
  * begin and only the values whose read succeeded (@valid: STS2 1, DSP EN 2,
  * window 4); a value not read stays out of every edge.
  */
-static void cs35l43_receiver_report(struct cs35l43_private *l, struct cs35l43_trial *t, int ret)
-{
-	u64 base = t->count ? t->samples[0][0].begin : 0;
-	unsigned int i;
-
-	for (i = 0; i < t->count && i < ARRAY_SIZE(t->samples); i++) {
-		struct cs35l43_observation *s = &t->samples[i][0];
-
-		dev_info(l->dev,
-			 "earpiece sample %u generation=%llu %s rc=%d at=%llu..%llu valid=%x sts=%x en=%x state=%u last=%u clock=%u\n",
-			 i, rango_daily.gen, s->phase ?: "-", s->rc, s->begin - base, s->end - base,
-			 s->valid, s->valid & CS35L43_OBS_STS ? s->sts : 0,
-			 s->valid & CS35L43_OBS_EN ? s->en : 0,
-			 s->valid & CS35L43_OBS_WINDOW ? s->window.state : 0,
-			 s->valid & CS35L43_OBS_WINDOW ? s->window.last : 0,
-			 s->valid & CS35L43_OBS_WINDOW ? s->window.clock : 0);
-	}
-	dev_info(l->dev, "earpiece start %d generation=%llu samples=%u\n",
-		 ret, rango_daily.gen, t->count);
-}
-
 /*
  * The left amp requested in earpiece mode, its clock point reached, the
  * right amp unrequested, nothing playing. As cs35l43_daily_start(): the
@@ -2667,6 +2802,7 @@ static void cs35l43_receiver_report(struct cs35l43_private *l, struct cs35l43_tr
 static int cs35l43_receiver_start(struct cs35l43_private *amp)
 {
 	struct cs35l43_private *l = rango_amps[0];
+	u64 since = ktime_get_boottime_ns();
 	struct cs35l43_trial t = {};
 	u64 gen = atomic64_read(&rango_generation);
 	int ret;
@@ -2685,7 +2821,7 @@ static int cs35l43_receiver_start(struct cs35l43_private *amp)
 	      cs35l43_receiver_levels(l, false) ?: cs35l43_tdm_check(l, 0) ?:
 	      cs35l43_stream_valid(U64_MAX) ?:
 	      cs35l43_receiver_power(&t, gen);
-	cs35l43_receiver_report(l, &t, ret);
+	cs35l43_report_save(&t, since, ret);
 	if (!ret) {
 		dev_info(amp->dev, "earpiece stream on generation=%llu\n", gen);
 		return 0;
@@ -4550,6 +4686,7 @@ static int cs35l43_sleep_enter(struct cs35l43_private *amp)
 		return cs35l43_sleep_fault(amp, ret);
 	}
 
+	WRITE_ONCE(amp->protection->rested, false);
 	WRITE_ONCE(amp->protection->sleep_prepared, true);
 	return 0;
 }
