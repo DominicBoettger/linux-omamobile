@@ -18,6 +18,7 @@ int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running);
 void cs35l43_ep1_begin(u64 epoch, u64 second);
 void cs35l43_ep1_read(u64 epoch, u64 before, u64 total);
 void cs35l43_ep1_write(u64 epoch, u64 before, u64 total);
+void cs35l43_ep1_stopping(u64 epoch);
 void cs35l43_ep1_fault(u64 epoch, int err);
 #else
 static inline int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running)
@@ -28,6 +29,7 @@ static inline int cs35l43_set_tdm_clock(struct snd_soc_component *component, boo
 static inline void cs35l43_ep1_begin(u64 epoch, u64 second) {}
 static inline void cs35l43_ep1_read(u64 epoch, u64 before, u64 total) {}
 static inline void cs35l43_ep1_write(u64 epoch, u64 before, u64 total) {}
+static inline void cs35l43_ep1_stopping(u64 epoch) {}
 static inline void cs35l43_ep1_fault(u64 epoch, int err) {}
 #endif
 

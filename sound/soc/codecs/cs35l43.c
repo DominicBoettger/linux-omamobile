@@ -137,6 +137,7 @@ static struct {
 static struct {
 	raw_spinlock_t lock;
 	u64 epoch, bound;
+	bool stopping;		/* card STOP requested for this epoch */
 	u64 read, read_at, written, written_at;
 	u64 first_at, run_at;	/* the first advance of @read; of its current run */
 	u64 run_from;		/* @read after the first advance of that run */
@@ -2100,6 +2101,7 @@ void cs35l43_ep1_begin(u64 epoch, u64 second)
 	raw_spin_lock_irqsave(&rango_ep1.lock, flags);
 	if (epoch > rango_ep1.epoch) {
 		rango_ep1.epoch = epoch;
+		rango_ep1.stopping = false;
 		rango_ep1.read = 0;
 		rango_ep1.written = 0;
 		rango_ep1.read_at = 0;
@@ -2116,6 +2118,46 @@ void cs35l43_ep1_begin(u64 epoch, u64 second)
 	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
 }
 EXPORT_SYMBOL_GPL(cs35l43_ep1_begin);
+
+/**
+ * cs35l43_ep1_stopping() - announce the PCM stop before the pump stops
+ * @epoch: the playback epoch from prepare
+ *
+ * Only prevents an unarmed start from progressing. Neither a halt nor
+ * evidence of a clean stop. Does not disarm or change the live guard.
+ */
+void cs35l43_ep1_stopping(u64 epoch)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&rango_ep1.lock, flags);
+	if (epoch && epoch == rango_ep1.epoch)
+		rango_ep1.stopping = true;
+	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
+}
+EXPORT_SYMBOL_GPL(cs35l43_ep1_stopping);
+
+static bool cs35l43_stop_requested(void)
+{
+	unsigned long flags;
+	bool requested;
+
+	lockdep_assert_held(&rango_lock);
+	raw_spin_lock_irqsave(&rango_ep1.lock, flags);
+	requested = rango_ep1.stopping && rango_ep1.epoch == rango_amps[0]->clock_epoch;
+	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
+	return requested;
+}
+
+/* Gate held. Only before the arm, never split the cold PLAY writes. */
+static int cs35l43_stop_before_arm(void)
+{
+	lockdep_assert_held(&rango_daily.gate);
+	if (!cs35l43_stop_requested())
+		return 0;
+	rango_daily.cancelled = true;
+	return -ECANCELED;
+}
 
 /* Under rango_ep1.lock; true: a fault of the guarded stream, trip at once. */
 static bool cs35l43_ep1_error(int err)
@@ -3038,7 +3080,8 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 	ret = cs35l43_pair_sample(t, "pre-pup");
 	rango_daily.prearm = false;
 	ret = ret ?: abort_boundary(t, 3);
-	ret = ret ?: cs35l43_daily_step(cs35l43_daily_arm(t, gen, &start));
+	ret = ret ?: cs35l43_daily_step(cs35l43_stop_before_arm() ?:
+					cs35l43_daily_arm(t, gen, &start));
 	if (ret)
 		return ret;
 	t->armed = true;
@@ -3231,7 +3274,8 @@ static int cs35l43_start_failed(struct cs35l43_private *amp, struct cs35l43_tria
 	scoped_guard(mutex, &rango_daily.gate)
 		halted = rango_daily.halted;
 	/* Only a step refused by a controlled stop is no fault. */
-	if (ret == -ECANCELED && halted && rango_daily.cancelled)
+	if (ret == -ECANCELED && rango_daily.cancelled &&
+	    (halted || (!t->armed && cs35l43_stop_requested())))
 		ret = 0;
 	if (t->armed)
 		return cs35l43_daily_stop(amp, ret);
@@ -3333,7 +3377,7 @@ static int cs35l43_cold_pair(bool *refused)
 	      cs35l43_daily_levels(l, false) ?: cs35l43_daily_levels(r, false);
 	if (ret)
 		return ret;
-	ret = cs35l43_daily_step(cs35l43_play_cold(refused));
+	ret = cs35l43_daily_step(cs35l43_stop_before_arm() ?: cs35l43_play_cold(refused));
 	if (ret)
 		return ret;
 
@@ -3397,8 +3441,6 @@ static int cs35l43_daily_start(struct cs35l43_private *amp)
 					return cs35l43_start_refused(ret);
 				probe17.spent = true;
 				ret = ret ?: abort_boundary(t, 2);
-				if (!ret)
-					ret = cs35l43_daily_step(0);
 				break;
 			}
 			ret = cs35l43_ep1_steady(l, true);
@@ -3408,12 +3450,16 @@ static int cs35l43_daily_start(struct cs35l43_private *amp)
 		if (ret)
 			break;
 		probe17.spent = true;
-		ret = cs35l43_daily_step(prot_command(rango_amps[i], true));
+		ret = cs35l43_daily_step(cs35l43_stop_before_arm() ?:
+					prot_command(rango_amps[i], true));
 		if (!ret) {
 			rango_daily.played |= BIT(i);
 			ret = abort_boundary(t, i + 1);
 		}
 	}
+	/* A stop during the replies must win before looking at EP1 again. */
+	if (!ret)
+		ret = cs35l43_daily_step(cs35l43_stop_before_arm());
 	if (!ret)
 		ret = cs35l43_daily_power(t, gen);
 	cs35l43_report_save(t, since, ret);
