@@ -61,6 +61,9 @@ static int te_sel;
 module_param(te_sel, int, 0644);
 MODULE_PARM_DESC(te_sel, "DC9x00 OUTPUT0_TE_SEL value (default: 0 matching stock vs_drm)");
 
+/* TEST ONLY, see dc9x00_first_modes[]. Read when an output is enabled. */
+static unsigned int first_start_mode;
+
 static int cmd_opt;
 module_param(cmd_opt, int, 0644);
 MODULE_PARM_DESC(cmd_opt, "DC9x00 OUTPUT0_CMD_OPT value (default: 0 trigger mode)");
@@ -114,6 +117,12 @@ struct dc9x00_pipe {
 	 * Only this CRTC's commits use it.
 	 */
 	s64 armed_ns;
+	/* TEST ONLY: how this enable hands over its first frame. */
+	u8 first_mode;
+	bool first_pending;
+	s64 te_fall_ns;		/* Protected by intr_lock. */
+	s64 te_ref_ns;		/* A rising edge to predict TE from, or 0. */
+	s64 programmed_ns;
 	atomic64_t watchdog_fires;
 	atomic64_t watchdog_latched_starts;
 	atomic64_t failed_flip_events;
@@ -576,6 +585,14 @@ static irqreturn_t dc9x00_be_irq(int irq, void *data)
 							  DC9X00_TRACE_FRM_START, pipe->crtc.base.id,
 							  now, 0, st0, 0, 0, ov0, pipe->id);
 			}
+			if (st0 & DC9X00_BE_OUTPATH_TE_FALLING(i)) {
+				pipe->te_fall_ns = now;
+				if (dc9x00_frame_trace_enabled())
+					dc9x00_trace_emit(&priv->drm, NULL, DC9X00_TRACE_TE_FALL,
+							  pipe->crtc.base.id, now, 0, st0, 0,
+							  0, 0, pipe->id);
+				wake_up_all(drm_crtc_vblank_waitqueue(&pipe->crtc));
+			}
 			if (!(st0 & DC9X00_BE_OUTPATH_TE_RISING(i)))
 				continue;
 			pipe->previous_te_ns = atomic64_read(&pipe->last_te_ns);
@@ -896,12 +913,8 @@ static void dc9x00_enable_output_clock(struct dc9x00_drm *priv, u8 id)
 }
 
 /*
- * START makes the command engine follow the panel's TE, SW_CONFIG hands it a
- * frame. An output whose first frame was handed over while TE was high
- * underran in every frame until it was disabled; the phase of later frames
- * makes no difference. The engine reports no TE before START, so start it
- * without a frame when the output is enabled. The first frame then waits for
- * TE low, see dc9x00_wait_te_low().
+ * TEST ONLY: start the command engine without a frame, as modes r and s do.
+ * SW_CONFIG hands it a frame. See dc9x00_first_modes[].
  */
 static void dc9x00_arm_output(struct dc9x00_pipe *pipe)
 {
@@ -953,79 +966,111 @@ static bool dc9x00_te_edge_valid(struct dc9x00_pipe *pipe, s64 edge)
 }
 
 /*
- * Sleep until TE should be low. Returns false without a TE edge for two
- * periods. The caller checks again with dc9x00_in_te_low() under intr_lock.
+ * TEST ONLY: ways to hand over the first frame after an enable. "With" means
+ * in one go under intr_lock. TE low is predicted from one edge.
  */
-static bool dc9x00_wait_te_low(struct dc9x00_pipe *pipe,
-			       const struct dc9x00_te_window *win)
+enum {
+	DC9X00_FIRST_C,
+	DC9X00_FIRST_P,
+	DC9X00_FIRST_R,
+	DC9X00_FIRST_F,
+	DC9X00_FIRST_S,
+};
+
+static const char * const dc9x00_first_modes[] = {
+	[DC9X00_FIRST_C] = "c",	/* START, then the frame, with it, at once */
+	[DC9X00_FIRST_P] = "p",	/* look for TE without START; then as c, in TE low */
+	[DC9X00_FIRST_R] = "r",	/* empty START, one edge, reset; then as c, in TE low */
+	[DC9X00_FIRST_F] = "f",	/* the frame, then START, with it, at once */
+	[DC9X00_FIRST_S] = "s",	/* REG_SWITCH, empty START; the frame in TE low */
+};
+
+static bool dc9x00_first_waits_for_low(const struct dc9x00_pipe *pipe)
 {
-	s64 edge, age;
-
-	if (!wait_event_timeout(*drm_crtc_vblank_waitqueue(&pipe->crtc),
-				(edge = atomic64_read(&pipe->last_te_ns),
-				 dc9x00_te_edge_valid(pipe, edge) &&
-				 ktime_get_ns() - edge < win->end_ns),
-				usecs_to_jiffies(2 * win->period_us) + 1))
-		return false;
-
-	age = ktime_get_ns() - edge;
-	if (age < win->begin_ns)
-		fsleep(DIV_ROUND_UP((u32)(win->begin_ns - age), NSEC_PER_USEC));
-	return true;
+	return pipe->first_mode == DC9X00_FIRST_P || pipe->first_mode == DC9X00_FIRST_R ||
+	       pipe->first_mode == DC9X00_FIRST_S;
 }
 
-/* The phase follows from the last edge and the mode; TE itself is not readable. */
-static bool dc9x00_in_te_low(struct dc9x00_pipe *pipe,
-			     const struct dc9x00_te_window *win, s64 *now)
-{
-	struct dc9x00_drm *priv = pipe->priv;
-	s64 edge = atomic64_read(&pipe->last_te_ns);
-	u32 pending;
+/* What dc9x00_lock_first_frame() saw; recorded with the first frame. */
+#define DC9X00_FIRST_SAW_RISING		BIT(8)
+#define DC9X00_FIRST_SAW_FALLING	BIT(9)
+#define DC9X00_FIRST_LEARNED		BIT(10)
 
-	lockdep_assert_held(&priv->intr_lock);
-	/* The handler needs intr_lock: look for an edge it has not seen yet. */
-	pending = readl(priv->base + DC9X00_BE_INTR_STATUS) &
-		  DC9X00_BE_OUTPATH_TE_RISING(pipe->id);
-	*now = ktime_get_ns();
-	return !pending && dc9x00_te_edge_valid(pipe, edge) &&
-	       *now - edge >= win->begin_ns && *now - edge < win->end_ns;
+/* TEST ONLY: a frame handed over with START needs this time before the next TE. */
+#define DC9X00_FIRST_END_MARGIN_US	3000
+
+static bool dc9x00_in_te_low(struct dc9x00_pipe *pipe, const struct dc9x00_te_window *win, s64 now)
+{
+	s64 phase;
+
+	if (!pipe->te_ref_ns || now < pipe->te_ref_ns)
+		return false;
+	div64_s64_rem(now - pipe->te_ref_ns, (s64)win->period_us * NSEC_PER_USEC, &phase);
+	return phase >= win->begin_ns && phase < win->end_ns;
 }
 
 /*
- * Take intr_lock for the first frame after an enable. Returns 0 in TE low,
- * -ETIMEDOUT without a TE edge and -EAGAIN when every slot was missed. The
- * lock is held in each case: without TE low the frame is late, but it is sent.
+ * TEST ONLY: take intr_lock for the first frame after an enable. Modes c and
+ * f take it at once. The others wait for TE low and return -ETIMEDOUT
+ * without an edge to predict it from, -EAGAIN when every slot was missed. The
+ * frame is sent in each case, but such a wake belongs to no mode.
  */
-static int dc9x00_lock_first_frame(struct dc9x00_pipe *pipe,
-				   const struct dc9x00_te_window *win,
-				   unsigned int *tries, unsigned long *flags)
+static int dc9x00_lock_first_frame(struct dc9x00_pipe *pipe, struct dc9x00_te_window *win,
+				   unsigned int *tries, u32 *info, unsigned long *flags)
 	__acquires(&pipe->priv->intr_lock)
 {
 	struct dc9x00_drm *priv = pipe->priv;
-	bool seen;
-	s64 now;
+	s64 period = (s64)win->period_us * NSEC_PER_USEC;
+	s64 high = win->begin_ns - DC9X00_TE_LOW_BEGIN_MARGIN_US * NSEC_PER_USEC;
+	s64 from = pipe->armed_ns ? pipe->armed_ns + NSEC_PER_MSEC : pipe->programmed_ns;
+	bool falling = pipe->first_mode == DC9X00_FIRST_P;
+	s64 phase;
+
+	win->end_ns = period - DC9X00_FIRST_END_MARGIN_US * NSEC_PER_USEC;
+	*info = pipe->first_mode;
+	if (pipe->first_mode == DC9X00_FIRST_P || pipe->first_mode == DC9X00_FIRST_S)
+		wait_event_timeout(*drm_crtc_vblank_waitqueue(&pipe->crtc),
+				   atomic64_read(&pipe->last_te_ns) >= from ||
+				   (falling && READ_ONCE(pipe->te_fall_ns) >= from),
+				   msecs_to_jiffies(40));
 
 	for (*tries = 1; ; ++*tries) {
-		seen = dc9x00_wait_te_low(pipe, win);
 		spin_lock_irqsave(&priv->intr_lock, *flags);
-		if (!seen)
-			return -ETIMEDOUT;
-		if (dc9x00_in_te_low(pipe, win, &now))
+		if (pipe->te_ref_ns && pipe->first_mode == DC9X00_FIRST_R)
+			*info |= DC9X00_FIRST_LEARNED;
+		if (pipe->te_fall_ns >= from) {
+			*info |= DC9X00_FIRST_SAW_FALLING;
+			if (falling)
+				pipe->te_ref_ns = pipe->te_fall_ns - high;
+		}
+		if (atomic64_read(&pipe->last_te_ns) >= from) {
+			*info |= DC9X00_FIRST_SAW_RISING;
+			if (pipe->first_mode != DC9X00_FIRST_R)
+				pipe->te_ref_ns = atomic64_read(&pipe->last_te_ns);
+		}
+		if (!dc9x00_first_waits_for_low(pipe))
 			return 0;
-		if (pipe->needs_reset || *tries == DC9X00_FIRST_FRAME_TRIES)
+		if (!pipe->te_ref_ns)
+			return -ETIMEDOUT;
+		if (dc9x00_in_te_low(pipe, win, ktime_get_ns()))
+			return 0;
+		if (pipe->needs_reset || *tries == DC9X00_FIRST_FRAME_TRIES + 1)
 			return -EAGAIN;
 		spin_unlock_irqrestore(&priv->intr_lock, *flags);
+
+		div64_s64_rem(ktime_get_ns() - pipe->te_ref_ns, period, &phase);
+		phase = win->begin_ns - phase;
+		if (phase <= 0)
+			phase += period;
+		fsleep(div_s64(phase, NSEC_PER_USEC) + 1);
 	}
 }
 
-static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
-				      struct drm_atomic_commit *state)
+/* TEST ONLY: everything an enable writes before the output may start. */
+static void dc9x00_program_output(struct dc9x00_pipe *pipe,
+				  const struct drm_display_mode *mode)
 {
-	const struct drm_vblank_crtc_config vblank_config = { .offdelay_ms = 0 };
-	struct dc9x00_pipe *pipe = pipe_from_crtc(crtc);
 	struct dc9x00_drm *priv = pipe->priv;
-	struct drm_crtc_state *cstate = drm_atomic_get_new_crtc_state(state, crtc);
-	const struct drm_display_mode *mode = &cstate->adjusted_mode;
 	const struct drm_dsc_config *dsc_cfg;
 	struct dc9x00_dsc_usage dsc_usage = {
 		.enable = true,
@@ -1049,22 +1094,12 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 	u32 intr_bits, intr_en;
 	unsigned long flags;
 
-	lockdep_assert_held(&priv->hw_lock);
-	/* Keep one reference per running pipe after the commit reference drops. */
-	pm_runtime_get_noresume(priv->dev);
-
-	dev_dbg(priv->dev, "pipe%u enable %ux%u\n", id, w, h);
-
-	if (!priv->active_mask)
-		dc9x00_reset_outputs(priv);
-
 	intr_bits = DC9X00_BE_OUTPATH_FRM_START(id) |
 		    DC9X00_BE_OUTPATH_FRM_DONE(id) |
+		    DC9X00_BE_OUTPATH_TE_FALLING(id) |
 		    DC9X00_BE_OUTPATH_TE_RISING(id);
 
 	spin_lock_irqsave(&priv->intr_lock, flags);
-	if (!drm_atomic_get_old_crtc_state(state, crtc)->active)
-		pipe->recovery_attempts = 0;
 	dc9x00_enable_output_clock(priv, id);
 
 	writel(intr_bits | DC9X00_BE_OUTPATH_UNDERRUN(id),
@@ -1129,6 +1164,77 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 	urgent = (urgent & ~DC9X00_URGENT_VALUE_MASK) |
 		 FIELD_PREP(DC9X00_URGENT_VALUE_MASK, 3);
 	writel(urgent, priv->base + DC9X00_SH_OUTPUT_URGENT_VALUE(id));
+	pipe->programmed_ns = ktime_get_ns();
+}
+
+/*
+ * TEST ONLY: start without a frame to see one TE edge, then reset the DPU and
+ * program it again. Only while no other output runs: the reset is shared.
+ */
+static void dc9x00_learn_te(struct dc9x00_pipe *pipe, const struct drm_display_mode *mode)
+{
+	struct dc9x00_drm *priv = pipe->priv;
+	unsigned long flags;
+	s64 edge = 0;
+
+	if (priv->active_mask != BIT(pipe->id))
+		return;
+	dc9x00_arm_output(pipe);
+	if (wait_event_timeout(*drm_crtc_vblank_waitqueue(&pipe->crtc),
+			       (edge = atomic64_read(&pipe->last_te_ns),
+				dc9x00_te_edge_valid(pipe, edge)),
+			       msecs_to_jiffies(40)))
+		pipe->te_ref_ns = edge;
+
+	spin_lock_irqsave(&priv->intr_lock, flags);
+	writel(0, priv->base + DC9X00_OUTPUT_START(pipe->id));
+	readl(priv->base + DC9X00_OUTPUT_START(pipe->id));
+	pipe->armed_ns = 0;
+	/* The interrupt handler ignores the reset: nothing may stay pending. */
+	writel(0, priv->base + DC9X00_BE_INTR_ENABLE);
+	writel(readl(priv->base + DC9X00_BE_INTR_STATUS), priv->base + DC9X00_BE_INTR_STATUS);
+	readl(priv->base + DC9X00_BE_INTR_STATUS);
+	WRITE_ONCE(pipe->active, false);
+	WRITE_ONCE(priv->active_mask, 0);
+	spin_unlock_irqrestore(&priv->intr_lock, flags);
+
+	dc9x00_reset_outputs(priv);
+	dc9x00_program_output(pipe, mode);
+	spin_lock_irqsave(&priv->intr_lock, flags);
+	WRITE_ONCE(pipe->active, true);
+	WRITE_ONCE(priv->active_mask, BIT(pipe->id));
+	spin_unlock_irqrestore(&priv->intr_lock, flags);
+}
+
+static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
+				      struct drm_atomic_commit *state)
+{
+	const struct drm_vblank_crtc_config vblank_config = { .offdelay_ms = 0 };
+	struct dc9x00_pipe *pipe = pipe_from_crtc(crtc);
+	struct dc9x00_drm *priv = pipe->priv;
+	struct drm_crtc_state *cstate = drm_atomic_get_new_crtc_state(state, crtc);
+	const struct drm_display_mode *mode = &cstate->adjusted_mode;
+	unsigned long flags;
+	u8 id = pipe->id;
+
+	lockdep_assert_held(&priv->hw_lock);
+	/* Keep one reference per running pipe after the commit reference drops. */
+	pm_runtime_get_noresume(priv->dev);
+
+	dev_dbg(priv->dev, "pipe%u enable %ux%u\n", id, mode->hdisplay, mode->vdisplay);
+
+	if (!priv->active_mask)
+		dc9x00_reset_outputs(priv);
+
+	if (!drm_atomic_get_old_crtc_state(state, crtc)->active) {
+		spin_lock_irqsave(&priv->intr_lock, flags);
+		pipe->recovery_attempts = 0;
+		spin_unlock_irqrestore(&priv->intr_lock, flags);
+	}
+	pipe->first_mode = READ_ONCE(first_start_mode);
+	pipe->first_pending = true;
+	pipe->te_ref_ns = 0;
+	dc9x00_program_output(pipe, mode);
 
 	if (priv->variant)
 		dc9x00_pipe_requirements(pipe, mode);
@@ -1143,7 +1249,15 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	/* The command engine keeps TE interrupts on while this pipe is active. */
 	drm_crtc_vblank_on_config(crtc, &vblank_config);
-	dc9x00_arm_output(pipe);
+	if (pipe->first_mode == DC9X00_FIRST_R) {
+		dc9x00_learn_te(pipe, mode);
+	} else if (pipe->first_mode == DC9X00_FIRST_S) {
+		spin_lock_irqsave(&priv->intr_lock, flags);
+		writel(DC9X00_PANEL0_REG_SWITCH, priv->base + DC9X00_PANEL_CONFIG(id));
+		writel(DC9X00_OUTPUT0_REG_SWITCH, priv->base + DC9X00_OUTPUT_CONFIG(id));
+		spin_unlock_irqrestore(&priv->intr_lock, flags);
+		dc9x00_arm_output(pipe);
+	}
 }
 
 static void dc9x00_send_crtc_vblank_event(struct drm_crtc *crtc,
@@ -1186,11 +1300,13 @@ static void dc9x00_crtc_atomic_disable(struct drm_crtc *crtc,
 	intr_bits = DC9X00_BE_OUTPATH_FRM_START(id) |
 		    DC9X00_BE_OUTPATH_FRM_DONE(id) |
 		    DC9X00_BE_OUTPATH_UNDERRUN(id) |
+		    DC9X00_BE_OUTPATH_TE_FALLING(id) |
 		    DC9X00_BE_OUTPATH_TE_RISING(id);
 
 	spin_lock_irqsave(&priv->intr_lock, flags);
 	WRITE_ONCE(pipe->active, false);
 	pipe->armed_ns = 0;
+	pipe->first_pending = false;
 	WRITE_ONCE(pipe->frame_pending, false);
 	pipe->underrun_enabled = false;
 	intr_en = readl(priv->base + DC9X00_BE_INTR_ENABLE);
@@ -1253,7 +1369,8 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct drm_plane_state *pstate;
 	struct dc9x00_te_window win = {};
 	unsigned int tries = 0;
-	s64 now = 0, edge = 0;
+	u32 info = 0;
+	s64 now = 0;
 	int miss = 0;
 	bool first;
 	u8 id = pipe->id;
@@ -1265,7 +1382,7 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 		return;
 	}
 
-	first = pipe->armed_ns && !READ_ONCE(pipe->needs_reset);
+	first = pipe->first_pending && !READ_ONCE(pipe->needs_reset);
 	if (first)
 		win = dc9x00_te_low_window(&cstate->adjusted_mode);
 
@@ -1274,7 +1391,7 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 		timer_delete_sync(&pipe->commit_watchdog);
 
 	if (first)
-		miss = dc9x00_lock_first_frame(pipe, &win, &tries, &flags);
+		miss = dc9x00_lock_first_frame(pipe, &win, &tries, &info, &flags);
 	else
 		spin_lock_irqsave(&priv->intr_lock, flags);
 
@@ -1310,22 +1427,29 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 	writel(DC9X00_BE_OUTPATH_FRM_START(id) | DC9X00_BE_OUTPATH_UNDERRUN(id),
 	       priv->base + DC9X00_BE_INTR_STATUS);
 
-	writel(0x1, priv->base + DC9X00_OUTPUT_START(id));
-	writel(0x1, priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
+	if (first && pipe->first_mode == DC9X00_FIRST_F) {
+		writel(0x1, priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
+		readl(priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
+		writel(0x1, priv->base + DC9X00_OUTPUT_START(id));
+	} else {
+		writel(0x1, priv->base + DC9X00_OUTPUT_START(id));
+		writel(0x1, priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
+	}
 
 	if (first) {
 		/* The hand-over must also have ended in TE low. */
 		readl(priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
-		if (!dc9x00_in_te_low(pipe, &win, &now) && !miss)
+		now = ktime_get_ns();
+		if (!miss && dc9x00_first_waits_for_low(pipe) && !dc9x00_in_te_low(pipe, &win, now))
 			miss = -EAGAIN;
-		edge = atomic64_read(&pipe->last_te_ns);
 		if (miss)
 			atomic64_inc(&pipe->first_frame_misses);
 		pipe->armed_ns = 0;
+		pipe->first_pending = false;
 		if (dc9x00_frame_trace_enabled())
 			dc9x00_trace_emit(&priv->drm, NULL, DC9X00_TRACE_FIRST_FRAME,
-					  crtc->base.id, now, miss, tries, 0,
-					  edge, win.begin_ns, id);
+					  crtc->base.id, now, miss, tries, info,
+					  pipe->te_ref_ns, win.begin_ns, id);
 	}
 	if (dc9x00_frame_trace_enabled())
 		dc9x00_trace_emit(&priv->drm, cstate->event, DC9X00_TRACE_ARM,
@@ -1340,12 +1464,9 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 	spin_unlock_irqrestore(&priv->intr_lock, flags);
 
 	if (miss)
-		dev_warn(priv->dev, "pipe%u: first frame missed TE low: %lld us after TE, try %u%s\n",
-			 id, div_s64(now - edge, NSEC_PER_USEC), tries,
+		dev_warn(priv->dev, "pipe%u: first frame outside its mode: mode %s, try %u%s\n",
+			 id, dc9x00_first_modes[pipe->first_mode], tries,
 			 miss == -ETIMEDOUT ? ", no TE" : "");
-	else if (first)
-		drm_dbg_kms(&priv->drm, "pipe%u: first frame %lld us after TE, try %u\n",
-			    id, div_s64(now - edge, NSEC_PER_USEC), tries);
 	if (retired_fb)
 		drm_framebuffer_put(retired_fb);
 }
@@ -2328,7 +2449,26 @@ static ssize_t refresh_switch_counts_show(struct device *dev, struct device_attr
 }
 static DEVICE_ATTR_RO(refresh_switch_counts);
 
+/* TEST ONLY */
+static ssize_t first_start_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%s\n", dc9x00_first_modes[READ_ONCE(first_start_mode)]);
+}
+
+static ssize_t first_start_mode_store(struct device *dev, struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	int mode = sysfs_match_string(dc9x00_first_modes, buf);
+
+	if (mode < 0)
+		return mode;
+	WRITE_ONCE(first_start_mode, mode);
+	return count;
+}
+static DEVICE_ATTR_RW(first_start_mode);
+
 static struct attribute *dc9x00_attrs[] = {
+	&dev_attr_first_start_mode.attr,
 	&dev_attr_te_counts.attr,
 	&dev_attr_flip_error_counts.attr,
 	&dev_attr_first_frame_miss_counts.attr,
