@@ -95,6 +95,7 @@ struct lga_gpu_pf_state {
 	struct lga_gpu_opp opps[LGA_CPM_MAX_OPPS];
 
 	unsigned int nr_fabric_states;
+	unsigned int nr_unvoted;
 	struct lga_gpu_fabric_vote fabric_votes[LGA_GPU_FABRIC_MAX_STATES];
 	u32 dt_fabric_min_levels[3];
 
@@ -194,6 +195,16 @@ static int lga_gpu_pf_state_query_opps(struct lga_gpu_pf_state *pf,
 				opp->voltage_mv = volt_mv;
 				opp->level = pair + slot;
 				opp->enabled = !!(raw & LGA_OPP_ENABLE_BIT);
+				/*
+				 * The fabric vote row is chosen by the firmware
+				 * level. A level the DT has no row for would run
+				 * without a fabric vote: leave it disabled.
+				 */
+				if (opp->enabled && pf->nr_fabric_states &&
+				    opp->level >= pf->nr_fabric_states) {
+					opp->enabled = false;
+					pf->nr_unvoted++;
+				}
 				if (opp->enabled) {
 					pf->nr_enabled++;
 					if (!pf->min_rate || opp->freq_hz < pf->min_rate)
@@ -605,6 +616,9 @@ static int lga_gpu_pf_state_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register clock provider\n");
 
+	if (pf->nr_unvoted)
+		dev_info(dev, "%u firmware level(s) beyond the %u fabric vote rows left disabled\n",
+			 pf->nr_unvoted, pf->nr_fabric_states);
 	dev_info(dev, "Laguna GPU PFSM clock ready: %u OPPs (%u enabled, min=%lu MHz)\n",
 		 pf->nr_opps, pf->nr_enabled, pf->min_rate / 1000000UL);
 	return 0;
