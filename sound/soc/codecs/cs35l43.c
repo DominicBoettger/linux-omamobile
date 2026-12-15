@@ -207,6 +207,25 @@ static SOC_VALUE_ENUM_SINGLE_DECL(cs35l43_dsprx1_enum,
 				cs35l43_tx_input_texts,
 				cs35l43_tx_input_values);
 
+/* @receiver: a value only earpiece mode allows. */
+static int cs35l43_put_begin(bool receiver)
+{
+	guard(mutex)(&rango_daily.setup);
+	if (rango_daily.active || rango_daily.mode_busy)
+		return -EBUSY;
+	if (receiver && !rango_daily.receiver)
+		return -EINVAL;
+	rango_daily.puts++;
+	return 0;
+}
+
+static int cs35l43_put_end(int ret)
+{
+	guard(mutex)(&rango_daily.setup);
+	rango_daily.puts--;
+	return ret;
+}
+
 static int cs35l43_feedback_put(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *ucontrol)
 {
@@ -215,9 +234,12 @@ static int cs35l43_feedback_put(struct snd_kcontrol *kcontrol,
 	unsigned int source = e->reg == CS35L43_DSP1RX3_INPUT ?
 			      CS35L43_INPUT_SRC_VBSTMON : CS35L43_INPUT_SRC_ASPRX1;
 
+	int ret;
+
 	if (item >= e->items || e->values[item] != source)
 		return -EPERM;
-	return snd_soc_dapm_put_enum_double(kcontrol, ucontrol);
+	ret = cs35l43_put_begin(false);
+	return ret ?: cs35l43_put_end(snd_soc_dapm_put_enum_double(kcontrol, ucontrol));
 }
 
 static const struct snd_kcontrol_new dsp_rx1_mux =
@@ -250,23 +272,13 @@ static SOC_VALUE_ENUM_SINGLE_DECL(cs35l43_dacpcm_enum,
 				cs35l43_tx_input_texts,
 				cs35l43_tx_input_values);
 
-/* @receiver: a value only earpiece mode allows. */
-static int cs35l43_put_begin(bool receiver)
+/* The slots the amp plays from: not over a start or a stream. */
+static int cs35l43_slot_put(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_value *ucontrol)
 {
-	guard(mutex)(&rango_daily.setup);
-	if (rango_daily.active || rango_daily.mode_busy)
-		return -EBUSY;
-	if (receiver && !rango_daily.receiver)
-		return -EINVAL;
-	rango_daily.puts++;
-	return 0;
-}
+	int ret = cs35l43_put_begin(false);
 
-static int cs35l43_put_end(int ret)
-{
-	guard(mutex)(&rango_daily.setup);
-	rango_daily.puts--;
-	return ret;
+	return ret ?: cs35l43_put_end(snd_soc_put_volsw(kcontrol, ucontrol));
 }
 
 static bool cs35l43_left(struct cs35l43_private *amp)
@@ -398,9 +410,12 @@ static const struct snd_kcontrol_new cs35l43_aud_controls[] = {
 	SOC_SINGLE_RANGE("ASPTX2 Slot Position", CS35L43_ASP_FRAME_CONTROL1, 8, 0, 7, 0),
 	SOC_SINGLE_RANGE("ASPTX3 Slot Position", CS35L43_ASP_FRAME_CONTROL1, 16, 0, 7, 0),
 	SOC_SINGLE_RANGE("ASPTX4 Slot Position", CS35L43_ASP_FRAME_CONTROL1, 24, 0, 7, 0),
-	SOC_SINGLE_RANGE("ASPRX1 Slot Position", CS35L43_ASP_FRAME_CONTROL5, 0, 0, 7, 0),
-	SOC_SINGLE_RANGE("ASPRX2 Slot Position", CS35L43_ASP_FRAME_CONTROL5, 8, 0, 7, 0),
-	SOC_SINGLE_RANGE("ASPRX3 Slot Position", CS35L43_ASP_FRAME_CONTROL5, 16, 0, 7, 0),
+	SOC_SINGLE_EXT("ASPRX1 Slot Position", CS35L43_ASP_FRAME_CONTROL5, 0, 7, 0,
+		       snd_soc_get_volsw, cs35l43_slot_put),
+	SOC_SINGLE_EXT("ASPRX2 Slot Position", CS35L43_ASP_FRAME_CONTROL5, 8, 7, 0,
+		       snd_soc_get_volsw, cs35l43_slot_put),
+	SOC_SINGLE_EXT("ASPRX3 Slot Position", CS35L43_ASP_FRAME_CONTROL5, 16, 7, 0,
+		       snd_soc_get_volsw, cs35l43_slot_put),
 	SOC_SINGLE_EXT("DSP1 Preload Switch", SND_SOC_NOPM, 1, 1, 0,
 		       wm_adsp2_preloader_get, cs35l43_preload_put),
 };
@@ -3633,6 +3648,7 @@ static int cs35l43_mode_idle(bool leave)
 		if (!a || !a->component)
 			return -ENODEV;
 		if (a->amp_requested || a->amp_powered || a->clock_pending ||
+		    a->clock_ready || a->clock_stopping || a->protection->tdm_running ||
 		    a->protection->playing || a->protection->pup_pending)
 			return -EBUSY;
 		ret = prot_preloaded(a->protection) ?: cs35l43_verify_off(a->regmap);
