@@ -420,6 +420,9 @@ static int google_wdt_init(struct google_wdt *wdt)
 
 	google_wdt_platform_add_list(wdt);
 
+	/* The ping worker must not put the short timeout back during a sleep */
+	watchdog_stop_ping_on_suspend(&wdt->wdd);
+
 	/*
 	 * Register the watchdog device without setting `nowayout` to make
 	 * kernel take over the pinging when we close the watchdog file in
@@ -487,12 +490,39 @@ static int google_wdt_platform_probe(struct platform_device *pdev)
 	return google_wdt_init(wdt);
 }
 
+static void google_wdt_reload(struct google_wdt *wdt, u32 value)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&wdt->lock, flags);
+	wdt->write(wdt, wdt->key_unlock, GOOGLE_WDT_WDT_KEY);
+	wdt->write(wdt, value, GOOGLE_WDT_WDT_VALUE);
+	wdt->write(wdt, wdt->key_lock, GOOGLE_WDT_WDT_KEY);
+	spin_unlock_irqrestore(&wdt->lock, flags);
+}
+
+static u32 google_wdt_s2idle_value(struct google_wdt *wdt)
+{
+	u64 value = (u64)GOOGLE_WDT_S2IDLE_TIMEOUT_SEC * wdt->tclk_rate_hz;
+
+	return max_t(u32, min_t(u64, value, GOOGLE_WDT_VALUE_MAX), wdt->ping_value);
+}
+
 static int google_wdt_platform_dpm_suspend(struct device *dev)
 {
 	struct google_wdt *wdt = dev_get_drvdata(dev);
 
-	/* syscore_suspend() does not run during s2idle */
-	if (wdt->use_syscore_pm && pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+	/*
+	 * Leave it running in s2idle, so that a system that does not come back
+	 * is reset, but with the longer timeout: nothing pings it there.
+	 * Whoever starts the sleep has to wake the system before that.
+	 */
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		google_wdt_reload(wdt, google_wdt_s2idle_value(wdt));
+		return 0;
+	}
+
+	if (wdt->use_syscore_pm)
 		return 0;
 
 	return google_wdt_platform_suspend(wdt);
@@ -502,7 +532,12 @@ static int google_wdt_platform_dpm_resume(struct device *dev)
 {
 	struct google_wdt *wdt = dev_get_drvdata(dev);
 
-	if (wdt->use_syscore_pm && pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		google_wdt_reload(wdt, wdt->ping_value);
+		return 0;
+	}
+
+	if (wdt->use_syscore_pm)
 		return 0;
 
 	return google_wdt_platform_resume(wdt);
