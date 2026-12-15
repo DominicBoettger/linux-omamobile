@@ -1418,7 +1418,9 @@ static int cs35l43_patch(struct cs35l43_private *a, bool up, u64 end)
 		ret = cs35l43_trial_valid(end);
 		if (ret)
 			return ret;
-		rango_write_end = end;
+		if ((!probe17.prime && probe17.row < 4) || reg != CS35L43_GLOBAL_ENABLES || val != 1)
+		return -EPERM;
+	rango_write_end = end;
 		WRITE_ONCE(rango_writer, current);
 	}
 	ret = regmap_multi_reg_write_bypassed(map, up ? cs35l43_pup_patch : cs35l43_pdn_patch,
@@ -1633,9 +1635,10 @@ struct cs35l43_trial {
 	struct cs35l43_mark marks[CS35L43_MARKS];
 	u64 attempt;
 	bool enabled[2];
+	bool before_play;	/* Warm: verify the paused pair through GLOBAL. */
 	struct cs35l43_pause_sample pause[4][2];
 	unsigned int pause_n;
-	u64 pause_start;
+	u64 pause_start, sent[2];
 	struct cs35l43_observation samples[10][2];
 	bool locked[2], running[2];
 	/* An earpiece start: CLOCK_OK rose after GLOBAL in this trial. */
@@ -1809,6 +1812,13 @@ static int cs35l43_pair_observe(struct cs35l43_trial *t, struct cs35l43_observat
 		if (ret)
 			return ret;
 		s->valid |= CS35L43_OBS_WINDOW;
+		if (t->before_play) {
+			if (w->last != PROT_LAST_PAUSE || w->state != CS35L43_AUDIO_STATE_READY)
+				return -EPROTO;
+			if (a->amp_powered)
+				t->locked[i] = lock;
+			continue;
+		}
 		if (w->last != PROT_LAST_PLAY)
 			return -EPROTO;
 		if (!a->amp_powered) {
@@ -1958,12 +1968,18 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 {
 	struct cs35l43_protection *p;
 	bool ready[2] = {};
+	unsigned int played = rango_daily.played;
 	u64 end, wake, begin;
 	int i, j, ret;
 
+	if (played != 3 && played != BIT(0) && played)
+		return -EPROTO;
 	for (i = 0; i < 2; i++) {
 		p = rango_amps[i]->protection;
-		if (!p->playing || p->pause_attempted || p->error || p->off_error)
+		if (p->pause_attempted || p->error || p->off_error ||
+		    p->playing != !!(played & BIT(i)) || p->playing != p->play_attempted)
+			return -EIO;
+		if (!p->playing && (!rango_daily.was_warm || !p->rested || !p->applied))
 			return -EIO;
 		ret = cs35l43_pause_valid(t, U64_MAX) ?:
 		      prot_expect(rango_amps[i]->regmap, CS35L43_BLOCK_ENABLES,
@@ -1977,24 +1993,26 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 		ret = cs35l43_pause_valid(t, U64_MAX);
 		if (ret)
 			return ret;
+		if (!p->playing)
+			continue;
 		/* Even a failed transfer can have delivered the command. */
 		p->pause_attempted = true;
 		ret = regmap_write(p->dsp.regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
 				   CS35L43_MBOX_CMD_AUDIO_PAUSE);
 		if (ret)
 			return ret;
+		t->sent[i] = ktime_get_boottime_ns();
 	}
-
-	t->pause_start = ktime_get_boottime_ns();
+	t->pause_start = played ? t->sent[played == 3 ? 1 : 0] : ktime_get_boottime_ns();
 	end = t->pause_start + 5 * NSEC_PER_MSEC;
 	for (j = 0; j < ARRAY_SIZE(t->pause); j++) {
 		t->pause_n = j + 1;
 		ret = cs35l43_pause_valid(t, end);
 		if (ret)
 			return ret;
-		if (!j)
+		if (!j && played)
 			usleep_range(2000, 2200);
-		else
+		else if (j)
 			usleep_range(400, 500);
 		wake = ktime_get_boottime_ns();
 		for (i = 0; i < 2; i++)
@@ -2018,6 +2036,8 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 			ret = cs35l43_pause_valid(t, end);
 			if (ret)
 				return ret;
+			if (!(played & BIT(i)) && s->state != CS35L43_AUDIO_STATE_READY)
+				return -EPROTO;
 			if (s->state == CS35L43_AUDIO_STATE_READY)
 				ready[i] = true;
 			else if (ready[i] || s->state != CS35L43_AUDIO_STATE_RAMPDOWN)
@@ -2151,7 +2171,7 @@ static bool cs35l43_stop_requested(void)
 	return requested;
 }
 
-/* Gate held. Only before the arm, never split the cold PLAY writes. */
+/* Gate held. Check stop intent before a positive step. Never split the cold PLAYs. */
 static int cs35l43_stop_before_arm(void)
 {
 	lockdep_assert_held(&rango_daily.gate);
@@ -2381,17 +2401,39 @@ static int cs35l43_receiver_levels(struct cs35l43_private *l, bool enabled)
  * source and the ASP input, and the PLL unlock latch. The IRQ clears the
  * latches it handled; it sets rango_irq_error too.
  */
-static int cs35l43_guard_route(struct cs35l43_private *a, u32 source)
+static int cs35l43_guard_inputs(struct cs35l43_private *a)
 {
 	static const u32 inputs[] = { 8, 8, 0x29, 0x19, 0x18, 0x28 };
+	__be32 raw[ARRAY_SIZE(inputs)];
 	int i, ret;
+
+	if (rango_daily.starting && rango_daily.was_warm && !rango_daily.rx) {
+		ret = regmap_raw_read(a->protection->dsp.regmap, CS35L43_DSP1RX1_INPUT,
+				      raw, sizeof(raw));
+		if (ret)
+			return ret;
+		for (i = 0; i < ARRAY_SIZE(inputs); i++)
+			if ((be32_to_cpu(raw[i]) & CS35L43_INPUT_MASK) != inputs[i])
+				return -EIO;
+		return 0;
+	}
+	for (i = 0; i < ARRAY_SIZE(inputs); i++) {
+		ret = prot_expect(a->regmap, CS35L43_DSP1RX1_INPUT + 4 * i,
+				  CS35L43_INPUT_MASK, inputs[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int cs35l43_guard_route(struct cs35l43_private *a, u32 source)
+{
+	int ret;
 
 	ret = prot_expect(a->regmap, CS35L43_AMP_GAIN, CS35L43_AMP_GAIN_PCM_MASK,
 			  1 << CS35L43_AMP_GAIN_PCM_SHIFT) ?:
-	      prot_expect(a->regmap, CS35L43_AMP_CTRL, CS35L43_AMP_VOL_PCM_MASK, 0);
-	for (i = 0; !ret && i < ARRAY_SIZE(inputs); i++)
-		ret = prot_expect(a->regmap, CS35L43_DSP1RX1_INPUT + 4 * i,
-				  CS35L43_INPUT_MASK, inputs[i]);
+	      prot_expect(a->regmap, CS35L43_AMP_CTRL, CS35L43_AMP_VOL_PCM_MASK, 0) ?:
+	      cs35l43_guard_inputs(a);
 	return ret ?:
 	       prot_expect(a->regmap, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_MASK, source) ?:
 	       prot_expect(a->regmap, CS35L43_ASP_ENABLES1, CS35L43_ASP_RX1_EN_MASK,
@@ -2587,8 +2629,13 @@ static void cs35l43_report_flush(struct cs35l43_private *amp, const struct cs35l
 		}
 		/* PAUSE: the paired stop's poll, or a single side's. */
 		if (stop && stop->pause_n) {
-			dev_info(amp->dev, "command PAUSE side=%s generation=%llu paired=1 sent=%llu reads=%u\n",
-				 side[j], rango_report.gen, stop->pause_start, stop->pause_n);
+			if (!stop->sent[1])
+				dev_info(amp->dev, "command PAUSE side=%s generation=%llu paired=1 sent=%llu poll=%llu reads=%u\n",
+					 side[j], rango_report.gen, stop->sent[j],
+					 stop->pause_start, stop->pause_n);
+			else
+				dev_info(amp->dev, "command PAUSE side=%s generation=%llu paired=1 sent=%llu reads=%u\n",
+					 side[j], rango_report.gen, stop->pause_start, stop->pause_n);
 			for (i = 0; i < stop->pause_n; i++) {
 				const struct cs35l43_pause_sample *s = &stop->pause[i][j];
 
@@ -2718,6 +2765,13 @@ static int cs35l43_daily_stop(struct cs35l43_private *amp, int fault)
 		cs35l43_mark(t, CS35L43_MARK_PAUSED);
 	}
 	ret = cs35l43_pair_off(amp, ret);
+	for (i = 0; !ret && !rx && rango_daily.was_warm && i < 2; i++) {
+		struct prot_window w;
+
+		ret = prot_window_read(rango_amps[i]->protection, &w);
+		if (!ret && (w.state != CS35L43_AUDIO_STATE_READY || w.last != PROT_LAST_PAUSE))
+			ret = -EPROTO;
+	}
 	ret = cs35l43_daily_finish(ret);
 	if (!ret)
 		cs35l43_mark(t, CS35L43_MARK_DISARMED);
@@ -2726,10 +2780,9 @@ static int cs35l43_daily_stop(struct cs35l43_private *amp, int fault)
 	    !atomic_read(&rango_irq_error))
 		cs35l43_receiver_after(rango_amps[0]);
 	/*
-	 * Only the verified clean speaker stop rests both DSPs for a warm
-	 * PLAY: cs35l43_trial_pause() refuses unless both sides played, and
-	 * reports success only with both READY in time. An earpiece stream
-	 * sends no PLAY and leaves them as they were.
+	 * Only the verified clean speaker stop rests both DSPs. A warm
+	 * start can halt before either PLAY or after L alone. An untouched
+	 * side must have stayed READY. An earpiece sends no PLAY.
 	 */
 	if (!ret && !rx && t->pause_n)
 		for (i = 0; i < ARRAY_SIZE(rango_amps); i++)
@@ -3012,7 +3065,7 @@ static int abort_before(u64 gen)
  */
 static int abort_boundary(struct cs35l43_trial *t, unsigned int point)
 {
-	u64 now, limit = point == 3 ? t->end : U64_MAX;
+	u64 now, limit = t->armed || point == 3 ? t->end : U64_MAX;
 	int ret;
 
 	if (probe17.prime || probe17.point != point)
@@ -3020,7 +3073,8 @@ static int abort_boundary(struct cs35l43_trial *t, unsigned int point)
 	ret = cs35l43_ep1_check() ?: cs35l43_stream_valid(limit);
 	if (ret)
 		return ret;
-	if (t->armed || cs35l43_cutoff_armed() || cs35l43_cutoff_latched())
+	if (t->armed != (probe17.row >= 4) || cs35l43_cutoff_armed() != t->armed ||
+	    cs35l43_cutoff_latched())
 		return -EIO;
 	probe17.begin = ktime_get_boottime_ns();
 	probe17.end = min(limit, probe17.begin + 10 * NSEC_PER_MSEC);
@@ -3037,7 +3091,7 @@ static int abort_boundary(struct cs35l43_trial *t, unsigned int point)
 		if (rango_daily.halt.pid != abort_player ||
 		    rango_daily.halt_call.at < probe17.begin ||
 		    rango_daily.halt.at >= probe17.end || cs35l43_cutoff_latched() ||
-		    cs35l43_cutoff_armed() || atomic_read(&rango_irq_error))
+		    cs35l43_cutoff_armed() != t->armed || atomic_read(&rango_irq_error))
 			return -EIO;
 		probe17.dropped = true;
 	}
@@ -3050,8 +3104,6 @@ static int cs35l43_daily_write(struct cs35l43_private *a, u64 end, unsigned int 
 	const struct reg_sequence seq = { reg, val };
 	int ret;
 
-	if (!probe17.prime || reg != CS35L43_GLOBAL_ENABLES || val != 1)
-		return -EPERM;
 	rango_write_end = end;
 	WRITE_ONCE(rango_writer, current);
 	ret = regmap_multi_reg_write_bypassed(a->regmap, &seq, 1);
@@ -3069,7 +3121,7 @@ static int cs35l43_daily_arm(struct cs35l43_trial *t, u64 gen, u64 *start)
 {
 	int ret;
 
-	if (!probe17.prime)
+	if (!probe17.prime && probe17.row < 4)
 		return -EPERM;
 	if (gen != atomic64_read(&rango_generation))
 		return -ECANCELED;
@@ -3081,7 +3133,76 @@ static int cs35l43_daily_arm(struct cs35l43_trial *t, u64 gen, u64 *start)
 	return cs35l43_reset_guard(gen, t->end);
 }
 
-/* Only the follow-up may go through GLOBAL and strict confirm. */
+static int cs35l43_start_patch(struct cs35l43_private *a, u64 end)
+{
+	int ret = cs35l43_stop_before_arm() ?: cs35l43_trial_valid(end);
+
+	if (ret)
+		return ret;
+	a->protection->pup_pending = true;
+	return cs35l43_patch(a, true, end);
+}
+
+static int cs35l43_start_global(struct cs35l43_private *a, u64 end)
+{
+	int ret = cs35l43_trial_valid(end) ?: cs35l43_play_permitted();
+
+	if (ret)
+		return ret;
+	a->amp_powered = true;
+	return cs35l43_daily_write(a, end, CS35L43_GLOBAL_ENABLES, 1);
+}
+
+/*
+ * The warm pair is already tuned. Both full preconditions were read
+ * before the arm. The global-both pair (or its next poll) proves READY,
+ * LAST_PAUSE, GLOBAL on, AMP off and PLL lock on both. Never initiate a
+ * second command after a stop. A single sleep covers both replies.
+ */
+static int cs35l43_warm_play(struct cs35l43_trial *t)
+{
+	struct cs35l43_private *a;
+	int i, ret;
+
+	for (i = 0; i < 2; i++) {
+		a = rango_amps[i];
+		ret = cs35l43_daily_step(cs35l43_trial_valid(t->end) ?:
+					 cs35l43_play_permitted() ?: prot_send_play(a));
+		if (ret)
+			return ret;
+		rango_daily.played |= BIT(i);
+		ret = abort_boundary(t, i + 1);
+		if (ret)
+			return ret;
+	}
+	t->before_play = false;
+	usleep_range(2000, 2200);
+	for (i = 0; i < 2; i++) {
+		a = rango_amps[i];
+		ret = cs35l43_daily_armed(t) ?: prot_play_reply(a);
+		if (ret)
+			return ret;
+		t->running[i] = a->protection->trace.mailbox.state ==
+				CS35L43_AUDIO_STATE_RUNNING;
+	}
+	return abort_boundary(t, 3);
+}
+
+/*
+ * PUP to the confirmed AMP pair inside the start deadline, then LIVE.
+ *
+ * The left side's pre-PUP sample needs no deadline, as GLOBAL and AMP are
+ * off: it runs before the arm, under a bound of its own. Nothing lies
+ * between the two but the checks of cs35l43_daily_arm().
+ *
+ * Inside the deadline: the left PUP patch, the right side's pre-PUP sample
+ * and patch, post-PUP, GLOBAL with a sample per side, the RUNNING/lock poll
+ * and the strict confirm, then the two bounded AMP writes each followed by
+ * a sample. The route part of the first full live sample
+ * (cs35l43_guard_route, 11 reads per side) lies between confirm and the
+ * attempt; the strict amp-both sample is its pair part. Everything else
+ * checked inside the deadline costs no transfer.
+ */
 static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 {
 	struct cs35l43_private *a;
@@ -3094,15 +3215,17 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 		ret = cs35l43_daily_levels(rango_amps[i], false);
 	if (ret)
 		return ret;
-	/* The state history continues from PLAY's last answer (prot_command). */
-	for (i = 0; i < ARRAY_SIZE(rango_amps); i++)
+	/* Cold PLAY already answered. Warm PLAY waits for both PLLs. */
+	t->before_play = rango_daily.was_warm;
+	for (i = 0; !t->before_play && i < ARRAY_SIZE(rango_amps); i++)
 		t->running[i] = rango_amps[i]->protection->trace.active.state ==
 				CS35L43_AUDIO_STATE_RUNNING;
 	t->end = cs35l43_mark(t, CS35L43_MARK_START) + CS35L43_TRIAL_NS;
 	rango_daily.prearm = true;
 	ret = cs35l43_pair_sample(t, "pre-pup");
 	rango_daily.prearm = false;
-	ret = ret ?: abort_boundary(t, 3);
+	if (!rango_daily.was_warm)
+		ret = ret ?: abort_boundary(t, 3);
 	ret = ret ?: cs35l43_daily_step(cs35l43_daily_arm(t, gen, &start));
 	if (ret)
 		return ret;
@@ -3115,8 +3238,7 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 		ret = (i ? cs35l43_pair_sample(t, "pre-pup") : 0) ?: cs35l43_daily_armed(t);
 		if (ret)
 			return ret;
-		a->protection->pup_pending = true;
-		ret = cs35l43_daily_step(cs35l43_patch(a, true, t->end));
+		ret = cs35l43_daily_step(cs35l43_start_patch(a, t->end));
 		if (ret)
 			return ret;
 	}
@@ -3128,16 +3250,20 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 		ret = cs35l43_daily_armed(t);
 		if (ret)
 			return ret;
-		a->amp_powered = true;
-		ret = cs35l43_daily_step(cs35l43_daily_write(a, t->end,
-							     CS35L43_GLOBAL_ENABLES, 1)) ?:
+		ret = cs35l43_daily_step(cs35l43_start_global(a, t->end)) ?:
 		      cs35l43_pair_sample(t, i ? "global-both" : "global-left");
 		if (ret)
 			return ret;
 	}
-	while (!t->running[0] || !t->running[1] || !t->locked[0] || !t->locked[1]) {
+	while (!t->locked[0] || !t->locked[1] ||
+	       (!t->before_play && (!t->running[0] || !t->running[1]))) {
 		usleep_range(100, 150);
 		ret = cs35l43_daily_step(0) ?: cs35l43_pair_sample(t, "global-check");
+		if (ret)
+			return ret;
+	}
+	if (t->before_play) {
+		ret = cs35l43_warm_play(t);
 		if (ret)
 			return ret;
 	}
@@ -3146,7 +3272,17 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 	if (ret)
 		return ret;
 
-	/* Keep the final route checks. */
+	/*
+	 * No warm delta. Confirm includes prot_live and the actual active
+	 * window, plus BLOCK_ENABLES. guard_route checks the levels, source,
+	 * six DSP inputs, ASP and the IRQ latch before either AMP.
+	 */
+	if (rango_daily.was_warm)
+		for (i = 0; i < 2; i++)
+			rango_amps[i]->protection->trace.active =
+				t->samples[t->count - 1][i].window;
+
+	/* Exercise route checks, never write AMP or enter LIVE. */
 	for (i = 0; i < 2; i++) {
 		ret = cs35l43_guard_route(rango_amps[i], CS35L43_INPUT_DSP_TX5) ?:
 		      cs35l43_daily_armed(t);
@@ -3154,6 +3290,9 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 			return ret;
 	}
 
+	if (rango_daily.was_warm)
+		for (i = 0; i < 2; i++)
+			rango_amps[i]->protection->trace.result = 0;
 	return 0;
 }
 
@@ -3297,8 +3436,11 @@ static int cs35l43_start_failed(struct cs35l43_private *amp, struct cs35l43_tria
 		halted = rango_daily.halted;
 	/* Only a step refused by a controlled stop is no fault. */
 	if (ret == -ECANCELED && rango_daily.cancelled &&
-	    (halted || (!t->armed && cs35l43_stop_requested())))
+	    (halted || cs35l43_stop_requested())) {
+		if (t->armed)
+			cs35l43_cutoff_stopping(CS35L43_STOP_NS);
 		ret = 0;
+	}
 	if (t->armed)
 		return cs35l43_daily_stop(amp, ret);
 	ret = cs35l43_pair_off(amp, ret);
@@ -3448,38 +3590,24 @@ static int cs35l43_daily_start(struct cs35l43_private *amp)
 	for (i = 0; !ret && i < ARRAY_SIZE(rango_amps); i++)
 		ret = cs35l43_daily_levels(rango_amps[i], false) ?:
 		      cs35l43_tdm_check(rango_amps[i], i);
-	ret = ret ?: cs35l43_pair_history();
-	for (i = 0; !ret && i < ARRAY_SIZE(rango_amps); i++) {
-		ret = cs35l43_daily_levels(l, false) ?: cs35l43_daily_levels(r, false) ?:
+	ret = ret ?: cs35l43_pair_history() ?: abort_before(gen);
+	if (!ret && rango_daily.was_warm) {
+		ret = prot_prepare_play(l) ?: prot_prepare_play(r) ?:
 		      cs35l43_stream_valid(U64_MAX);
-		/* Now, not at the clock point: the checks since took their time. */
-		if (!ret && !i) {
-			ret = abort_before(gen);
-			if (ret)
-				break;
-			if (!rango_daily.was_warm) {
-				bool refused = false;
-
-				ret = cs35l43_cold_pair(&refused);
-				if (refused)
-					return cs35l43_start_refused(ret);
-				probe17.spent = true;
-				ret = ret ?: abort_boundary(t, 2);
-				break;
-			}
+		if (!ret) {
 			ret = cs35l43_ep1_steady(l, true);
 			if (ret)
 				return cs35l43_start_refused(ret);
+			probe17.spent = true;
 		}
-		if (ret)
-			break;
+	} else if (!ret) {
+		bool refused = false;
+
+		ret = cs35l43_cold_pair(&refused);
+		if (refused)
+			return cs35l43_start_refused(ret);
 		probe17.spent = true;
-		ret = cs35l43_daily_step(cs35l43_stop_before_arm() ?:
-					prot_command(rango_amps[i], true));
-		if (!ret) {
-			rango_daily.played |= BIT(i);
-			ret = abort_boundary(t, i + 1);
-		}
+		ret = ret ?: abort_boundary(t, 2);
 	}
 	/* A stop during the replies must win before looking at EP1 again. */
 	if (!ret)
@@ -3495,6 +3623,10 @@ static int cs35l43_daily_start(struct cs35l43_private *amp)
 			ret = cs35l43_pair_off(amp, -EPROTO);
 	} else {
 		ret = cs35l43_start_failed(amp, t, ret ?: -EPROTO);
+		if (!ret && t->armed) {
+			guard(mutex)(&rango_irq_lock);
+			ret = abort_record();
+		}
 		if (!ret && (!probe17.dropped || !probe17.recorded ||
 			     rango_report.paused_mask != (BIT(0) | BIT(1))))
 			ret = -EPROTO;
