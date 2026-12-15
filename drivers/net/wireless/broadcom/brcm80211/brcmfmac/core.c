@@ -1186,7 +1186,7 @@ static void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
 void brcmf_bus_block_reset_work(struct brcmf_bus *bus_if)
 {
 	mutex_lock(&bus_if->bus_reset_lock);
-	bus_if->removing = true;
+	WRITE_ONCE(bus_if->removing, true);
 	mutex_unlock(&bus_if->bus_reset_lock);
 }
 
@@ -1206,7 +1206,7 @@ void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if)
 void brcmf_bus_allow_reset_work(struct brcmf_bus *bus_if)
 {
 	mutex_lock(&bus_if->bus_reset_lock);
-	bus_if->removing = false;
+	WRITE_ONCE(bus_if->removing, false);
 	mutex_unlock(&bus_if->bus_reset_lock);
 }
 
@@ -1312,7 +1312,9 @@ static int brcmf_bus_started(struct brcmf_pub *drvr, struct cfg80211_ops *ops)
 #endif
 #endif /* CONFIG_INET */
 
-	INIT_WORK(&drvr->bus_reset, brcmf_core_bus_reset);
+	/* A bus reset comes here again, and its work may be armed by then. */
+	if (!drvr->bus_reset.func)
+		INIT_WORK(&drvr->bus_reset, brcmf_core_bus_reset);
 
 	/* populate debugfs */
 	brcmf_debugfs_add_entry(drvr, "revinfo", brcmf_revinfo_read);
