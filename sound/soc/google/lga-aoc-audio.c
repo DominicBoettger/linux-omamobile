@@ -1847,6 +1847,12 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 		 * mutex which snd_pcm_period_elapsed() also acquires.
 		 */
 		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+			/*
+			 * The PCM lock already excludes fresh EP1 observations.
+			 * Publish the request before the pump flag or any wait.
+			 */
+			if (st->ep1_epoch)
+				cs35l43_ep1_stopping(st->ep1_epoch);
 			atomic_set(&st->running, 0);
 			return lga_aoc_playback_stop(st);
 		}
