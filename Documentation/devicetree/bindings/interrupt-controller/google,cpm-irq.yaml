@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/interrupt-controller/google,cpm-irq.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Tensor G5 CPM mailbox interrupt controller
+
+maintainers:
+  - Bobby Bones <saariuscrypto@gmail.com>
+
+description:
+  The Central Power Manager (CPM) of the Google Tensor G5 (Laguna) owns the
+  interrupts of the PMICs. It forwards them to the application processor as
+  mailbox messages that carry the interrupt number, and takes the mask and the
+  trigger type of each line by mailbox command.
+
+properties:
+  compatible:
+    const: google,cpm-irq
+
+  interrupt-controller: true
+
+  "#interrupt-cells":
+    const: 2
+
+  mboxes:
+    maxItems: 1
+
+  mba-dest-channel:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: CPM mailbox channel that takes the commands.
+
+  mba-dest-service-id:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: CPM service whose messages carry the interrupts.
+
+required:
+  - compatible
+  - interrupt-controller
+  - "#interrupt-cells"
+  - mboxes
+
+additionalProperties: false
+
+examples:
+  - |
+    interrupt-controller {
+        compatible = "google,cpm-irq";
+        interrupt-controller;
+        #interrupt-cells = <2>;
+        mboxes = <&goog_mba_cpm_iface>;
+        mba-dest-channel = <0x6e>;
+        mba-dest-service-id = <0x6e>;
+    };
