@@ -1418,9 +1418,7 @@ static int cs35l43_patch(struct cs35l43_private *a, bool up, u64 end)
 		ret = cs35l43_trial_valid(end);
 		if (ret)
 			return ret;
-		if ((!probe17.prime && probe17.row < 4) || reg != CS35L43_GLOBAL_ENABLES || val != 1)
-		return -EPERM;
-	rango_write_end = end;
+		rango_write_end = end;
 		WRITE_ONCE(rango_writer, current);
 	}
 	ret = regmap_multi_reg_write_bypassed(map, up ? cs35l43_pup_patch : cs35l43_pdn_patch,
@@ -3104,6 +3102,8 @@ static int cs35l43_daily_write(struct cs35l43_private *a, u64 end, unsigned int 
 	const struct reg_sequence seq = { reg, val };
 	int ret;
 
+	if ((!probe17.prime && probe17.row < 4) || reg != CS35L43_GLOBAL_ENABLES || val != 1)
+		return -EPERM;
 	rango_write_end = end;
 	WRITE_ONCE(rango_writer, current);
 	ret = regmap_multi_reg_write_bypassed(a->regmap, &seq, 1);
