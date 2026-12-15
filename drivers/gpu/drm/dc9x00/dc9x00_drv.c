@@ -1038,6 +1038,8 @@ static int dc9x00_lock_first_frame(struct dc9x00_pipe *pipe, struct dc9x00_te_wi
 
 	win->end_ns = period - DC9X00_FIRST_END_MARGIN_US * NSEC_PER_USEC;
 	*info = pipe->first_mode;
+	if (pipe->te_ref_ns)
+		*info |= DC9X00_FIRST_LEARNED;
 	if (pipe->first_mode == DC9X00_FIRST_P || pipe->first_mode == DC9X00_FIRST_S)
 		wait_event_timeout(*drm_crtc_vblank_waitqueue(&pipe->crtc),
 				   atomic64_read(&pipe->last_te_ns) >= from ||
@@ -1046,8 +1048,8 @@ static int dc9x00_lock_first_frame(struct dc9x00_pipe *pipe, struct dc9x00_te_wi
 
 	for (*tries = 1; ; ++*tries) {
 		spin_lock_irqsave(&priv->intr_lock, *flags);
-		if (pipe->te_ref_ns && pipe->first_mode == DC9X00_FIRST_R)
-			*info |= DC9X00_FIRST_LEARNED;
+		if (pipe->first_mode == DC9X00_FIRST_R && !(*info & DC9X00_FIRST_LEARNED))
+			return -ETIMEDOUT;
 		if (pipe->te_fall_ns >= from) {
 			*info |= DC9X00_FIRST_SAW_FALLING;
 			if (falling)
@@ -1241,7 +1243,8 @@ static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 		pipe->recovery_attempts = 0;
 		spin_unlock_irqrestore(&priv->intr_lock, flags);
 	}
-	pipe->first_mode = READ_ONCE(first_start_mode);
+	/* A replay after a frame that never started takes the known way. */
+	pipe->first_mode = pipe->recovery_attempts ? DC9X00_FIRST_C : READ_ONCE(first_start_mode);
 	pipe->first_pending = true;
 	pipe->te_ref_ns = 0;
 	dc9x00_program_output(pipe, mode);
