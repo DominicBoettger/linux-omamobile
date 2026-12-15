@@ -991,6 +991,33 @@ static bool dc9x00_in_te_low(struct dc9x00_pipe *pipe,
 	       *now - edge >= win->begin_ns && *now - edge < win->end_ns;
 }
 
+/*
+ * Take intr_lock for the first frame after an enable. Returns 0 in TE low,
+ * -ETIMEDOUT without a TE edge and -EAGAIN when every slot was missed. The
+ * lock is held in each case: without TE low the frame is late, but it is sent.
+ */
+static int dc9x00_lock_first_frame(struct dc9x00_pipe *pipe,
+				   const struct dc9x00_te_window *win,
+				   unsigned int *tries, unsigned long *flags)
+	__acquires(&pipe->priv->intr_lock)
+{
+	struct dc9x00_drm *priv = pipe->priv;
+	bool seen;
+	s64 now;
+
+	for (*tries = 1; ; ++*tries) {
+		seen = dc9x00_wait_te_low(pipe, win);
+		spin_lock_irqsave(&priv->intr_lock, *flags);
+		if (!seen)
+			return -ETIMEDOUT;
+		if (dc9x00_in_te_low(pipe, win, &now))
+			return 0;
+		if (pipe->needs_reset || *tries == DC9X00_FIRST_FRAME_TRIES)
+			return -EAGAIN;
+		spin_unlock_irqrestore(&priv->intr_lock, *flags);
+	}
+}
+
 static void dc9x00_crtc_atomic_enable(struct drm_crtc *crtc,
 				      struct drm_atomic_commit *state)
 {
@@ -1225,9 +1252,10 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct drm_framebuffer *retired_fb = NULL;
 	struct drm_plane_state *pstate;
 	struct dc9x00_te_window win = {};
-	bool first, waited, miss = false;
 	unsigned int tries = 0;
 	s64 now = 0, edge = 0;
+	int miss = 0;
+	bool first;
 	u8 id = pipe->id;
 	u32 mux;
 	unsigned long flags;
@@ -1245,18 +1273,10 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 	if (cstate->event)
 		timer_delete_sync(&pipe->commit_watchdog);
 
-	/* A missed slot waits for the next one. Without TE low the frame is
-	 * late, but it is sent.
-	 */
-	do {
-		waited = first && dc9x00_wait_te_low(pipe, &win);
-		tries++;
+	if (first)
+		miss = dc9x00_lock_first_frame(pipe, &win, &tries, &flags);
+	else
 		spin_lock_irqsave(&priv->intr_lock, flags);
-		if (!waited || pipe->needs_reset || tries == DC9X00_FIRST_FRAME_TRIES ||
-		    dc9x00_in_te_low(pipe, &win, &now))
-			break;
-		spin_unlock_irqrestore(&priv->intr_lock, flags);
-	} while (true);
 
 	if (pipe->needs_reset) {
 		dc9x00_request_recovery_locked(pipe);
@@ -1294,16 +1314,17 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 	writel(0x1, priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
 
 	if (first) {
-		/* Judge the frame by the time it was really handed over. */
+		/* The hand-over must also have ended in TE low. */
 		readl(priv->base + DC9X00_OUTPUT_SW_CONFIG(id));
-		miss = !dc9x00_in_te_low(pipe, &win, &now);
+		if (!dc9x00_in_te_low(pipe, &win, &now) && !miss)
+			miss = -EAGAIN;
 		edge = atomic64_read(&pipe->last_te_ns);
 		if (miss)
 			atomic64_inc(&pipe->first_frame_misses);
 		pipe->armed_ns = 0;
 		if (dc9x00_frame_trace_enabled())
 			dc9x00_trace_emit(&priv->drm, NULL, DC9X00_TRACE_FIRST_FRAME,
-					  crtc->base.id, now, miss ? -ETIME : 0, tries, 0,
+					  crtc->base.id, now, miss, tries, 0,
 					  edge, win.begin_ns, id);
 	}
 	if (dc9x00_frame_trace_enabled())
@@ -1321,7 +1342,7 @@ static void dc9x00_crtc_atomic_flush(struct drm_crtc *crtc,
 	if (miss)
 		dev_warn(priv->dev, "pipe%u: first frame missed TE low: %lld us after TE, try %u%s\n",
 			 id, div_s64(now - edge, NSEC_PER_USEC), tries,
-			 waited ? "" : ", no TE");
+			 miss == -ETIMEDOUT ? ", no TE" : "");
 	else if (first)
 		drm_dbg_kms(&priv->drm, "pipe%u: first frame %lld us after TE, try %u\n",
 			    id, div_s64(now - edge, NSEC_PER_USEC), tries);
