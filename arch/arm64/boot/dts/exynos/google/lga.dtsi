@@ -3129,13 +3129,11 @@
 			mboxes = <&goog_mba_cpm_iface>;
 			power-domains = <&sswrp_gpu_pd>;
 			google,domain-name = "gpu";
-			google,pf-state-rates = <0 0 0>, <0 0 0>, <0 0 1>,
-						<1 1 2>, <1 1 3>, <2 2 4>,
-						<2 2 5>, <3 3 6>, <3 3 7>,
-						<4 4 8>, <4 4 9>, <5 5 10>,
-						<5 5 11>, <6 6 12>, <7 7 13>;
-			/* Efficiency knee: FABHBW 711 / MEMSS 800 / GMC 3148 MHz */
-			google,fabric-vote-min-levels = <0 1 2>;
+			google,pf-state-rates = <0 0 0>, <0 0 1>, <1 1 2>,
+						<1 1 3>, <2 2 4>, <2 2 5>,
+						<3 3 6>, <3 3 7>, <4 4 8>,
+						<4 4 9>, <5 5 10>, <5 5 11>,
+						<6 6 12>, <7 7 13>;
 		};
 
 		gpu0: gpu@34f00000 {
