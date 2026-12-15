@@ -91,6 +91,7 @@ static struct {
 	bool mode_busy;		/* setup: an earpiece mode put in flight */
 	bool rx;		/* rango_lock: the active stream is the earpiece's */
 	bool r_refused;		/* rango_lock: the right request refusal was logged */
+	bool prearm;		/* rango_lock: the start's first pair, before the arm */
 	atomic_t live;		/* guard ticks allowed */
 	atomic_t missed;	/* ticks that found the guard work still pending */
 	u64 gen;		/* rango_lock */
@@ -1536,10 +1537,10 @@ static int cs35l43_tdm_check(struct cs35l43_private *amp, unsigned int side)
 }
 
 /*
- * The start deadline: from the guard's arm before PUP up to the confirmed
- * amplifier pair. Eight pairs at the v20 per-side maxima take 19.83 ms
- * without route reads. Writes and scheduling under load are estimates, not
- * a hardware latency guarantee.
+ * The start deadline: from the guard's arm before PUP up to the first
+ * renewal after the confirmed amplifier pair. With the first pair before
+ * the arm it covers seven pairs, the route reads and the writes. Scheduling
+ * under load comes on top: not a hardware latency guarantee.
  */
 #define CS35L43_TRIAL_NS	(30 * NSEC_PER_MSEC)
 
@@ -1603,11 +1604,20 @@ static int cs35l43_stream_valid(u64 end)
 	       (ktime_get_boottime_ns() >= end ? -ETIMEDOUT : 0);
 }
 
-/* Only the pre-arm PLAY path may check the stream alone. */
+/*
+ * The stream and the cutoff between single transfers. Before the arm only
+ * PLAY and the start's first pair (cs35l43_daily_power) run, with GLOBAL
+ * and AMP off: the pair needs the cutoff unlatched, all else needs it armed.
+ */
 static int cs35l43_trial_valid(u64 end)
 {
-	return cs35l43_stream_valid(end) ?:
-	       (cs35l43_cutoff_armed() ? 0 : -ECANCELED);
+	int ret = cs35l43_stream_valid(end);
+
+	if (ret)
+		return ret;
+	if (rango_daily.prearm)
+		return cs35l43_cutoff_latched() ? -EIO : 0;
+	return cs35l43_cutoff_armed() ? 0 : -ECANCELED;
 }
 
 static int cs35l43_pair_observe(struct cs35l43_trial *t, struct cs35l43_observation *s,
@@ -2529,15 +2539,39 @@ static int cs35l43_daily_write(struct cs35l43_private *a, u64 end, unsigned int 
 }
 
 /*
+ * The arm, under the gate. @t->end is still the first pair's own bound. The
+ * new deadline counts from before that bound, EP1, the stream and the IRQ
+ * state are checked: a delay anywhere here makes the pair stale or is part
+ * of the deadline, never free.
+ */
+static int cs35l43_daily_arm(struct cs35l43_trial *t, u64 gen, u64 *start)
+{
+	int ret;
+
+	if (gen != atomic64_read(&rango_generation))
+		return -ECANCELED;
+	*start = ktime_get_boottime_ns();
+	ret = cs35l43_ep1_check() ?: cs35l43_stream_valid(t->end);
+	if (ret)
+		return ret;
+	t->end = *start + CS35L43_TRIAL_NS;
+	return cs35l43_reset_guard(gen, t->end);
+}
+
+/*
  * PUP to the confirmed AMP pair inside the start deadline, then LIVE.
  *
- * The transfers inside the deadline are those of the -32 start: two
- * pre-PUP samples, the PUP patches, post-PUP, GLOBAL with a sample per
- * side, the RUNNING/lock poll and the strict confirm, then the B bounded
- * AMP writes each followed by a sample. The only addition is the route
- * part of the first full live sample (cs35l43_guard_route, 11 reads per
- * side) between confirm and t0; the strict amp-both sample is its pair
- * part. Everything else checked inside the deadline costs no transfer.
+ * The left side's pre-PUP sample needs no deadline, as GLOBAL and AMP are
+ * off: it runs before the arm, under a bound of its own. Nothing lies
+ * between the two but the checks of cs35l43_daily_arm().
+ *
+ * Inside the deadline: the left PUP patch, the right side's pre-PUP sample
+ * and patch, post-PUP, GLOBAL with a sample per side, the RUNNING/lock poll
+ * and the strict confirm, then the two bounded AMP writes each followed by
+ * a sample. The route part of the first full live sample
+ * (cs35l43_guard_route, 11 reads per side) lies between confirm and the
+ * attempt; the strict amp-both sample is its pair part. Everything else
+ * checked inside the deadline costs no transfer.
  */
 static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 {
@@ -2555,11 +2589,11 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++)
 		t->running[i] = rango_amps[i]->protection->trace.active.state ==
 				CS35L43_AUDIO_STATE_RUNNING;
-	start = ktime_get_boottime_ns();
-	t->end = start + CS35L43_TRIAL_NS;
-	ret = cs35l43_stream_valid(t->end) ?:
-	      cs35l43_daily_step(gen != atomic64_read(&rango_generation) ? -ECANCELED :
-				 cs35l43_reset_guard(gen, t->end));
+	t->end = ktime_get_boottime_ns() + CS35L43_TRIAL_NS;
+	rango_daily.prearm = true;
+	ret = cs35l43_pair_sample(t, "pre-pup");
+	rango_daily.prearm = false;
+	ret = ret ?: cs35l43_daily_step(cs35l43_daily_arm(t, gen, &start));
 	if (ret)
 		return ret;
 	t->armed = true;
@@ -2568,7 +2602,7 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 
 	for (i = 0; i < 2; i++) {
 		a = rango_amps[i];
-		ret = cs35l43_pair_sample(t, "pre-pup") ?: cs35l43_daily_armed(t);
+		ret = (i ? cs35l43_pair_sample(t, "pre-pup") : 0) ?: cs35l43_daily_armed(t);
 		if (ret)
 			return ret;
 		a->protection->pup_pending = true;
