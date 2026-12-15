@@ -247,21 +247,22 @@ static const struct lga_gpu_opp *lga_gpu_find_by_rate(const struct lga_gpu_pf_st
 	return NULL;
 }
 
-static void lga_gpu_write_fabric_vote(struct lga_gpu_pf_state *pf, u8 level)
+static int lga_gpu_write_fabric_vote(struct lga_gpu_pf_state *pf, u8 level)
 {
 	const struct lga_gpu_fabric_vote *v, *idle;
 	u32 v0, v1, v2, val, trig;
 
-	if (!pf->fabric || !pf->nr_fabric_states ||
-	    level >= pf->nr_fabric_states)
-		return;
+	if (!pf->fabric || !pf->nr_fabric_states)
+		return 0;
+	if (level >= pf->nr_fabric_states)
+		return -ERANGE;
 
 	if (readl_poll_timeout(pf->fabric + LGA_GPU_FABRIC_TRIG_OFF,
 			       trig, trig == 0, 2, 10000)) {
 		dev_warn_ratelimited(pf->dev,
 				     "IRM fabric trigger busy (trig=%#x)\n",
 				     trig);
-		return;
+		return -EBUSY;
 	}
 
 	idle = &pf->fabric_votes[pf->nr_fabric_states - 1];
@@ -276,6 +277,7 @@ static void lga_gpu_write_fabric_vote(struct lga_gpu_pf_state *pf, u8 level)
 	      (v2 & 0xfU);
 	writel(val, pf->fabric + LGA_GPU_FABRIC_VOTE_OFF);
 	writel(0x1U, pf->fabric + LGA_GPU_FABRIC_TRIG_OFF);
+	return 0;
 }
 
 static int lga_gpu_set_rate_hw(struct lga_gpu_pf_state *pf, unsigned long rate)
@@ -291,8 +293,8 @@ static int lga_gpu_set_rate_hw(struct lga_gpu_pf_state *pf, unsigned long rate)
 
 	status = readl(pf->pfsm + LGA_GPU_PFSM_STATUS_OFF);
 	if ((status & LGA_GPU_PFSM_LEVEL_MASK) == opp->level) {
-		lga_gpu_write_fabric_vote(pf, opp->level);
 		pf->saved_rate = rate;
+		ret = lga_gpu_write_fabric_vote(pf, opp->level);
 		goto out_unlock;
 	}
 
@@ -325,8 +327,8 @@ static int lga_gpu_set_rate_hw(struct lga_gpu_pf_state *pf, unsigned long rate)
 		goto out_unlock;
 	}
 
-	lga_gpu_write_fabric_vote(pf, opp->level);
 	pf->saved_rate = rate;
+	ret = lga_gpu_write_fabric_vote(pf, opp->level);
 
 out_unlock:
 	mutex_unlock(&pf->lock);
@@ -478,12 +480,17 @@ static int lga_gpu_pf_state_runtime_suspend(struct device *dev)
 {
 	struct lga_gpu_pf_state *pf = dev_get_drvdata(dev);
 	const struct lga_gpu_opp *min_opp = lga_gpu_find_by_rate(pf, pf->min_rate);
+	int ret = 0;
 
 	if (min_opp) {
 		mutex_lock(&pf->lock);
-		lga_gpu_write_fabric_vote(pf, min_opp->level);
+		ret = lga_gpu_write_fabric_vote(pf, min_opp->level);
 		mutex_unlock(&pf->lock);
 	}
+	/* The domain goes down either way; a missed vote is only reported. */
+	if (ret)
+		dev_warn(dev, "suspend fabric vote for level %u failed (%d)\n",
+			 min_opp->level, ret);
 	return 0;
 }
 
@@ -491,26 +498,39 @@ static int lga_gpu_pf_state_runtime_resume(struct device *dev)
 {
 	struct lga_gpu_pf_state *pf = dev_get_drvdata(dev);
 	const struct lga_gpu_opp *opp;
+	unsigned long rate;
 	u8 cur_level;
+	int ret;
 
-	if (pf->saved_rate) {
-		int ret = lga_gpu_set_rate_hw(pf, pf->saved_rate);
-
-		if (ret)
-			dev_warn(dev, "failed to restore GPU rate %lu Hz (%d)\n",
-				 pf->saved_rate, ret);
-		return 0;
+	/*
+	 * First resume: adopt the level the firmware left only if it is an
+	 * enabled OPP; otherwise move to the lowest enabled rate, so that
+	 * saved_rate never names a level without a fabric vote.
+	 */
+	if (!pf->saved_rate) {
+		mutex_lock(&pf->lock);
+		cur_level = readl(pf->pfsm + LGA_GPU_PFSM_STATUS_OFF) &
+			    LGA_GPU_PFSM_LEVEL_MASK;
+		opp = lga_gpu_find_by_level(pf, cur_level);
+		if (opp && opp->enabled) {
+			pf->saved_rate = opp->freq_hz;
+			ret = lga_gpu_write_fabric_vote(pf, cur_level);
+			mutex_unlock(&pf->lock);
+			if (ret)
+				dev_err(dev, "fabric vote for level %u failed (%d)\n",
+					cur_level, ret);
+			return ret;
+		}
+		mutex_unlock(&pf->lock);
+		dev_info(dev, "firmware level %u is not an enabled OPP, moving to %lu Hz\n",
+			 cur_level, pf->min_rate);
 	}
 
-	mutex_lock(&pf->lock);
-	cur_level = readl(pf->pfsm + LGA_GPU_PFSM_STATUS_OFF) &
-		    LGA_GPU_PFSM_LEVEL_MASK;
-	opp = lga_gpu_find_by_level(pf, cur_level);
-	if (opp)
-		pf->saved_rate = opp->freq_hz;
-	lga_gpu_write_fabric_vote(pf, cur_level);
-	mutex_unlock(&pf->lock);
-	return 0;
+	rate = pf->saved_rate ? pf->saved_rate : pf->min_rate;
+	ret = lga_gpu_set_rate_hw(pf, rate);
+	if (ret)
+		dev_err(dev, "failed to set GPU rate %lu Hz (%d)\n", rate, ret);
+	return ret;
 }
 
 static const struct dev_pm_ops lga_gpu_pf_state_pm_ops = {
