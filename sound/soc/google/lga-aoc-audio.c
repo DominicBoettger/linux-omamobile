@@ -18,6 +18,8 @@
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/rtmutex.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/soc/google/lga-aoc.h>
 #include <linux/string.h>
@@ -70,6 +72,8 @@
 #define LGA_AOC_AUDIO_PUMP_POLL_MS	20
 /* The vendor playback position timer runs every 10 ms (hrtimer fallback) */
 #define LGA_AOC_PB_POLL_MS		10
+/* How often the amplifiers' reader looks at the EP ring's read counter. */
+#define LGA_AOC_EP1_SAMPLE_US		2500
 #define LGA_AOC_AUDIO_PUMP_CHUNK_MAX	4096U
 #define LGA_AOC_CAPTURE_FLUSH_LIMIT	64
 #define LGA_AOC_AUDIO_PCM_BUF_MAX	(128 * 1024)
@@ -344,6 +348,20 @@ struct lga_aoc_stream {
 	u64 published;
 	/* Playback on the speakers: this stream's number for the amplifiers */
 	u64 ep1_epoch;
+	/*
+	 * The amplifiers' own view of the AoC's reading, from prepare to the
+	 * amplifiers' stop. @ep1_lock holds a publication and its report
+	 * together, so that no reading is ever ahead of what was reported; an
+	 * rt_mutex, as the reader must not wait for a client without a CPU.
+	 */
+	struct rt_mutex ep1_lock;
+	struct task_struct *ep1_task;
+	wait_queue_head_t ep1_wq;
+	bool ep1_on;
+	int ep1_losses;		/* lga_aoc_losses at prepare */
+	u32 ep1_rd;		/* the read counter at the last look */
+	u64 ep1_read;		/* bytes read since prepare */
+	u64 ep1_looked;		/* BOOTTIME before the last look */
 	/*
 	 * AoC obligations: each is set before its command goes out and
 	 * cleared only by a confirmed reply, so that an unanswered command is
@@ -921,8 +939,11 @@ static int lga_aoc_amp_clock(struct lga_aoc_stream *st, bool running)
  * stamped before the access that saw it, and every loss of the transfer.
  */
 static atomic64_t lga_aoc_ep1_epochs = ATOMIC64_INIT(0);
+/* AoC instances lost. The counters of the next one say nothing of the last. */
+static atomic_t lga_aoc_losses = ATOMIC_INIT(0);
 
-static void lga_aoc_ep1_begin(struct lga_aoc_stream *st)
+/* @losses: from before the AoC was set up for this stream. */
+static void lga_aoc_ep1_begin(struct lga_aoc_stream *st, int losses)
 {
 	struct snd_pcm_runtime *runtime = st->substream->runtime;
 
@@ -930,6 +951,9 @@ static void lga_aoc_ep1_begin(struct lga_aoc_stream *st)
 	if (!st->audio->use_dpcm || st->bound_sink != LGA_AOC_SINK_SPEAKER)
 		return;
 	st->ep1_epoch = atomic64_inc_return(&lga_aoc_ep1_epochs);
+	st->ep1_losses = losses;
+	st->ep1_rd = st->rd_last;
+	st->ep1_read = 0;
 	cs35l43_ep1_begin(st->ep1_epoch, frames_to_bytes(runtime, runtime->rate));
 }
 
@@ -937,6 +961,73 @@ static void lga_aoc_ep1_fault(struct lga_aoc_stream *st, int err)
 {
 	if (st->ep1_epoch)
 		cs35l43_ep1_fault(st->ep1_epoch, err);
+}
+
+/* Before the first publication until the amplifiers are off. */
+static void lga_aoc_ep1_watch(struct lga_aoc_stream *st, bool on)
+{
+	rt_mutex_lock(&st->ep1_lock);
+	st->ep1_looked = ktime_get_boottime_ns();
+	st->ep1_on = on && st->ep1_epoch;
+	rt_mutex_unlock(&st->ep1_lock);
+	if (on)
+		wake_up(&st->ep1_wq);
+}
+
+/*
+ * One look at what the AoC has read. An advance happened at some time since
+ * the look before, and is reported with that earlier time: it never seems
+ * fresher than it is. The counter runs freely over 32 bits.
+ */
+static void lga_aoc_ep1_look(struct lga_aoc_stream *st)
+{
+	u64 before;
+	u32 rd, delta;
+	int ret;
+
+	rt_mutex_lock(&st->ep1_lock);
+	if (!st->ep1_on)
+		goto out;
+	before = ktime_get_boottime_ns();
+	ret = lga_aoc_ipc_ring_read_count(st->audio->aoc_dev, st->svc.index,
+					  LGA_AOC_DIR_DOWN, &rd);
+	if (!ret && atomic_read(&lga_aoc_losses) != st->ep1_losses)
+		ret = -ENODEV;
+	delta = ret ? 0 : rd - st->ep1_rd;
+	if (!ret && delta > st->published - st->ep1_read)
+		ret = -EPIPE;
+	if (ret) {
+		st->ep1_on = false;
+		cs35l43_ep1_fault(st->ep1_epoch, ret);
+	} else if (delta) {
+		st->ep1_rd = rd;
+		st->ep1_read += delta;
+		cs35l43_ep1_read(st->ep1_epoch, st->ep1_looked, st->ep1_read);
+	} else {
+		cs35l43_ep1_idle(st->ep1_epoch, before);
+	}
+	st->ep1_looked = before;
+out:
+	rt_mutex_unlock(&st->ep1_lock);
+}
+
+/*
+ * The AoC's reading for the amplifiers, apart from the PCM position: that
+ * needs the PCM lock, which a stop takes long before it reaches the
+ * amplifiers. Here only the ring's counter is read, with no PCM lock and no
+ * mailbox, ahead of every ordinary task.
+ */
+static int lga_aoc_ep1_reader(void *data)
+{
+	struct lga_aoc_stream *st = data;
+
+	while (!kthread_should_stop()) {
+		wait_event_interruptible(st->ep1_wq, kthread_should_stop() ||
+					 READ_ONCE(st->ep1_on));
+		lga_aoc_ep1_look(st);
+		usleep_range(LGA_AOC_EP1_SAMPLE_US, LGA_AOC_EP1_SAMPLE_US + 100);
+	}
+	return 0;
 }
 
 static void lga_aoc_stop_error(struct lga_aoc_stream *st, int err)
@@ -982,6 +1073,7 @@ static int lga_aoc_playback_stop(struct lga_aoc_stream *st)
 	ret = lga_aoc_amp_clock(st, false);
 	if (ret)
 		return ret;
+	lga_aoc_ep1_watch(st, false);
 
 	ret = lga_aoc_audio_cmd(st->audio, false, LGA_AOC_CMD_OUT_SOURCE,
 				&cmd, sizeof(cmd), NULL, 0);
@@ -1333,7 +1425,7 @@ err_mics:
  * observations would alias to no progress at all. Do not invent period
  * interrupts to reconstruct the missing positions.
  */
-static int lga_aoc_update_playback(struct lga_aoc_stream *st, u32 rd, u64 before)
+static int lga_aoc_update_playback(struct lga_aoc_stream *st, u32 rd)
 {
 	struct snd_pcm_substream *sub = st->substream;
 	struct snd_pcm_runtime *runtime = sub->runtime;
@@ -1362,8 +1454,6 @@ static int lga_aoc_update_playback(struct lga_aoc_stream *st, u32 rd, u64 before
 
 	st->consumed += delta;
 	st->rd_last = rd;
-	if (st->ep1_epoch)
-		cs35l43_ep1_read(st->ep1_epoch, before, st->consumed);
 	div_u64_rem(st->consumed, buffer, &pos);
 	atomic_set(&st->xfer_pos, pos);
 	periods = div_u64(st->consumed, snd_pcm_lib_period_bytes(sub));
@@ -1401,7 +1491,6 @@ static int lga_aoc_playback_pos(void *data)
 
 		while (!kthread_should_stop() && atomic_read(&st->running)) {
 			struct snd_pcm_substream *sub = st->substream;
-			u64 before;
 			u32 rd;
 			int ret;
 
@@ -1423,14 +1512,13 @@ static int lga_aoc_playback_pos(void *data)
 				break;
 			}
 
-			before = ktime_get_boottime_ns();
 			if (ret >= 0)
 				ret = lga_aoc_ipc_ring_read_count(audio->aoc_dev,
 								  st->svc.index,
 								  LGA_AOC_DIR_DOWN,
 								  &rd);
 			if (!ret)
-				ret = lga_aoc_update_playback(st, rd, before);
+				ret = lga_aoc_update_playback(st, rd);
 			if (ret < 0 && atomic_read(&st->running)) {
 				/* The amplifiers learn of it before the stop. */
 				lga_aoc_ep1_fault(st, ret);
@@ -1598,6 +1686,20 @@ static int lga_aoc_pcm_open(struct snd_soc_component *component,
 		return err;
 	}
 
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK && audio->use_dpcm) {
+		st->ep1_task = kthread_run(lga_aoc_ep1_reader, st, "lga-aoc-ep1");
+		if (IS_ERR(st->ep1_task)) {
+			int err = PTR_ERR(st->ep1_task);
+
+			st->ep1_task = NULL;
+			kthread_stop(st->pump_task);
+			st->pump_task = NULL;
+			st->substream = NULL;
+			return err;
+		}
+		sched_set_fifo_low(st->ep1_task);
+	}
+
 	return 0;
 }
 
@@ -1620,6 +1722,12 @@ static int lga_aoc_pcm_close(struct snd_soc_component *component,
 		ret = lga_aoc_playback_teardown(st);
 	else
 		ret = lga_aoc_capture_teardown(st);
+
+	/* After the amplifiers' stop, which the reader still proves. */
+	if (st->ep1_task) {
+		kthread_stop(st->ep1_task);
+		st->ep1_task = NULL;
+	}
 
 	guard(mutex)(&audio->sleep_lock);
 	st->substream = NULL;
@@ -1664,6 +1772,7 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 	st->period_accum = 0;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		int losses = atomic_read(&lga_aoc_losses);
 		int ret = lga_aoc_playback_teardown(st);
 
 		if (ret)
@@ -1698,7 +1807,7 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 		st->published = 0;
 		st->period_seen = 0;
 		/* Before the first publication: the prefill counts for this stream. */
-		lga_aoc_ep1_begin(st);
+		lga_aoc_ep1_begin(st, losses);
 		return 0;
 	}
 
@@ -1734,14 +1843,22 @@ static int lga_aoc_publish(struct lga_aoc_stream *st, size_t pos, size_t bytes)
 	if (!READ_ONCE(audio->pb_unmuted))
 		memset(frames, 0, bytes);
 
+	rt_mutex_lock(&st->ep1_lock);
+	/* Too late for this stream: ALSA makes it an underrun, and no fault. */
+	if (st->ep1_epoch && cs35l43_ep1_ended(st->ep1_epoch)) {
+		rt_mutex_unlock(&st->ep1_lock);
+		return -EPIPE;
+	}
 	before = ktime_get_boottime_ns();
 	written = lga_aoc_ipc_write(audio->aoc_dev, st->svc.index, frames, bytes);
 	if (written == bytes) {
 		st->published += bytes;
 		if (st->ep1_epoch)
 			cs35l43_ep1_write(st->ep1_epoch, before, st->published);
-		return 0;
 	}
+	rt_mutex_unlock(&st->ep1_lock);
+	if (written == bytes)
+		return 0;
 
 	lga_aoc_ep1_fault(st, -EPIPE);
 	dev_err_ratelimited(audio->dev, "EP ring write of %zu bytes failed: %zd\n",
@@ -1799,6 +1916,7 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 			 * after the source has acknowledged START.
 			 */
 			st->prefill_sent = true;
+			lga_aoc_ep1_watch(st, true);
 			ret = lga_aoc_publish(st, 0, frames_to_bytes(runtime, queued));
 			if (!ret)
 				ret = lga_aoc_amp_clock(st, true);
@@ -1847,10 +1965,7 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 		 * mutex which snd_pcm_period_elapsed() also acquires.
 		 */
 		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-			/*
-			 * The PCM lock already excludes fresh EP1 observations.
-			 * Publish the request before the pump flag or any wait.
-			 */
+			/* Publish the request before the pump flag or any wait. */
 			if (st->ep1_epoch)
 				cs35l43_ep1_stopping(st->ep1_epoch);
 			atomic_set(&st->running, 0);
@@ -2521,6 +2636,8 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 	audio->pb.bound_sink = LGA_AOC_SINK_NONE;
 	init_waitqueue_head(&audio->pb.pump_wq);
 	init_waitqueue_head(&audio->pb.idle_wq);
+	init_waitqueue_head(&audio->pb.ep1_wq);
+	rt_mutex_init(&audio->pb.ep1_lock);
 
 	audio->cap.audio = audio;
 	audio->cap.bound_sink = LGA_AOC_SINK_NONE;
@@ -2719,10 +2836,12 @@ static void lga_aoc_audio_detach_fn(struct work_struct *work)
 static int lga_aoc_audio_notify(struct notifier_block *nb,
 				unsigned long event, void *data)
 {
-	if (event == LGA_AOC_EVENT_ONLINE)
+	if (event == LGA_AOC_EVENT_ONLINE) {
 		schedule_work(&lga_aoc_audio_attach_work);
-	else if (event == LGA_AOC_EVENT_OFFLINE)
+	} else if (event == LGA_AOC_EVENT_OFFLINE) {
+		atomic_inc(&lga_aoc_losses);
 		schedule_work(&lga_aoc_audio_detach_work);
+	}
 
 	return NOTIFY_DONE;
 }
