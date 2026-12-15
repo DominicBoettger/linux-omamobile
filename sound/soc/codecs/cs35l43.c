@@ -3005,7 +3005,7 @@ static int cs35l43_daily_power(struct cs35l43_trial *t, u64 gen)
 }
 
 /*
- * The two PLAYs are separate transactions. A stop may get between them.
+ * Only a warm pair can take a controlled stop between the two PLAYs.
  * Read both histories before the first write, including the untouched
  * peer. Keep each side's own pre-PLAY checks immediately before its write.
  */
@@ -3175,6 +3175,32 @@ static int cs35l43_start_refused(int ret)
 }
 
 /*
+ * A cold L-only stop would leave L with a verified delta and R pristine.
+ * Serialize the cold pair against halt while GLOBAL and AMP are still off.
+ * The card keeps the source bound until clock stop returns. That alone
+ * does not prove progress: check EP1 and the stream again before R.
+ * Never complete a failed command or repair a partial pair by retrying.
+ */
+static int cs35l43_play_cold(void)
+{
+	struct cs35l43_private *l = rango_amps[0], *r = rango_amps[1];
+	int ret;
+
+	lockdep_assert_held(&rango_lock);
+	lockdep_assert_held(&rango_daily.gate);
+	ret = prot_command(l, true);
+	if (ret)
+		return ret;
+	rango_daily.played = BIT(0);
+	ret = cs35l43_daily_levels(l, false) ?: cs35l43_daily_levels(r, false) ?:
+	      cs35l43_stream_valid(U64_MAX) ?: cs35l43_ep1_check() ?:
+	      prot_command(r, true);
+	if (!ret)
+		rango_daily.played |= BIT(1);
+	return ret;
+}
+
+/*
  * Both sides requested, both clock points reached, nothing playing. Never
  * hold the controls or DAPM locks for a stream of unbounded length: the
  * level puts refuse from here until the verified stop, and the guard
@@ -3212,6 +3238,10 @@ static int cs35l43_daily_start(struct cs35l43_private *amp)
 			ret = cs35l43_ep1_steady(l, true);
 			if (ret)
 				return cs35l43_start_refused(ret);
+			if (!rango_daily.was_warm) {
+				ret = cs35l43_daily_step(cs35l43_play_cold());
+				break;
+			}
 		}
 		ret = ret ?: cs35l43_daily_step(prot_command(rango_amps[i], true));
 		if (!ret)
