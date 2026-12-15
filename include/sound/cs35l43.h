@@ -128,11 +128,11 @@ struct cs35l43_private {
 	bool write_seq_initialized;
 	unsigned int max_spi_freq;
 	/*
-	 * The clock point of a stream: an absolute BOOTTIME timer at
-	 * clock_due queues clock_work (the timer itself touches no bus).
-	 * clock_pending (rango_lock) is set from the start until the work
-	 * runs or the stream stops; clock_stopping keeps a start out while a
-	 * stop cancels the timer and the work.
+	 * The clock point of a stream: clock_timer queues clock_work (the
+	 * timer itself touches no bus) until that finds the AoC reading EP1
+	 * steadily or gives up. clock_pending (rango_lock) is set from the
+	 * start until then or until the stream stops; clock_stopping keeps a
+	 * start out while a stop cancels the timer and the work.
 	 */
 	struct hrtimer clock_timer;
 	struct work_struct clock_work;
@@ -140,8 +140,10 @@ struct cs35l43_private {
 	bool clock_stopping;
 	bool amp_requested;
 	bool clock_ready;
-	/* BOOTTIME when the clock work of this stream is due. */
-	u64 clock_due;
+	bool clock_again;	/* clock_last was moved for a refused start */
+	/* BOOTTIME of this stream's clock edge, last look and clock point. */
+	u64 clock_edge, clock_last, clock_steady;
+	u64 clock_epoch;	/* the card's stream at that edge */
 	bool amp_powered;
 	struct cs35l43_protection *protection;
 	struct mutex hb_lock;

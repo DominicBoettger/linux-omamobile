@@ -924,11 +924,13 @@ static atomic64_t lga_aoc_ep1_epochs = ATOMIC64_INIT(0);
 
 static void lga_aoc_ep1_begin(struct lga_aoc_stream *st)
 {
+	struct snd_pcm_runtime *runtime = st->substream->runtime;
+
 	st->ep1_epoch = 0;
 	if (!st->audio->use_dpcm || st->bound_sink != LGA_AOC_SINK_SPEAKER)
 		return;
 	st->ep1_epoch = atomic64_inc_return(&lga_aoc_ep1_epochs);
-	cs35l43_ep1_begin(st->ep1_epoch);
+	cs35l43_ep1_begin(st->ep1_epoch, frames_to_bytes(runtime, runtime->rate));
 }
 
 static void lga_aoc_ep1_fault(struct lga_aoc_stream *st, int err)

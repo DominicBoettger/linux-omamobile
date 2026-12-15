@@ -135,6 +135,10 @@ static struct {
 	raw_spinlock_t lock;
 	u64 epoch, bound;
 	u64 read, read_at, written, written_at;
+	u64 first_at, run_at;	/* the first advance of @read; of its current run */
+	u64 run_from;		/* @read after the first advance of that run */
+	u64 second;		/* the bytes of a second of the stream */
+	unsigned int run;	/* advances of @read without a gap */
 	int error;
 } rango_ep1;
 
@@ -2061,6 +2065,17 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 /* The AoC reads a period every 10 ms; clients write in quanta up to ~21 ms. */
 #define CS35L43_EP1_READ_NS	(20 * NSEC_PER_MSEC)
 #define CS35L43_EP1_WRITE_NS	(100 * NSEC_PER_MSEC)
+/*
+ * A start needs this many advances of the AoC's reading in a row, over real
+ * time, and that much of the stream after the first. It shows that the AoC
+ * consumes the stream, not that the amplifier has its clock: nothing does
+ * before GLOBAL, and the PLL lock and CLOCK_OK after it are that proof.
+ */
+#define CS35L43_EP1_RUN		3
+#define CS35L43_EP1_RUN_NS	(15 * NSEC_PER_MSEC)
+/* How often that is looked at from the clock edge on, and for how long. */
+#define CS35L43_CLOCK_LOOK_NS	(5 * NSEC_PER_MSEC)
+#define CS35L43_CLOCK_LAST_NS	(1000 * NSEC_PER_MSEC)
 /* The B bounds from t0: the right write and the confirmed pair. */
 #define CS35L43_AMP_RIGHT_NS	4500000ULL
 #define CS35L43_AMP_BOTH_NS	8500000ULL
@@ -2068,11 +2083,12 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 /**
  * cs35l43_ep1_begin() - a new card playback stream on the speaker path
  * @epoch: the card's stream number, nonzero and increasing
+ * @second: the bytes of a second of the stream, as its ring holds it
  *
  * Called by the card at prepare, before the stream's first publication.
  * The totals start at zero and count as stale until they advance.
  */
-void cs35l43_ep1_begin(u64 epoch)
+void cs35l43_ep1_begin(u64 epoch, u64 second)
 {
 	unsigned long flags;
 
@@ -2083,7 +2099,12 @@ void cs35l43_ep1_begin(u64 epoch)
 		rango_ep1.written = 0;
 		rango_ep1.read_at = 0;
 		rango_ep1.written_at = 0;
-		rango_ep1.error = 0;
+		rango_ep1.first_at = 0;
+		rango_ep1.run_at = 0;
+		rango_ep1.run_from = 0;
+		rango_ep1.run = 0;
+		rango_ep1.second = second;
+		rango_ep1.error = second ? 0 : -EINVAL;
 	} else {
 		rango_ep1.error = -EPROTO;
 	}
@@ -2099,6 +2120,19 @@ static bool cs35l43_ep1_error(int err)
 	return rango_ep1.bound && rango_ep1.bound == rango_ep1.epoch;
 }
 
+/* Under rango_ep1.lock: the AoC has read on; a gap begins a new run. */
+static void cs35l43_ep1_run(u64 before, u64 total)
+{
+	if (!rango_ep1.first_at)
+		rango_ep1.first_at = before;
+	if (!rango_ep1.run || before - rango_ep1.read_at >= CS35L43_EP1_READ_NS) {
+		rango_ep1.run_at = before;
+		rango_ep1.run_from = total;
+		rango_ep1.run = 0;
+	}
+	rango_ep1.run++;
+}
+
 static void cs35l43_ep1_advance(u64 epoch, u64 before, u64 total, u64 *seen, u64 *at)
 {
 	unsigned long flags;
@@ -2110,6 +2144,8 @@ static void cs35l43_ep1_advance(u64 epoch, u64 before, u64 total, u64 *seen, u64
 		if (!before || before < *at || total < *seen) {
 			trip = cs35l43_ep1_error(-EPROTO);
 		} else if (total > *seen) {
+			if (seen == &rango_ep1.read)
+				cs35l43_ep1_run(before, total);
 			*seen = total;
 			*at = before;
 		}
@@ -2165,19 +2201,6 @@ void cs35l43_ep1_fault(u64 epoch, int err)
 }
 EXPORT_SYMBOL_GPL(cs35l43_ep1_fault);
 
-/* Bind the guard to the card's current stream; it must not carry an error. */
-static int cs35l43_ep1_bind(void)
-{
-	unsigned long flags;
-	int ret;
-
-	raw_spin_lock_irqsave(&rango_ep1.lock, flags);
-	ret = !rango_ep1.epoch ? -ENODATA : rango_ep1.error;
-	rango_ep1.bound = ret ? 0 : rango_ep1.epoch;
-	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
-	return ret;
-}
-
 static void cs35l43_ep1_unbind(void)
 {
 	unsigned long flags;
@@ -2215,6 +2238,45 @@ static int cs35l43_ep1_check(void)
 		ret = -ENODATA;
 	else
 		ret = 0;
+	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
+	return ret;
+}
+
+/*
+ * The reading of the stream @amp got its clock edge with is steady and fresh,
+ * all of it after that edge: 0, -EAGAIN as long as it may still become so,
+ * else the error. Before a start no answer trips anything; with @bind the
+ * guard is bound to just the stream that was found steady.
+ */
+static int cs35l43_ep1_steady(const struct cs35l43_private *amp, bool bind)
+{
+	unsigned long flags;
+	u64 now;
+	int ret;
+
+	raw_spin_lock_irqsave(&rango_ep1.lock, flags);
+	now = ktime_get_boottime_ns();
+	if (!amp->clock_epoch)
+		ret = -ENODATA;
+	else if (amp->clock_epoch != rango_ep1.epoch)
+		ret = -ESTALE;
+	else if (rango_ep1.error)
+		ret = rango_ep1.error;
+	else if (rango_ep1.read > rango_ep1.written)
+		ret = -EPIPE;
+	else if (rango_ep1.read_at > now || rango_ep1.written_at > now)
+		ret = -EPROTO;
+	else if (rango_ep1.run < CS35L43_EP1_RUN || rango_ep1.run_at < amp->clock_edge ||
+		 rango_ep1.read_at - rango_ep1.run_at < CS35L43_EP1_RUN_NS ||
+		 rango_ep1.read - rango_ep1.run_from <
+		 div_u64(rango_ep1.second * CS35L43_EP1_RUN_NS, NSEC_PER_SEC) ||
+		 now - rango_ep1.read_at >= CS35L43_EP1_READ_NS ||
+		 now - rango_ep1.written_at >= CS35L43_EP1_WRITE_NS)
+		ret = -EAGAIN;
+	else
+		ret = 0;
+	if (!ret && bind)
+		rango_ep1.bound = rango_ep1.epoch;
 	raw_spin_unlock_irqrestore(&rango_ep1.lock, flags);
 	return ret;
 }
@@ -2338,19 +2400,27 @@ static int cs35l43_daily_finish(int ret)
  */
 static struct {
 	struct cs35l43_trial t;
-	u64 since, gen;
+	u64 since, gen, first, edge[2], steady[2];
 	int rc;
 	bool rx, pending;
 } rango_report;
 
 static void cs35l43_report_save(struct cs35l43_trial *t, u64 since, int rc)
 {
+	int i;
+
 	lockdep_assert_held(&rango_lock);
 	rango_report.t = *t;
 	rango_report.since = since;
 	rango_report.gen = rango_daily.gen;
 	rango_report.rc = rc;
 	rango_report.rx = rango_daily.rx;
+	scoped_guard(raw_spinlock_irqsave, &rango_ep1.lock)
+		rango_report.first = rango_ep1.first_at;
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		rango_report.edge[i] = rango_amps[i]->clock_edge;
+		rango_report.steady[i] = rango_amps[i]->clock_steady;
+	}
 	rango_report.pending = true;
 }
 
@@ -2395,6 +2465,10 @@ static void cs35l43_report_flush(struct cs35l43_private *amp, const struct cs35l
 	if (!rango_report.pending)
 		return;
 	rango_report.pending = false;
+	/* Of both sides: the clock edge and the steady reading after it. */
+	dev_info(amp->dev, "clock generation=%llu edge=%llu,%llu first=%llu steady=%llu,%llu\n",
+		 rango_report.gen, rango_report.edge[0], rango_report.edge[1], rango_report.first,
+		 rango_report.steady[0], rango_report.steady[1]);
 	cs35l43_report_marks(amp->dev, t);
 	if (stop)
 		cs35l43_report_marks(amp->dev, stop);
@@ -2941,6 +3015,44 @@ static int cs35l43_start_failed(struct cs35l43_private *amp, struct cs35l43_tria
 	return ret;
 }
 
+/* Look at the reading again a little later; clock_work does it. */
+static void cs35l43_clock_look(struct cs35l43_private *amp, u64 now)
+{
+	lockdep_assert_held(&rango_lock);
+	amp->clock_pending = true;
+	hrtimer_start(&amp->clock_timer, ns_to_ktime(now + CS35L43_CLOCK_LOOK_NS),
+		      HRTIMER_MODE_ABS);
+}
+
+/*
+ * Refused for want of a steady reading, before the first command to a DSP and
+ * before the arm: nothing has changed at the pair, so no fault and no latch.
+ * The left amp, which every start needs, loses its clock point. If the reading
+ * may still become steady it can get a new one, until a limit that is set once
+ * per stream, as the request may come long after the clock edge. Else this
+ * stream stays silent.
+ */
+static int cs35l43_start_refused(int ret)
+{
+	struct cs35l43_private *l = rango_amps[0];
+	u64 now = ktime_get_boottime_ns();
+
+	lockdep_assert_held(&rango_lock);
+	rango_daily.starting = false;
+	rango_daily.rx = false;
+	scoped_guard(mutex, &rango_daily.setup)
+		rango_daily.active = false;
+	l->clock_ready = false;
+	if (ret != -EAGAIN)
+		return ret;
+	dev_info(l->dev, "EP1 reading not steady before the start, looking again\n");
+	if (!l->clock_again)
+		l->clock_last = now + CS35L43_CLOCK_LAST_NS;
+	l->clock_again = true;
+	cs35l43_clock_look(l, now);
+	return 0;
+}
+
 /*
  * Both sides requested, both clock points reached, nothing playing. Never
  * hold the controls or DAPM locks for a stream of unbounded length: the
@@ -2953,7 +3065,7 @@ static int cs35l43_daily_start(struct cs35l43_private *amp)
 	u64 since = ktime_get_boottime_ns();
 	struct cs35l43_trial *t = cs35l43_trial_init(&rango_trials.start);
 	u64 gen = atomic64_read(&rango_generation);
-	int i, ret;
+	int i, ret = 0;
 
 	lockdep_assert_held(&rango_lock);
 	scoped_guard(mutex, &rango_daily.setup) {
@@ -2965,14 +3077,20 @@ static int cs35l43_daily_start(struct cs35l43_private *amp)
 	rango_daily.ticks = 0;
 	atomic_set(&rango_daily.missed, 0);
 	rango_daily.starting = true;
-	ret = cs35l43_ep1_bind() ?: cs35l43_ep1_check();
 	for (i = 0; !ret && i < ARRAY_SIZE(rango_amps); i++)
 		ret = cs35l43_daily_levels(rango_amps[i], false) ?:
 		      cs35l43_tdm_check(rango_amps[i], i);
-	for (i = 0; !ret && i < ARRAY_SIZE(rango_amps); i++)
+	for (i = 0; !ret && i < ARRAY_SIZE(rango_amps); i++) {
 		ret = cs35l43_daily_levels(l, false) ?: cs35l43_daily_levels(r, false) ?:
-		      cs35l43_stream_valid(U64_MAX) ?:
-		      cs35l43_daily_step(prot_command(rango_amps[i], true));
+		      cs35l43_stream_valid(U64_MAX);
+		/* Now, not at the clock point: the checks since took their time. */
+		if (!ret && !i) {
+			ret = cs35l43_ep1_steady(l, true);
+			if (ret)
+				return cs35l43_start_refused(ret);
+		}
+		ret = ret ?: cs35l43_daily_step(prot_command(rango_amps[i], true));
+	}
 	if (!ret)
 		ret = cs35l43_daily_power(t, gen);
 	cs35l43_report_save(t, since, ret);
@@ -3096,10 +3214,14 @@ static int cs35l43_receiver_start(struct cs35l43_private *amp)
 	rango_daily.ticks = 0;
 	atomic_set(&rango_daily.missed, 0);
 	rango_daily.starting = true;
-	ret = cs35l43_ep1_bind() ?: cs35l43_ep1_check() ?:
-	      cs35l43_receiver_levels(l, false) ?: cs35l43_tdm_check(l, 0) ?:
-	      cs35l43_stream_valid(U64_MAX) ?:
-	      cs35l43_receiver_power(t, gen);
+	ret = cs35l43_receiver_levels(l, false) ?: cs35l43_tdm_check(l, 0) ?:
+	      cs35l43_stream_valid(U64_MAX);
+	if (!ret) {
+		ret = cs35l43_ep1_steady(l, true);
+		if (ret)
+			return cs35l43_start_refused(ret);
+		ret = cs35l43_receiver_power(t, gen);
+	}
 	cs35l43_report_save(t, since, ret);
 	if (!ret) {
 		dev_info(amp->dev, "earpiece stream on generation=%llu\n", gen);
@@ -3308,10 +3430,10 @@ static bool cs35l43_member(struct cs35l43_private *amp)
 }
 
 /*
- * The clock point is absolute: a BOOTTIME hrtimer at clock_due. A delayed
- * work would land in the timer wheel's coarse buckets (K2.2, HZ=250:
- * 750 ticks round up to the next 64-tick step, up to 256 ms late). The
- * timer only queues the work; the work takes rango_lock and the bus.
+ * The clock point is reached once the AoC reads EP1 steadily. It is looked at
+ * from a timer, not waited for in a thread: a stop runs on the start thread
+ * and must not queue up behind a wait, and it cancels the timer at once. The
+ * timer only queues the work, which takes rango_lock.
  */
 static enum hrtimer_restart cs35l43_clock_fire(struct hrtimer *timer)
 {
@@ -3326,6 +3448,8 @@ static void cs35l43_clock_work(struct work_struct *work)
 {
 	struct cs35l43_private *cs35l43 = container_of(work, struct cs35l43_private,
 						      clock_work);
+	bool halted;
+	u64 now;
 	int ret;
 
 	guard(mutex)(&rango_lock);
@@ -3334,13 +3458,39 @@ static void cs35l43_clock_work(struct work_struct *work)
 	/* A stop, a leave or the protection teardown invalidated this clock point. */
 	if (!cs35l43->clock_pending || cs35l43->clock_stopping || !cs35l43_member(cs35l43))
 		return;
-	cs35l43->clock_pending = false;
-	if (cs35l43->protection->epoch != atomic64_read(&rango_generation) ||
-	    ktime_get_boottime_ns() < cs35l43->clock_due) {
+	/*
+	 * The card stops one side after the other, and the first one's stop ends
+	 * the generation for both: nothing starts after a halt, and the other
+	 * side's clock point is no fault.
+	 */
+	scoped_guard(mutex, &rango_daily.gate)
+		halted = rango_daily.halted;
+	if (halted) {
+		cs35l43->clock_pending = false;
+		return;
+	}
+	now = ktime_get_boottime_ns();
+	if (cs35l43->protection->epoch != atomic64_read(&rango_generation)) {
+		cs35l43->clock_pending = false;
 		cs35l43->clock_ready = false;
 		cs35l43_pair_off(cs35l43, -ECANCELED);
 		return;
 	}
+	ret = cs35l43_ep1_steady(cs35l43, false);
+	if (now >= cs35l43->clock_last) {
+		ret = ret ?: -ETIMEDOUT;
+	} else if (ret == -EAGAIN) {
+		cs35l43_clock_look(cs35l43, now);
+		return;
+	}
+	cs35l43->clock_pending = false;
+	if (ret) {
+		/* Nothing was sent to the pair: this stream stays silent, no more. */
+		dev_err(cs35l43->dev, "EP1 reading not steady after the clock edge: %d, not started\n",
+			ret);
+		return;
+	}
+	cs35l43->clock_steady = now;
 	cs35l43->clock_ready = true;
 	ret = cs35l43_amp_sync(cs35l43, false);
 	if (ret)
@@ -3358,10 +3508,13 @@ static void cs35l43_clock_stop_work(struct kthread_work *work)
 	 */
 	if (!READ_ONCE(rango_daily.active))
 		cs35l43_cutoff_fire("clock stop");
-	/* Only now: a guard sample checks the generation. */
-	atomic64_inc(&rango_generation);
-	/* Invalidate first: no clock point until both cancels returned. */
+	/*
+	 * The generation only now, as a guard sample checks it, and under the
+	 * lock: the other side's clock work sees it together with the halt.
+	 * Invalidate first: no clock point until both cancels returned.
+	 */
 	scoped_guard(mutex, &rango_lock) {
+		atomic64_inc(&rango_generation);
 		amp->clock_stopping = true;
 		amp->clock_pending = false;
 	}
@@ -3410,12 +3563,16 @@ int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running)
 			WRITE_ONCE(rango_daily.halted, false);
 	}
 	cs35l43->protection->epoch = atomic64_read(&rango_generation);
-	cs35l43->clock_due = ktime_get_boottime_ns() + 3000 * NSEC_PER_MSEC;
-	/* Retain the media delay. No PLL lock claim with GLOBAL clear. */
-	cs35l43->clock_pending = true;
+	cs35l43->clock_edge = ktime_get_boottime_ns();
+	cs35l43->clock_last = cs35l43->clock_edge + CS35L43_CLOCK_LAST_NS;
+	cs35l43->clock_again = false;
+	cs35l43->clock_steady = 0;
+	scoped_guard(raw_spinlock_irqsave, &rango_ep1.lock)
+		cs35l43->clock_epoch = rango_ep1.epoch;
 	/* Cover the interval before clock_work acquires rango_lock. */
 	cs35l43->protection->tdm_running = true;
-	hrtimer_start(&cs35l43->clock_timer, ns_to_ktime(cs35l43->clock_due), HRTIMER_MODE_ABS);
+	/* No PLL lock claim with GLOBAL clear. */
+	cs35l43_clock_look(cs35l43, cs35l43->clock_edge);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(cs35l43_set_tdm_clock);
