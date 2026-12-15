@@ -3900,6 +3900,14 @@ static int cs35l43_earpiece_put(struct snd_kcontrol *kcontrol,
 
 	if (on < 0 || on > 1)
 		return -EINVAL;
+	/*
+	 * The earpiece start is not proven on the hardware: its first one
+	 * failed the digital check, and that error sticks to both amps until
+	 * the next boot. Refuse the mode here, before any state, DSP or amp
+	 * access. Without it ASPRX1 stays refused as the source.
+	 */
+	if (on)
+		return -EOPNOTSUPP;
 	guard(mutex)(&rango_lock);
 	if (prot_sleeping())
 		return -EBUSY;
