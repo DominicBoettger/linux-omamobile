@@ -1636,7 +1636,7 @@ struct cs35l43_trial {
 	bool before_play;	/* Warm: verify the paused pair through GLOBAL. */
 	struct cs35l43_pause_sample pause[4][2];
 	unsigned int pause_n;
-	u64 pause_start;
+	u64 pause_start, sent[2];
 	struct cs35l43_observation samples[10][2];
 	bool locked[2], running[2];
 	/* An earpiece start: CLOCK_OK rose after GLOBAL in this trial. */
@@ -1970,6 +1970,8 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 	u64 end, wake, begin;
 	int i, j, ret;
 
+	if (played != 3 && played != BIT(0) && played)
+		return -EPROTO;
 	for (i = 0; i < 2; i++) {
 		p = rango_amps[i]->protection;
 		if (p->pause_attempted || p->error || p->off_error ||
@@ -1997,18 +1999,18 @@ static int cs35l43_trial_pause(struct cs35l43_trial *t)
 				   CS35L43_MBOX_CMD_AUDIO_PAUSE);
 		if (ret)
 			return ret;
+		t->sent[i] = ktime_get_boottime_ns();
 	}
-
-	t->pause_start = ktime_get_boottime_ns();
+	t->pause_start = played ? t->sent[played == 3 ? 1 : 0] : ktime_get_boottime_ns();
 	end = t->pause_start + 5 * NSEC_PER_MSEC;
 	for (j = 0; j < ARRAY_SIZE(t->pause); j++) {
 		t->pause_n = j + 1;
 		ret = cs35l43_pause_valid(t, end);
 		if (ret)
 			return ret;
-		if (!j)
+		if (!j && played)
 			usleep_range(2000, 2200);
-		else
+		else if (j)
 			usleep_range(400, 500);
 		wake = ktime_get_boottime_ns();
 		for (i = 0; i < 2; i++)
@@ -2397,17 +2399,39 @@ static int cs35l43_receiver_levels(struct cs35l43_private *l, bool enabled)
  * source and the ASP input, and the PLL unlock latch. The IRQ clears the
  * latches it handled; it sets rango_irq_error too.
  */
-static int cs35l43_guard_route(struct cs35l43_private *a, u32 source)
+static int cs35l43_guard_inputs(struct cs35l43_private *a)
 {
 	static const u32 inputs[] = { 8, 8, 0x29, 0x19, 0x18, 0x28 };
+	__be32 raw[ARRAY_SIZE(inputs)];
 	int i, ret;
+
+	if (rango_daily.starting && rango_daily.was_warm && !rango_daily.rx) {
+		ret = regmap_raw_read(a->protection->dsp.regmap, CS35L43_DSP1RX1_INPUT,
+				      raw, sizeof(raw));
+		if (ret)
+			return ret;
+		for (i = 0; i < ARRAY_SIZE(inputs); i++)
+			if ((be32_to_cpu(raw[i]) & CS35L43_INPUT_MASK) != inputs[i])
+				return -EIO;
+		return 0;
+	}
+	for (i = 0; i < ARRAY_SIZE(inputs); i++) {
+		ret = prot_expect(a->regmap, CS35L43_DSP1RX1_INPUT + 4 * i,
+				  CS35L43_INPUT_MASK, inputs[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int cs35l43_guard_route(struct cs35l43_private *a, u32 source)
+{
+	int ret;
 
 	ret = prot_expect(a->regmap, CS35L43_AMP_GAIN, CS35L43_AMP_GAIN_PCM_MASK,
 			  1 << CS35L43_AMP_GAIN_PCM_SHIFT) ?:
-	      prot_expect(a->regmap, CS35L43_AMP_CTRL, CS35L43_AMP_VOL_PCM_MASK, 0);
-	for (i = 0; !ret && i < ARRAY_SIZE(inputs); i++)
-		ret = prot_expect(a->regmap, CS35L43_DSP1RX1_INPUT + 4 * i,
-				  CS35L43_INPUT_MASK, inputs[i]);
+	      prot_expect(a->regmap, CS35L43_AMP_CTRL, CS35L43_AMP_VOL_PCM_MASK, 0) ?:
+	      cs35l43_guard_inputs(a);
 	return ret ?:
 	       prot_expect(a->regmap, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_MASK, source) ?:
 	       prot_expect(a->regmap, CS35L43_ASP_ENABLES1, CS35L43_ASP_RX1_EN_MASK,
@@ -2601,8 +2625,13 @@ static void cs35l43_report_flush(struct cs35l43_private *amp, const struct cs35l
 		}
 		/* PAUSE: the paired stop's poll, or a single side's. */
 		if (stop && stop->pause_n) {
-			dev_info(amp->dev, "command PAUSE side=%s generation=%llu paired=1 sent=%llu reads=%u\n",
-				 side[j], rango_report.gen, stop->pause_start, stop->pause_n);
+			if (!stop->sent[1])
+				dev_info(amp->dev, "command PAUSE side=%s generation=%llu paired=1 sent=%llu poll=%llu reads=%u\n",
+					 side[j], rango_report.gen, stop->sent[j],
+					 stop->pause_start, stop->pause_n);
+			else
+				dev_info(amp->dev, "command PAUSE side=%s generation=%llu paired=1 sent=%llu reads=%u\n",
+					 side[j], rango_report.gen, stop->pause_start, stop->pause_n);
 			for (i = 0; i < stop->pause_n; i++) {
 				const struct cs35l43_pause_sample *s = &stop->pause[i][j];
 

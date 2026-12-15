@@ -1221,6 +1221,30 @@ static int prot_command(struct cs35l43_private *amp, bool play)
 	return ret;
 }
 
+/*
+ * The three IRQ words are consecutive, big endian and W1C. Reading the
+ * middle word does not acknowledge it or replace the separate PLL check.
+ * IRQ handling can race this transfer: trial_valid also checks the latch.
+ */
+static int prot_eint(struct cs35l43_private *amp, u64 end)
+{
+	__be32 raw[3];
+	int ret;
+
+	if (!end || !rango_daily.starting || !rango_daily.was_warm || rango_daily.rx)
+		return prot_expect(amp->regmap, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ?:
+		       (end ? cs35l43_trial_valid(end) : 0) ?:
+		       prot_expect(amp->regmap, CS35L43_IRQ1_EINT_3, 0x400c1, 0);
+
+	ret = regmap_raw_read(amp->protection->dsp.regmap, CS35L43_IRQ1_EINT_1,
+			      raw, sizeof(raw));
+	if (ret)
+		return ret;
+	if ((be32_to_cpu(raw[0]) & GENMASK(29, 18)) || (be32_to_cpu(raw[2]) & 0x400c1))
+		return -EIO;
+	return 0;
+}
+
 /* GLOBAL is allowed only inside the paired daily start. */
 static int prot_blocks(struct cs35l43_private *amp, bool enabled, u64 end)
 {
@@ -1228,9 +1252,7 @@ static int prot_blocks(struct cs35l43_private *amp, bool enabled, u64 end)
 	       (end ? cs35l43_trial_valid(end) : 0) ?:
 	       prot_expect(amp->regmap, CS35L43_REFCLK_INPUT, U32_MAX, CS35L43_TDM0_REF) ?:
 	       (end ? cs35l43_trial_valid(end) : 0) ?:
-	       prot_expect(amp->regmap, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ?:
-	       (end ? cs35l43_trial_valid(end) : 0) ?:
-	       prot_expect(amp->regmap, CS35L43_IRQ1_EINT_3, 0x400c1, 0) ?:
+	       prot_eint(amp, end) ?:
 	       (end ? cs35l43_trial_valid(end) : 0) ?:
 	       prot_expect(amp->regmap, CS35L43_GLOBAL_ENABLES, U32_MAX, amp->amp_powered) ?:
 	       (end ? cs35l43_trial_valid(end) : 0) ?:
