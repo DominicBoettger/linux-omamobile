@@ -140,7 +140,9 @@ static struct {
 	u64 epoch, bound;
 	bool stopping;		/* card STOP requested for this epoch */
 	u64 read, read_at, written, written_at;
-	u64 first_at, run_at;	/* the first advance of @read; of its current run */
+	unsigned int clocks;	/* sides whose clock edge belongs to @epoch */
+	u64 edge;		/* later of the two edges */
+	u64 first_at, run_at;	/* first eligible advance, first of current run */
 	u64 run_from;		/* @read after the first advance of that run */
 	u64 second;		/* the bytes of a second of the stream */
 	u64 oldest;		/* the highest age of @read_at that a check passed */
@@ -2132,6 +2134,8 @@ void cs35l43_ep1_begin(u64 epoch, u64 second)
 		rango_ep1.written = 0;
 		rango_ep1.read_at = 0;
 		rango_ep1.written_at = 0;
+		rango_ep1.clocks = 0;
+		rango_ep1.edge = 0;
 		rango_ep1.first_at = 0;
 		rango_ep1.run_at = 0;
 		rango_ep1.run_from = 0;
@@ -2199,6 +2203,15 @@ static bool cs35l43_ep1_error(int err)
 /* Under rango_ep1.lock: the AoC has read on; a gap begins a new run. */
 static void cs35l43_ep1_run(u64 before, u64 total)
 {
+	/*
+	 * The reader starts before the first publication and dates each
+	 * advance to its previous look. That look can precede either edge
+	 * even when this report arrives after both. Account the bytes and
+	 * their age as usual, but begin the run only on a qualifying look.
+	 * Otherwise uninterrupted progress keeps a pre-edge run forever.
+	 */
+	if (rango_ep1.clocks != (BIT(0) | BIT(1)) || before < rango_ep1.edge)
+		return;
 	if (!rango_ep1.first_at)
 		rango_ep1.first_at = before;
 	if (!rango_ep1.run || before - rango_ep1.read_at >= CS35L43_EP1_READ_NS) {
@@ -4094,12 +4107,15 @@ int cs35l43_set_tdm_clock(struct snd_soc_component *component, bool running)
 			WRITE_ONCE(rango_daily.halted, false);
 	}
 	cs35l43->protection->epoch = atomic64_read(&rango_generation);
-	cs35l43->clock_edge = ktime_get_boottime_ns();
+	scoped_guard(raw_spinlock_irqsave, &rango_ep1.lock) {
+		cs35l43->clock_epoch = rango_ep1.epoch;
+		cs35l43->clock_edge = ktime_get_boottime_ns();
+		rango_ep1.edge = cs35l43->clock_edge;
+		rango_ep1.clocks |= cs35l43_left(cs35l43) ? BIT(0) : BIT(1);
+	}
 	cs35l43->clock_last = cs35l43->clock_edge + CS35L43_CLOCK_LAST_NS;
 	cs35l43->clock_again = false;
 	cs35l43->clock_steady = 0;
-	scoped_guard(raw_spinlock_irqsave, &rango_ep1.lock)
-		cs35l43->clock_epoch = rango_ep1.epoch;
 	/* Cover the interval before clock_work acquires rango_lock. */
 	cs35l43->protection->tdm_running = true;
 	/* No PLL lock claim with GLOBAL clear. */
