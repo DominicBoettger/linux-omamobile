@@ -28,6 +28,9 @@ properties:
           - samsung,mfc-v10               # Exynos7880
           - tesla,fsd-mfc                 # Tesla FSD
       - items:
+          - const: google,zumapro-mfc
+          - const: google,zuma-mfc
+      - items:
           - enum:
               - samsung,exynos3250-mfc    # Exynos3250
           - const: samsung,mfc-v7         # Fall back for Exynos3250
