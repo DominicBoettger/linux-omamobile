@@ -164,6 +164,7 @@ struct brcmf_bus_stats {
  * @chiprev: revision of the dongle chip.
  * @fwvid: firmware vendor-support identifier of the device.
  * @always_use_fws_queue: bus wants use queue also when fwsignal is inactive.
+ * @laguna_pm: bus enables Laguna BCM4390 runtime PM helpers.
  * @wowl_supported: is wowl supported by bus driver.
  * @ops: callbacks for this bus instance.
  * @msgbuf: msgbuf protocol parameters provided by bus layer.
@@ -186,6 +187,7 @@ struct brcmf_bus {
 	enum brcmf_fwvendor fwvid;
 	bool always_use_fws_queue;
 	bool wowl_supported;
+	bool laguna_pm;
 	bool removing;		/* device removal in progress; quiesce async work */
 	struct mutex bus_reset_lock;
 
@@ -309,6 +311,8 @@ static inline void brcmf_bus_remove(struct brcmf_bus *bus)
  */
 
 /* Receive frame for delivery to OS.  Callee disposes of rxp. */
+#include <linux/pm_runtime.h>
+
 void brcmf_rx_frame(struct device *dev, struct sk_buff *rxp, bool handle_event,
 		    bool inirq);
 /* Receive async event packet from firmware. Callee disposes of rxp. */
@@ -326,6 +330,31 @@ void brcmf_dev_reset(struct device *dev);
 void brcmf_dev_coredump(struct device *dev);
 /* Indication that firmware has halted or crashed */
 void brcmf_fw_crashed(struct device *dev);
+bool brcmf_bus_request_reset(struct brcmf_bus *bus);
+
+static inline bool brcmf_pm_runtime_suspended(struct brcmf_bus *bus_if)
+{
+	return bus_if && bus_if->laguna_pm && bus_if->dev &&
+	       pm_runtime_enabled(bus_if->dev) &&
+	       pm_runtime_suspended(bus_if->dev);
+}
+
+static inline int brcmf_pm_runtime_get(struct brcmf_bus *bus_if)
+{
+	if (!bus_if || !bus_if->laguna_pm || !bus_if->dev ||
+	    !pm_runtime_enabled(bus_if->dev))
+		return 0;
+	return pm_runtime_resume_and_get(bus_if->dev);
+}
+
+static inline void brcmf_pm_runtime_put(struct brcmf_bus *bus_if)
+{
+	if (!bus_if || !bus_if->laguna_pm || !bus_if->dev ||
+	    !pm_runtime_enabled(bus_if->dev))
+		return;
+	pm_runtime_mark_last_busy(bus_if->dev);
+	pm_runtime_put_autosuspend(bus_if->dev);
+}
 
 /* Configure the "global" bus state used by upper layers */
 void brcmf_bus_change_state(struct brcmf_bus *bus, enum brcmf_bus_state state);
