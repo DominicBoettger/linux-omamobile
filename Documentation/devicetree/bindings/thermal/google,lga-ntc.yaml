@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/thermal/google,lga-ntc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Laguna (Tensor G5) CPM Board NTC Thermistor Sensor
+
+maintainers:
+  - Ryan Saari <ryan@smokyproduct.co>
+
+description:
+  On Google Tensor G5 (Laguna) platforms, physical board NTC thermistors are
+  sampled by the Central Power Manager (CPM) firmware and read by Linux over
+  the CPM thermal mailbox interface.
+
+  Sensor channel indices exposed via "#thermal-sensor-cells" map to the eight
+  board NTC channels 0..7 (rfpa, quiet, charging, usb_pwr, flash, disp0,
+  north, and soc).
+
+properties:
+  compatible:
+    const: google,lga-ntc
+
+  mboxes:
+    description: Phandle to the Google CPM mailbox interface node.
+    maxItems: 1
+
+  '#thermal-sensor-cells':
+    const: 1
+
+required:
+  - compatible
+  - mboxes
+  - '#thermal-sensor-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    ntc-thermal {
+        compatible = "google,lga-ntc";
+        mboxes = <&goog_mba_cpm_iface>;
+        #thermal-sensor-cells = <1>;
+    };
