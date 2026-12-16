@@ -503,6 +503,22 @@ config DRM_WAVESHARE_BRIDGE
 	  Driver for waveshare DSI to DPI bridge board.
 	  Please say Y if you have such hardware
 
+config DRM_GOOGLE_LGA_DSI2H
+	tristate "Google Laguna DesignWare MIPI DSI-2 host bridge"
+	depends on DRM && OF
+	depends on ARCH_EXYNOS || ARM64 || COMPILE_TEST
+	default ARCH_EXYNOS
+	select DRM_KMS_HELPER
+	select DRM_MIPI_DSI
+	select DRM_PANEL_BRIDGE
+	select GENERIC_PHY
+	select GENERIC_PHY_MIPI_DPHY
+	help
+	  Enable the DesignWare MIPI DSI-2 host bridge driver used with the
+	  DC9x00 display controller on Google Laguna (Tensor G5). Supports
+	  command-mode DSC links, CRI stuck-FSM recovery, and clean foldable
+	  idle drain without disturbing verisilicon-dsi2h on Tensor G6.
+
 source "drivers/gpu/drm/bridge/analogix/Kconfig"
 
 source "drivers/gpu/drm/bridge/adv7511/Kconfig"
