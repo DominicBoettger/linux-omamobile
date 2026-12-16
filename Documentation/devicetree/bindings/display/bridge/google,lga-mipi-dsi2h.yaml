@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/bridge/google,lga-mipi-dsi2h.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Laguna DesignWare MIPI DSI-2 Host controller
+
+maintainers:
+  - Ryan Saari <ryan@smokyproduct.co>
+
+description:
+  DesignWare MIPI DSI-2 host controller bridge IP integrated alongside
+  DC9x00 on Google Laguna (Tensor G5), driving the Synopsys DW MIPI C/D-PHY
+  G301 and command-mode AMOLED DSI panels.
+
+allOf:
+  - $ref: /schemas/display/dsi-controller.yaml#
+
+properties:
+  compatible:
+    const: google,lga-mipi-dsi2h
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  interrupt-names:
+    items:
+      - enum:
+          - dsi0_irq
+          - dsi1_irq
+
+  phys:
+    maxItems: 1
+
+  phy-names:
+    enum:
+      - cdphy
+      - dphy
+      - dw-mipi-cdphy
+
+  power-domains:
+    maxItems: 1
+
+  datarate:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Target per-lane DSI bit rate in Mbps.
+
+  sys_clk:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: DSI2H system clock rate in kHz.
+
+  ipi_clk:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Pixel interface (IPI) clock rate in kHz.
+
+  lptx_clk:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Escape/LP TX clock rate in kHz.
+
+  lp2hs_time:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Manual LP-to-HS transition timing register value.
+
+  hs2lp_time:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Manual HS-to-LP transition timing register value.
+
+  ppi_width:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: PPI bus width encoding (0 = 8-bit, 1 = 16-bit, 2 = 32-bit).
+
+  ports:
+    $ref: /schemas/graph.yaml#/properties/ports
+
+    properties:
+      port@0:
+        $ref: /schemas/graph.yaml#/properties/port
+        description: Input pixel stream from the DC9x00 display controller.
+
+      port@1:
+        $ref: /schemas/graph.yaml#/properties/port
+        description: Output DSI link to the downstream panel.
+
+required:
+  - compatible
+  - reg
+  - phys
+  - power-domains
+  - ports
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        dsi@efd8000 {
+            compatible = "google,lga-mipi-dsi2h";
+            reg = <0x0 0x0efd8000 0x0 0x800>;
+            phys = <&cdphy0 0>;
+            phy-names = "cdphy";
+            power-domains = <&dpu_dsi0_pd>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            ports {
+                #address-cells = <1>;
+                #size-cells = <0>;
+
+                port@0 {
+                    reg = <0>;
+                };
+
+                port@1 {
+                    reg = <1>;
+                };
+            };
+        };
+    };
