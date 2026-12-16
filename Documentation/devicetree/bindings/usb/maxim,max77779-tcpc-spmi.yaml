@@ -10,10 +10,11 @@ maintainers:
   - Peter Griffin <peter.griffin@linaro.org>
 
 description: |
-  The MAX77779 Type-C controller is accessible over SPMI. This binding
-  describes USB2 sink mode without USB Power Delivery. The controller
-  reports changes through a level-low alert and controls the USB2 data
-  switch before requesting the local device session.
+  The MAX77779 Type-C controller is accessible over SPMI. On USB2 sink
+  configurations with an alert IRQ and role switch, it drives Type-C
+  port attachment via TCPCI/TCPM without USB Power Delivery. On
+  platforms without wired Type-C port alerts or role switch bindings, it
+  still provides serialized CC/USB isolation ownership for thermal cutoff.
 
 properties:
   compatible:
@@ -54,8 +55,16 @@ properties:
 required:
   - compatible
   - reg
-  - interrupts
-  - maxim,usb2-role-switch
-  - connector
+
+dependentRequired:
+  connector:
+    - interrupts
+    - maxim,usb2-role-switch
+  interrupts:
+    - connector
+    - maxim,usb2-role-switch
+  maxim,usb2-role-switch:
+    - connector
+    - interrupts
 
 additionalProperties: false
