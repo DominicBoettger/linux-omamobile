@@ -464,8 +464,9 @@ static int dw_cdphy_g301_exit(struct phy *phy)
 static void cdphy_shutdown(struct dw_cdphy_g301 *ctx)
 {
 	cdphy_clear_lane_ovr(ctx);
-	cdphy_rmw(ctx->apb + CDPHY_PHY_CTRL0,
-		  CDPHY_CTRL0_SHUTDOWN_N | CDPHY_CTRL0_PHY_RST_N, 0);
+	/* Keep the two G301 shutdown edges distinct as on CP4A. */
+	cdphy_rmw(ctx->apb + CDPHY_PHY_CTRL0, CDPHY_CTRL0_SHUTDOWN_N, 0);
+	cdphy_rmw(ctx->apb + CDPHY_PHY_CTRL0, CDPHY_CTRL0_PHY_RST_N, 0);
 	readl(ctx->apb + CDPHY_PHY_CTRL0);
 	ctx->configured = false;
 }
