@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/reset/google,cpm-rst.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Tensor G5 (Laguna) CPM LPCM Reset Controller
+
+maintainers:
+  - Ryan Saari <ryan@smokyproduct.co>
+
+description: |
+  Reset controller for Google Tensor G5 (Laguna) LPCM domains controlled over
+  the CPM mailbox interface.
+
+properties:
+  compatible:
+    const: google,cpm-rst
+
+  mboxes:
+    maxItems: 1
+
+patternProperties:
+  "^[a-z0-9_]+_resets$":
+    type: object
+    properties:
+      '#reset-cells':
+        const: 1
+
+      lpcm-id:
+        $ref: /schemas/types.yaml#/definitions/uint32
+
+      reset-num:
+        $ref: /schemas/types.yaml#/definitions/uint32
+
+    required:
+      - '#reset-cells'
+      - lpcm-id
+      - reset-num
+
+    additionalProperties: false
+
+required:
+  - compatible
+  - mboxes
+
+additionalProperties: false
+
+examples:
+  - |
+    reset-controller {
+        compatible = "google,cpm-rst";
+        mboxes = <&goog_mba_cpm_iface>;
+
+        lsion_resets {
+            #reset-cells = <1>;
+            lpcm-id = <0x3>;
+            reset-num = <0x2b>;
+        };
+    };

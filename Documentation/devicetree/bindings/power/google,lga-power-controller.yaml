@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/google,lga-power-controller.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Tensor G5 (Laguna) CPM Power Domain Controller
+
+maintainers:
+  - Ryan Saari <ryan@smokyproduct.co>
+
+description: |
+  Power domain controller for Google Tensor G5 (Laguna) managing SSWRP and
+  subdomain power rails through CPM mailbox IPC and SMC calls.
+
+properties:
+  compatible:
+    const: google,lga-power-controller
+
+  '#power-domain-cells':
+    const: 0
+
+  mboxes:
+    maxItems: 1
+
+  in_emulation:
+    type: boolean
+    description: Indicate an emulation environment where hardware waits are skipped.
+
+patternProperties:
+  "^[a-z0-9_]+_pd$":
+    type: object
+    properties:
+      '#power-domain-cells':
+        const: 0
+
+      sswrp-id:
+        $ref: /schemas/types.yaml#/definitions/uint32
+
+      subdomain-id:
+        $ref: /schemas/types.yaml#/definitions/uint32
+
+      power-domains:
+        maxItems: 1
+
+      use-smc:
+        type: boolean
+
+      on-at-init:
+        type: boolean
+
+      force-on:
+        type: boolean
+
+      always-on:
+        type: boolean
+
+      rpm-always-on:
+        type: boolean
+
+      irq-safe:
+        type: boolean
+
+      active-wakeup:
+        type: boolean
+
+      google,boot-stay-on:
+        type: boolean
+
+      no-auto-resume:
+        type: boolean
+
+    required:
+      - '#power-domain-cells'
+      - sswrp-id
+
+    additionalProperties: false
+
+required:
+  - compatible
+  - '#power-domain-cells'
+  - mboxes
+
+additionalProperties: false
+
+examples:
+  - |
+    power-controller {
+        compatible = "google,lga-power-controller";
+        #power-domain-cells = <0>;
+        mboxes = <&goog_mba_cpm_iface>;
+
+        sswrp_lsio_s_pd: sswrp_lsio_s_pd {
+            #power-domain-cells = <0>;
+            sswrp-id = <0x1e>;
+            on-at-init;
+            rpm-always-on;
+        };
+    };
