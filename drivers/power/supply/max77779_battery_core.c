@@ -15,6 +15,7 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/thermal.h>
 #include <linux/workqueue.h>
 
 #include "max77779_battery.h"
@@ -931,6 +932,26 @@ static bool max77779_temp_valid(struct max77779_battery *battery,
 	return rev > 1 || (rev == 1 && sub >= 15);
 }
 
+static int max77779_battery_tz_get_temp(struct thermal_zone_device *tz,
+					int *temp)
+{
+	struct max77779_battery *battery = thermal_zone_device_priv(tz);
+	union power_supply_propval val;
+	int ret;
+
+	ret = max77779_get_property(battery->supply, POWER_SUPPLY_PROP_TEMP,
+				    &val);
+	if (ret)
+		return ret;
+
+	*temp = val.intval * 100;
+	return 0;
+}
+
+static const struct thermal_zone_device_ops max77779_battery_tz_ops = {
+	.get_temp = max77779_battery_tz_get_temp,
+};
+
 int max77779_battery_probe(struct device *dev, struct regmap *map,
 			   const struct max77779_battery_bus_ops *bus_ops)
 {
@@ -956,7 +977,8 @@ int max77779_battery_probe(struct device *dev, struct regmap *map,
 	ret = regmap_read(battery->map, MAX77779_DEVNAME, &raw);
 	if (ret)
 		return ret;
-	if ((raw >> 8) != 0x51 && (raw >> 8) != 0x62 && (raw >> 8) != 0x63)
+	if ((raw >> 8) != 0x51 && (raw >> 8) != 0x52 &&
+	    (raw >> 8) != 0x62 && (raw >> 8) != 0x63)
 		return -ENODEV;
 	battery->temp_valid = max77779_temp_valid(battery, bus_ops);
 	/* A bad model is reported and ignored: the battery is still reported. */
@@ -974,6 +996,16 @@ int max77779_battery_probe(struct device *dev, struct regmap *map,
 	battery->supply = devm_power_supply_register(dev, &max77779_supply, &config);
 	if (IS_ERR(battery->supply))
 		return PTR_ERR(battery->supply);
+	if (IS_ENABLED(CONFIG_THERMAL_OF) &&
+	    device_property_present(dev, "#thermal-sensor-cells")) {
+		struct thermal_zone_device *tzd;
+
+		tzd = devm_thermal_of_zone_register(dev, 0, battery,
+						    &max77779_battery_tz_ops);
+		if (IS_ERR(tzd) && PTR_ERR(tzd) != -ENODEV)
+			dev_warn(dev, "Failed to register battery thermal zone: %ld\n",
+				 PTR_ERR(tzd));
+	}
 	INIT_DELAYED_WORK(&battery->poll, max77779_poll);
 	ret = devm_add_action_or_reset(dev, max77779_cancel_poll, battery);
 	if (ret)
