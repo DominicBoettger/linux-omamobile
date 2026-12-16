@@ -119,12 +119,24 @@ static int cpm_irq_send_cmd(struct cpm_irq_priv *priv, u8 cmd, u8 arg, u32 hwirq
 		FIELD_PREP(CPM_IRQ_MSG_ARG_MASK, arg) |
 		FIELD_PREP(CPM_IRQ_MSG_NUM_MASK, hwirq));
 
+	/* Rango RTC SET_MASK has no observed service reply. Wait for TX. */
+	if (cmd == CPM_IRQ_CMD_SET_MASK && !hwirq &&
+	    priv->service_id == CPM_AP_NS_IRQ_SERVICE &&
+	    priv->dst_channel == CPM_AP_NS_IRQ_SERVICE &&
+	    of_machine_is_compatible("google,lga-rango")) {
+		req.msg_type = ONEWAY_MSG;
+		req.resp_msg = NULL;
+	}
+
 	ret = cpm_send_message(priv->client, &req);
 	if (ret) {
 		dev_err(priv->dev, "cpm irq cmd %u hwirq %u send failed: %d\n",
 			cmd, hwirq, ret);
 		return ret;
 	}
+
+	if (req.msg_type == ONEWAY_MSG)
+		return 0;
 
 	status = FIELD_GET(CPM_IRQ_RSP_STATUS_MASK, le32_to_cpu(resp_msg.payload[0]));
 	if (status) {
@@ -137,7 +149,7 @@ static int cpm_irq_send_cmd(struct cpm_irq_priv *priv, u8 cmd, u8 arg, u32 hwirq
 }
 
 /*
- * Bring the CPM up to date. What it has not confirmed stays dirty, for the
+ * Bring the CPM up to date. Failed transfers stay dirty, for the
  * next call and for cpm_irq_suspend(): the irq core cannot be told.
  */
 static int cpm_irq_sync(struct cpm_irq_priv *priv, u32 hwirq)
@@ -180,7 +192,11 @@ static int cpm_irq_suspend(struct device *dev)
 	int ret = 0;
 
 	mutex_lock(&priv->bus_lock);
-	for_each_clear_bit(hwirq, priv->masked, CPM_IRQ_COUNT) {
+	for (hwirq = 0; hwirq < CPM_IRQ_COUNT; hwirq++) {
+		if (test_bit(hwirq, priv->masked) &&
+		    !test_bit(hwirq, priv->mask_dirty))
+			continue;
+
 		ret = cpm_irq_sync(priv, hwirq);
 		if (ret) {
 			dev_err(dev, "cpm hwirq %u is not set up, refusing to sleep\n",
