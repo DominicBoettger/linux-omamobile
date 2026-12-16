@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config GOOGLE_LGA_TMU
+	tristate "Google Laguna (Tensor G5) CPM TMU thermal driver"
+	depends on THERMAL_OF
+	depends on GOOGLE_MBA_CPM_INTERFACE || COMPILE_TEST
+	default ARCH_EXYNOS
+	help
+	  Say Y here to enable thermal sensor support for Google Laguna
+	  (Tensor G5) SoCs via Central Power Manager (CPM) firmware mailbox
+	  queries.
+
+config GOOGLE_LGA_NTC
+	tristate "Google Laguna (Tensor G5) CPM board NTC thermistor driver"
+	depends on THERMAL_OF
+	depends on GOOGLE_MBA_CPM_INTERFACE || COMPILE_TEST
+	default ARCH_EXYNOS
+	help
+	  Say Y here to expose the eight CPM-monitored board NTC thermistor
+	  channels on Google Laguna (Tensor G5) platforms as OF thermal zones.
