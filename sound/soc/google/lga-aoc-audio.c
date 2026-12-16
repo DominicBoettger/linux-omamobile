@@ -407,6 +407,12 @@ struct lga_aoc_audio {
 	u8 pb_route;
 	u8 cap_src;
 	bool pb_unmuted;
+	/* An unanswered level may have taken effect. Silence new PCM until
+	 * the next prepare has confirmed the requested level again.
+	 */
+	bool pb_level_unknown;
+	bool pb_silent;		/* Single decision read by the PCM paths */
+	bool level_reply_owed;	/* Protected by out_cmd_lock */
 	u32 pb_volume;
 	u8 mic_mask;
 
@@ -640,6 +646,18 @@ static int lga_aoc_parse_ep_index(const char *svc_name)
 	return -EINVAL;
 }
 
+/* OUT_SET_PARAM replies have an independent counter. Never use a late
+ * reply as confirmation of a new level or of another output command.
+ */
+static bool lga_aoc_level_reply(const u8 *buf, ssize_t len)
+{
+	const struct lga_aoc_audio_hdr *hdr = (const void *)buf;
+
+	return len == sizeof(struct lga_aoc_cmd_out_set_param) &&
+	       le16_to_cpu(hdr->id) == LGA_AOC_CMD_OUT_SET_PARAM &&
+	       hdr->type == LGA_AOC_AUDIO_TYPE_CMD && le16_to_cpu(hdr->len) == len;
+}
+
 static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 			     u16 cmd_id, void *cmd_buf, size_t cmd_len,
 			     void *rsp_buf, size_t rsp_len)
@@ -714,6 +732,8 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 				       rx_buf, LGA_AOC_AUDIO_RSP_MAX);
 		if (ret <= 0)
 			break;
+		if (!is_input && audio->level_reply_owed && lga_aoc_level_reply(rx_buf, ret))
+			audio->level_reply_owed = false;
 		if (debug_cmd)
 			dev_info(audio->dev,
 				 "cmd drain [%s] stale len=%zd: %*ph\n",
@@ -724,6 +744,12 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 	/* A stale or unreadable queue could hand an old reply to this request. */
 	clean = !i && ret == -EAGAIN;
 	if ((level || on || (is_input && !stopping)) && !clean) {
+		ret = -EPROTO;
+		goto out_unlock;
+	}
+	if (level && audio->level_reply_owed) {
+		/* Never overlap two requests whose replies cannot be distinguished. */
+		dev_err_ratelimited(audio->dev, "playback level unconfirmed: OUT 209 reply pending\n");
 		ret = -EPROTO;
 		goto out_unlock;
 	}
@@ -749,6 +775,8 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 			 ctrl->name, cmd_id, ret);
 		goto out_unlock;
 	}
+	if (level)
+		audio->level_reply_owed = true;
 	if ((is_input || strict || level) && ret != cmd_len) {
 		ret = -EPROTO;
 		goto out_unlock;
@@ -777,6 +805,14 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 					 "cmd rx [%s] id=%u failed: %zd\n",
 					 ctrl->name, cmd_id, ret);
 			goto out_unlock;
+		}
+
+		if (!is_input && audio->level_reply_owed && lga_aoc_level_reply(rx_buf, ret)) {
+			audio->level_reply_owed = false;
+			if (!level) {
+				ret = -EPROTO;
+				goto out_unlock;
+			}
 		}
 
 		if (ret == 4) {
@@ -857,6 +893,9 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 
 out_unlock:
 	mutex_unlock(lock);
+	/* A signal during the reply wait must not replay the mixer ioctl. */
+	if (level && ret == -ERESTARTSYS)
+		return -EINTR;
 	return ret;
 }
 
@@ -1179,6 +1218,17 @@ static int lga_aoc_capture_teardown(struct lga_aoc_stream *st)
 	return lga_aoc_settle(st);
 }
 
+/* Join a running publication before a mute or failed put returns.
+ * Never hold ep1_lock across a control transaction.
+ */
+static void lga_aoc_silence(struct lga_aoc_audio *audio, bool silent)
+{
+	lockdep_assert_held(&audio->mixer_lock);
+	rt_mutex_lock(&audio->pb.ep1_lock);
+	WRITE_ONCE(audio->pb_silent, silent);
+	rt_mutex_unlock(&audio->pb.ep1_lock);
+}
+
 static int lga_aoc_playback_setup(struct lga_aoc_stream *st,
 				  struct snd_pcm_runtime *runtime)
 {
@@ -1197,7 +1247,6 @@ static int lga_aoc_playback_setup(struct lga_aoc_stream *st,
 
 	mutex_lock(&audio->mixer_lock);
 	sink = audio->pb_route;
-	vol = audio->pb_unmuted ? audio->pb_volume : 0;
 	mutex_unlock(&audio->mixer_lock);
 
 	ep_cmd.address = 0;
@@ -1260,11 +1309,23 @@ static int lga_aoc_playback_setup(struct lga_aoc_stream *st,
 			lga_aoc_playback_release(st);
 			return ret;
 		}
-
-		lga_aoc_set_volume_hw(audio, st->ep_idx, sink, vol);
 	}
 
+	/* A put during setup updates the requested level until this point.
+	 * Serialize the final send and publication with all live puts.
+	 */
 	mutex_lock(&audio->mixer_lock);
+	if (sink < LGA_AOC_SINK_NONE) {
+		vol = audio->pb_unmuted ? audio->pb_volume : 0;
+		ret = lga_aoc_set_volume_hw(audio, st->ep_idx, sink, vol);
+		audio->pb_level_unknown = !!ret;
+		lga_aoc_silence(audio, ret || !audio->pb_unmuted);
+		if (ret) {
+			mutex_unlock(&audio->mixer_lock);
+			lga_aoc_playback_release(st);
+			return ret;
+		}
+	}
 	st->bound_sink = sink;
 	st->configured = true;
 	mutex_unlock(&audio->mixer_lock);
@@ -1840,10 +1901,10 @@ static int lga_aoc_publish(struct lga_aoc_stream *st, size_t pos, size_t bytes)
 	if (!bytes)
 		return 0;
 
-	if (!READ_ONCE(audio->pb_unmuted))
+	rt_mutex_lock(&st->ep1_lock);
+	if (READ_ONCE(audio->pb_silent))
 		memset(frames, 0, bytes);
 
-	rt_mutex_lock(&st->ep1_lock);
 	/* Too late for this stream: ALSA makes it an underrun, and no fault. */
 	if (st->ep1_epoch && cs35l43_ep1_ended(st->ep1_epoch)) {
 		rt_mutex_unlock(&st->ep1_lock);
@@ -1895,6 +1956,13 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 			if (st->prefill_sent || runtime->status->hw_ptr ||
 			    queued > runtime->buffer_size)
 				return -EPIPE;
+
+			/* A put may have failed since prepare. Serialize the level
+			 * decision through prefill and both clock requests.
+			 */
+			guard(mutex)(&audio->mixer_lock);
+			if (!st->configured || audio->pb_level_unknown)
+				return -EIO;
 
 			/* An unanswered start may still have started: owe the off. */
 			st->active_in_aoc = true;
@@ -2041,7 +2109,7 @@ static int lga_aoc_pcm_copy(struct snd_soc_component *component,
 	}
 
 	/* Keep muted prefill silent even if unmuted before START. */
-	if (!READ_ONCE(audio->pb_unmuted))
+	if (READ_ONCE(audio->pb_silent))
 		memset(frames, 0, bytes);
 	return 0;
 }
@@ -2154,29 +2222,48 @@ static int lga_aoc_pb_switch_get(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+/* mixer_lock nests outside out_cmd_lock. Do not retry an uncertain
+ * command on a live binding. Keep the requested value on failure.
+ */
+static int lga_aoc_level_put(struct lga_aoc_audio *audio, bool unmuted, u32 volume)
+{
+	struct lga_aoc_stream *st = &audio->pb;
+	bool bound = st->configured && st->bound_sink < LGA_AOC_SINK_NONE;
+	int ret;
+
+	lockdep_assert_held(&audio->mixer_lock);
+	if (bound && audio->pb_level_unknown)
+		return -EIO;
+	if (audio->pb_unmuted == unmuted && audio->pb_volume == volume)
+		return 0;
+
+	if (bound && (unmuted || audio->pb_unmuted)) {
+		/* Silence new data immediately on mute, before the IPC wait. */
+		if (!unmuted)
+			lga_aoc_silence(audio, true);
+		ret = lga_aoc_set_volume_hw(audio, st->ep_idx, st->bound_sink,
+					    unmuted ? volume : 0);
+		if (ret) {
+			audio->pb_level_unknown = true;
+			lga_aoc_silence(audio, true);
+			return ret;
+		}
+	}
+	audio->pb_volume = volume;
+	audio->pb_unmuted = unmuted;
+	lga_aoc_silence(audio, !unmuted || audio->pb_level_unknown);
+	return 1;
+}
+
 static int lga_aoc_pb_switch_put(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *ucontrol)
 {
 	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
 	bool unmuted = !!ucontrol->value.integer.value[0];
-	u32 vol;
-	u8 sink;
 
-	mutex_lock(&audio->mixer_lock);
-	if (audio->pb_unmuted == unmuted) {
-		mutex_unlock(&audio->mixer_lock);
-		return 0;
-	}
-	WRITE_ONCE(audio->pb_unmuted, unmuted);
-	vol = unmuted ? audio->pb_volume : 0;
-	sink = audio->pb.configured ? audio->pb.bound_sink : LGA_AOC_SINK_NONE;
-	mutex_unlock(&audio->mixer_lock);
-
-	if (sink < LGA_AOC_SINK_NONE)
-		lga_aoc_set_volume_hw(audio, audio->pb.ep_idx, sink, vol);
-
-	return 1;
+	guard(mutex)(&audio->mixer_lock);
+	return lga_aoc_level_put(audio, unmuted, audio->pb_volume);
 }
 
 static int lga_aoc_pb_vol_get(struct snd_kcontrol *kcontrol,
@@ -2197,26 +2284,12 @@ static int lga_aoc_pb_vol_put(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
 	struct lga_aoc_audio *audio = lga_aoc_comp_to_audio(comp);
 	long val = ucontrol->value.integer.value[0];
-	bool apply;
-	u8 sink;
 
 	if (val < 0 || val > LGA_AOC_PB_VOL_MAX)
 		return -EINVAL;
 
-	mutex_lock(&audio->mixer_lock);
-	if (audio->pb_volume == (u32)val) {
-		mutex_unlock(&audio->mixer_lock);
-		return 0;
-	}
-	audio->pb_volume = val;
-	apply = audio->pb_unmuted && audio->pb.configured;
-	sink = audio->pb.bound_sink;
-	mutex_unlock(&audio->mixer_lock);
-
-	if (apply && sink < LGA_AOC_SINK_NONE)
-		lga_aoc_set_volume_hw(audio, audio->pb.ep_idx, sink, val);
-
-	return 1;
+	guard(mutex)(&audio->mixer_lock);
+	return lga_aoc_level_put(audio, audio->pb_unmuted, val);
 }
 
 static int lga_aoc_mic_mask_get(struct snd_kcontrol *kcontrol,
