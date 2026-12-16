@@ -55,3 +55,4 @@ obj-$(CONFIG_GENERIC_PHY)		+= allwinner/	\
 					   tegra/	\
 					   ti/		\
 					   xilinx/
+obj-$(CONFIG_PHY_GOOGLE_LGA_CDPHY)	+= phy-google-lga-cdphy.o
