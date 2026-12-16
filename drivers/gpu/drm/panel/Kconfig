@@ -1496,4 +1496,16 @@ config DRM_PANEL_XINPENG_XPP055C272
 	  Say Y here if you want to enable support for the Xinpeng
 	  XPP055C272 controller for 720x1280 LCD panels with MIPI/RGB/SPI
 	  system interfaces.
+config DRM_PANEL_GOOGLE_LAGUNA
+	tristate "Google Laguna (Pixel 10) AMOLED DSI panels"
+	depends on OF && DRM_MIPI_DSI && GPIOLIB
+	default ARCH_EXYNOS
+	select DRM_DISPLAY_HELPER
+	select DRM_DISPLAY_DSC_HELPER
+	help
+	  Say Y or M here to enable support for the Samsung command-mode AMOLED
+	  DSI panels used on Google Pixel 10 Pro XL (mtea) and Pixel 10 Pro
+	  Fold (rgeb outer cover and rgea inner folding display), with delayed
+	  rail power-down across foldable transitions.
+
 endmenu
