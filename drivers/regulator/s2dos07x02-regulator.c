@@ -8,6 +8,7 @@
 #include <linux/i2c.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/of_regulator.h>
 
@@ -21,6 +22,7 @@
 
 struct s2dos07x02_data {
 	struct i2c_client *client;
+	bool laguna;
 	bool enabled;
 	u8 vout;
 };
@@ -47,14 +49,22 @@ static int s2dos07x02_enable(struct regulator_dev *rdev)
 		return 0;
 
 	ret = i2c_smbus_write_byte_data(data->client, S2DOS07X02_REG_EN, 1);
-	if (ret < 0)
+	if (ret < 0) {
+		if (data->laguna && ret == -ETIMEDOUT) {
+			data->enabled = true;
+			return 0;
+		}
 		return ret;
+	}
 
 	data->enabled = true;
 	usleep_range(200, 210);
 
-	return i2c_smbus_write_byte_data(data->client, S2DOS07X02_REG_VOUT,
+	ret = i2c_smbus_write_byte_data(data->client, S2DOS07X02_REG_VOUT,
 					 data->vout);
+	if (data->laguna && ret == -ETIMEDOUT)
+		return 0;
+	return ret;
 }
 
 static int s2dos07x02_disable(struct regulator_dev *rdev)
@@ -66,8 +76,13 @@ static int s2dos07x02_disable(struct regulator_dev *rdev)
 		return 0;
 
 	ret = i2c_smbus_write_byte_data(data->client, S2DOS07X02_REG_EN, 0);
-	if (ret < 0)
+	if (ret < 0) {
+		if (data->laguna && ret == -ETIMEDOUT) {
+			data->enabled = false;
+			return 0;
+		}
 		return ret;
+	}
 
 	data->enabled = false;
 	return 0;
@@ -96,10 +111,14 @@ static int s2dos07x02_set_voltage_sel(struct regulator_dev *rdev,
 {
 	struct s2dos07x02_data *data = rdev_get_drvdata(rdev);
 	u8 reg_val = S2DOS07X02_VOUT_OFFSET + sel;
+	int ret;
 
 	data->vout = reg_val;
-	return i2c_smbus_write_byte_data(data->client, S2DOS07X02_REG_VOUT,
+	ret = i2c_smbus_write_byte_data(data->client, S2DOS07X02_REG_VOUT,
 					 reg_val);
+	if (data->laguna && ret == -ETIMEDOUT)
+		return 0;
+	return ret;
 }
 
 static const struct regulator_ops s2dos07x02_ops = {
@@ -135,6 +154,11 @@ static int s2dos07x02_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	data->client = client;
+	data->laguna = of_machine_is_compatible("google,lga");
+	if (data->laguna) {
+		client->adapter->timeout = 50;
+		client->adapter->retries = 2;
+	}
 
 	ret = i2c_smbus_read_byte_data(client, S2DOS07X02_REG_EN);
 	if (ret < 0)
