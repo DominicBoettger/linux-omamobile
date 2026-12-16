@@ -195,3 +195,76 @@
 		};
 	};
 };
+
+&i2c14 {
+	status = "disabled";
+
+	s2dos07x02_outer: regulator@60 {
+		compatible = "samsung,s2dos07x02";
+		reg = <0x60>;
+		regulator-name = "s2dos07x02-pmic";
+		regulator-min-microvolt = <850000>;
+		regulator-max-microvolt = <2100000>;
+	};
+};
+
+&spi20 {
+	status = "disabled";
+
+	touchscreen@0 {
+		compatible = "synaptics,tcm-spi";
+		reg = <0>;
+		spi-max-frequency = <20000000>;
+		rx-sample-delay-ns = <25>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ts0_2_aoc_int_l_1v2>;
+		vdd-supply = <&ldo_27s_reg>;
+		avdd-supply = <&ldo_26s_reg>;
+		reset-gpios = <&da9188_gpio 0x11 GPIO_ACTIVE_LOW>;
+		interrupt-parent = <&pinctrl_aoc>;
+		interrupts = <0x41 IRQ_TYPE_LEVEL_LOW>;
+		power-delay-ms = <200>;
+		reset-active-ms = <1>;
+		reset-delay-ms = <70>;
+		panel = <&panel0>;
+	};
+};
+
+&dpu_level_gia {
+	status = "disabled";
+};
+
+&sswrp_dpu {
+	status = "disabled";
+};
+
+&dw_mipi_g301_cdphy0 {
+	status = "disabled";
+};
+
+&dsi2h0 {
+	status = "disabled";
+	datarate = <1368>;
+
+	panel0: panel@0 {
+		compatible = "google,gs-mtea";
+		reg = <0>;
+		vci-supply = <&ldo_18s_reg>;
+		vddd-supply = <&s2dos07x02_outer>;
+		reset-gpios = <&da9188_gpio 0xb GPIO_ACTIVE_HIGH>;
+
+		port {
+			panel0_in: endpoint {
+				remote-endpoint = <&dsi0_port1_out>;
+			};
+		};
+	};
+};
+
+&dsi0_port1_out {
+	remote-endpoint = <&panel0_in>;
+};
+
+&dpu {
+	status = "disabled";
+};

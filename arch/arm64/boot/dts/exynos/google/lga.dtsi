@@ -2466,6 +2466,171 @@
 			google,domain-names = "cpu0", "cpu1g0", "cpu1g1", "cpu2";
 			google,cpu-domain-map = <0 0 1 1 1 2 2 3>;
 		};
+
+
+		dpu_level_gia: interrupt-controller@ef88000 {
+			compatible = "google,wide-level-gia";
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			reg = <0x0 0x0ef88000 0x0 0x50>;
+			nr-irq-chips = <5>;
+			next-bank-offset = <4>;
+			interrupts = <GIC_SPI 820 IRQ_TYPE_LEVEL_HIGH 0>;
+			power-domains = <&sswrp_dpu_pd>;
+			status = "disabled";
+		};
+
+		sswrp_dpu: dpu-bus@ec00000 {
+			compatible = "simple-bus";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0x0 0x0 0x0ec00000 0x400000>;
+			status = "disabled";
+
+			dpu: display-controller@200000 {
+				compatible = "google,lga-dc9x00";
+				reg = <0x200000 0x120000>, <0x390000 0x10000>;
+				reg-names = "dpu-fe-be", "dpu-gpcsr";
+				interrupt-parent = <&dpu_level_gia>;
+				interrupts = <0x24>, <0x25>, <0x26>, <0x29>;
+				interrupt-names = "outpath0_frm_start",
+						  "outpath0_frm_done",
+						  "outpath0_underrun",
+						  "output0_te_rising_edge";
+				power-domains = <&dpu_dsi0_pd>, <&dpu_fe0_pd>;
+				power-domain-names = "dpu_dsi0_pd", "dpu_fe0_pd";
+				status = "disabled";
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@0 {
+						#address-cells = <1>;
+						#size-cells = <0>;
+						reg = <0>;
+
+						dc_port0_dsi0_out: endpoint@0 {
+							reg = <0>;
+							remote-endpoint = <&dsi0_ep0_in>;
+						};
+
+						dc_port0_dsi1_out: endpoint@1 {
+							reg = <1>;
+							remote-endpoint = <&dsi1_ep0_in>;
+						};
+					};
+				};
+			};
+
+			dw_mipi_g301_cdphy0: phy@3c0000 {
+				compatible = "google,lga-dsi-cdphy";
+				reg = <0x3c0000 0x18000>, <0x3d8800 0x800>;
+				reg-names = "cdphy-tx", "u0-apb-regbank";
+				#phy-cells = <1>;
+				clocks = <&hsios_mphy_ref_clk>;
+				clock-names = "pllref";
+				power-domains = <&dpu_dsi0_pd>;
+				status = "disabled";
+			};
+
+			dsi2h0: dsi@3d8000 {
+				compatible = "google,lga-mipi-dsi2h";
+				reg = <0x3d8000 0x800>;
+				interrupt-parent = <&dpu_level_gia>;
+				interrupts = <0x78>;
+				interrupt-names = "dsi0_irq";
+				power-domains = <&dpu_dsi0_pd>;
+				phys = <&dw_mipi_g301_cdphy0 0>;
+				phy-names = "cdphy";
+				datarate = <1368>;
+				sys_clk = <400000>;
+				ipi_clk = <75000>;
+				lptx_clk = <20000>;
+				lp2hs_time = <0x009b00d4>;
+				hs2lp_time = <0x006a80cc>;
+				ppi_width = <1>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@0 {
+						#address-cells = <1>;
+						#size-cells = <0>;
+						reg = <0>;
+
+						dsi0_ep0_in: endpoint@0 {
+							reg = <0>;
+							remote-endpoint = <&dc_port0_dsi0_out>;
+						};
+					};
+
+					port@1 {
+						reg = <1>;
+
+						dsi0_port1_out: endpoint {
+						};
+					};
+				};
+			};
+
+			dw_mipi_g301_cdphy1: phy@3e0000 {
+				compatible = "google,lga-dsi-cdphy";
+				reg = <0x3e0000 0x18000>, <0x3f8800 0x800>;
+				reg-names = "cdphy-tx", "u0-apb-regbank";
+				#phy-cells = <1>;
+				clocks = <&hsios_mphy_ref_clk>;
+				clock-names = "pllref";
+				power-domains = <&dpu_dsi1_pd>;
+				status = "disabled";
+			};
+
+			dsi2h1: dsi@3f8000 {
+				compatible = "google,lga-mipi-dsi2h";
+				reg = <0x3f8000 0x800>;
+				interrupt-parent = <&dpu_level_gia>;
+				interrupts = <0x79>;
+				interrupt-names = "dsi1_irq";
+				power-domains = <&dpu_dsi1_pd>;
+				phys = <&dw_mipi_g301_cdphy1 0>;
+				phy-names = "cdphy";
+				datarate = <1468>;
+				sys_clk = <400000>;
+				ipi_clk = <75000>;
+				lptx_clk = <20000>;
+				lp2hs_time = <0x009b00d4>;
+				hs2lp_time = <0x006a80cc>;
+				ppi_width = <1>;
+				status = "disabled";
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@0 {
+						#address-cells = <1>;
+						#size-cells = <0>;
+						reg = <0>;
+
+						dsi1_ep0_in: endpoint@0 {
+							reg = <0>;
+							remote-endpoint = <&dc_port0_dsi1_out>;
+						};
+					};
+
+					port@1 {
+						reg = <1>;
+
+						dsi1_port1_out: endpoint {
+						};
+					};
+				};
+			};
+		};
 	};
 
 	thermal-zones {
