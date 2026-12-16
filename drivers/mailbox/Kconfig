@@ -9,14 +9,16 @@ menuconfig MAILBOX
 if MAILBOX
 
 config GOOGLE_MBA_CTRL
-	tristate "Google Tensor G6 MBA non-queue control mailbox"
-	depends on ARM64 && OF
+	tristate "Google Tensor MBA non-queue, queue, and doorbell mailbox"
+	depends on ARM64 || COMPILE_TEST
+	depends on OF
 	select MFD_SYSCON
+	default ARCH_EXYNOS
 	help
-	  Support the non-queued Google MBA control mailbox (such as the
-	  GSA mailbox) using client and global syscon CSR regmaps on
-	  Google Tensor G6 (Malibu). It exposes one Linux mailbox channel
-	  per controller instance using IRQ-driven TX/RX completion.
+	  Support Google Tensor Message Box Architecture (MBA) controllers
+	  including single-channel non-queue mode, multi-channel FIFO
+	  queue mode (Tensor G5 / Laguna CPM), and MBA v3 doorbell mode
+	  (Tensor G6 / Malibu) using MMIO or client/global syscon regmaps.
 
 config ARM_MHU
 	tristate "ARM MHU Mailbox"
