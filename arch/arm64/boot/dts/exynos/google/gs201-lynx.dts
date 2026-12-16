@@ -160,6 +160,20 @@
 	};
 };
 
+/*
+ * The reboot reason in the MAX77759's MAXQ user memory, as on the Pixel 7
+ * Pro, besides the syscon-reboot-mode node in gs201.dtsi. Only bootloader
+ * is mapped: an unmapped reason writes nothing.
+ */
+/ {
+	reboot-mode {
+		compatible = "nvmem-reboot-mode";
+		nvmem-cells = <&nvmem_reboot_mode>;
+		nvmem-cell-names = "reboot-mode";
+		mode-bootloader = <0x800000fc>;
+	};
+};
+
 &acpm_ipc {
 	/*
 	 * Main PMIC, touch rails only. LDO25M is L25M_TSP_DVDD and LDO26M is
@@ -579,6 +593,20 @@
 			#gpio-cells = <2>;
 			interrupt-controller;
 			#interrupt-cells = <2>;
+		};
+
+		nvmem-0 {
+			compatible = "maxim,max77759-nvmem";
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				nvmem_reboot_mode: reboot-mode@0 {
+					reg = <0x0 0x4>;
+				};
+			};
 		};
 	};
 };
