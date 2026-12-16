@@ -93,6 +93,8 @@ properties:
           - const: snps,dwc-ssi-1.01a
       - description: Intel Keem Bay SPI Controller
         const: intel,keembay-ssi
+      - description: Google Tensor DesignWare SPI Controller
+        const: google,spi
       - description: Intel Mount Evans Integrated Management Complex SPI Controller
         const: intel,mountevans-imc-ssi
       - description: AMD Pensando Elba SoC SPI Controller
@@ -183,6 +185,13 @@ properties:
       configuration to switch between 3-byte and 4-byte addressing modes, which
       is required when accessing SPI NOR flash devices with different address
       width requirements.
+
+  polling-busy-wait-mode:
+    type: boolean
+    description: Drive transfers via polling rather than interrupt delivery.
+
+  google,cs-clock-delay-us:
+    description: Delay in microseconds after asserting native chip-select.
 
 patternProperties:
   "@[0-9a-f]$":

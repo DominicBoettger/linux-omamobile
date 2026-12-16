@@ -26,7 +26,9 @@ properties:
   compatible:
     oneOf:
       - description: Generic Synopsys DesignWare I2C controller
-        const: snps,designware-i2c
+        enum:
+          - snps,designware-i2c
+          - google,i2c
       - description: Renesas RZ/N1D I2C controller
         items:
           - const: renesas,r9a06g032-i2c  # RZ/N1D
@@ -66,10 +68,18 @@ properties:
   clock-names:
     minItems: 1
     items:
-      - const: ref
+      - enum:
+          - ref
+          - ic_clk
       - const: pclk
 
   resets:
+    maxItems: 1
+
+  reset-names:
+    const: ic_rst
+
+  power-domains:
     maxItems: 1
 
   clock-frequency:
