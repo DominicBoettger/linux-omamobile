@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/panel/google,gs-laguna.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Pixel 10 family AMOLED DSI panels (MTEA / RGEB / RGEA)
+
+maintainers:
+  - Ryan Saari <ryan@smokyproduct.co>
+
+description: |
+  Command-mode AMOLED DSI panels used on Google Pixel 10 devices:
+  google,gs-mtea (1344x2992, Pixel 10 Pro XL / mustang), google,gs-rgeb
+  (1080x2364, Pixel 10 Pro Fold outer cover), and google,gs-rgea
+  (2152x2076, Pixel 10 Pro Fold inner folding panel).
+
+allOf:
+  - $ref: panel-common.yaml#
+
+properties:
+  compatible:
+    enum:
+      - google,gs-mtea
+      - google,gs-rgeb
+      - google,gs-rgea
+
+  reg:
+    maxItems: 1
+
+  vci-supply:
+    description: Analog panel supply.
+
+  vddi-supply:
+    description: I/O interface supply.
+
+  vddd-supply:
+    description: Digital core supply.
+
+  reset-gpios: true
+
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+
+required:
+  - compatible
+  - reg
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    dsi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        panel@0 {
+            compatible = "google,gs-mtea";
+            reg = <0>;
+        };
+    };
