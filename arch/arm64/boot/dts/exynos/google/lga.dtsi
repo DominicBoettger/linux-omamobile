@@ -32,6 +32,9 @@
 		serial0 = &uart16;
 		serial1 = &uart12;
 		serial2 = &uart9;
+		ufs0 = &ufs0;
+		pcie0 = &pcie0;
+		pcie1 = &pcie1;
 	};
 
 	memory@80000000 {
@@ -2169,6 +2172,149 @@
 				#thermal-sensor-cells = <0>;
 				status = "disabled";
 			};
+		};
+
+		ufs0: ufs@3c400000 {
+			compatible = "google,ufshc";
+			reg = <0x0 0x3c400000 0x0 0x1000>,
+			      <0x0 0x3c410000 0x0 0x504>,
+			      <0x0 0x3c700000 0x0 0x14000>,
+			      <0x0 0x3c00b108 0x0 0x4>,
+			      <0x0 0x3c00d210 0x0 0x4>,
+			      <0x0 0x3c00e108 0x0 0x4>;
+			reg-names = "ufs_hc", "ufs_top", "ufs_phy_sram",
+				    "psm_status_hsios", "psm_status_ufs_hc",
+				    "psm_status_ufs_phy";
+			clocks = <&hsios_gpio_ref_tcx0_clk>, <&hsios_aux_clk>;
+			clock-names = "ref_clk", "aux_clk";
+			interrupts-extended = <&hsios_level_gia_6 17>,
+					      <&gic GIC_SPI 542 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&gic GIC_SPI 543 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&gic GIC_SPI 544 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&gic GIC_SPI 545 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&gic GIC_SPI 546 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&gic GIC_SPI 547 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&gic GIC_SPI 548 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&gic GIC_SPI 549 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&gic GIC_SPI 550 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&gic GIC_SPI 551 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&gic GIC_SPI 552 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&gic GIC_SPI 553 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&gic GIC_SPI 554 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&gic GIC_SPI 555 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&gic GIC_SPI 556 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&gic GIC_SPI 557 IRQ_TYPE_LEVEL_HIGH 0>;
+			iommus = <&inf_smmu 0x8100>;
+			resets = <&hsios_resets 0x3>;
+			reset-names = "phy_rst";
+			pinctrl-0 = <&hsios_ufs_resetb &hsios_ufs_pwr_en>;
+			pinctrl-1 = <&hsios_stby_ufs_refclk>;
+			pinctrl-2 = <&hsios_stby_ufs_refclk_sleep>;
+			pinctrl-names = "default", "refclk_on", "refclk_off";
+			reset-gpios = <&pinctrl_hsios 0 GPIO_ACTIVE_HIGH>;
+			power-gpios = <&pinctrl_hsios 8 GPIO_ACTIVE_HIGH>;
+			power-domains = <&hsio_s_ufs_prep_pd>, <&hsio_s_ufs_pd>;
+			power-domain-names = "ufs_prep_pd", "ufs_pd";
+			vdd0p75-supply = <&ldo_1s_reg>;
+			vdd1p2-supply = <&ldo_24s_reg>;
+			vcc-supply = <&buck_11s_reg>;
+			vccq-supply = <&buck_13s_reg>;
+			dma-coherent;
+			status = "disabled";
+		};
+
+		pcie0: pcie@c500000 {
+			compatible = "google,lga-pcie";
+			reg = <0x0 0x0c500000 0x0 0x94>,
+			      <0x0 0x0c520000 0x0 0xbc>,
+			      <0x0 0x0c550000 0x0 0xa000>,
+			      <0x0 0x0c800000 0x0 0xd00>,
+			      <0x0 0x0cb00000 0x0 0x1000>,
+			      <0x0 0x40000000 0x0 0x100000>;
+			reg-names = "sii", "top", "phy_sram", "dbi", "atu", "config";
+			#address-cells = <3>;
+			#size-cells = <2>;
+			device_type = "pci";
+			linux,pci-domain = <0>;
+			bus-range = <0x00 0xff>;
+			ranges = <0x01000000 0x0 0x40100000 0x0 0x40100000 0x0 0x100000>,
+				 <0x02000000 0x0 0x40200000 0x0 0x40200000 0x0 0x1fe00000>;
+			clocks = <&hsion_phy_fw_clk>;
+			clock-names = "phy_fw";
+			resets = <&hsion_resets 2>,
+				 <&hsion_resets 0>,
+				 <&hsion_resets 1>,
+				 <&hsion_resets 3>;
+			reset-names = "init", "perst", "app_hold_phy", "power_up";
+			power-domains = <&hsio_n_pcie_pd>;
+			interrupts-extended = <&gic GIC_SPI 568 IRQ_TYPE_EDGE_RISING 0>,
+					      <&gic GIC_SPI 569 IRQ_TYPE_EDGE_RISING 0>,
+					      <&gic GIC_SPI 570 IRQ_TYPE_EDGE_RISING 0>,
+					      <&gic GIC_SPI 571 IRQ_TYPE_EDGE_RISING 0>,
+					      <&gic GIC_SPI 572 IRQ_TYPE_EDGE_RISING 0>,
+					      <&gic GIC_SPI 573 IRQ_TYPE_EDGE_RISING 0>,
+					      <&gic GIC_SPI 574 IRQ_TYPE_EDGE_RISING 0>,
+					      <&gic GIC_SPI 575 IRQ_TYPE_EDGE_RISING 0>,
+					      <&hsion_pulse_gia_4 6>,
+					      <&hsion_pulse_gia_3 14>;
+			interrupt-names = "msi0", "msi1", "msi2", "msi3",
+					  "msi4", "msi5", "msi6", "msi7",
+					  "cpl_timeout", "link_down";
+			iommu-map = <0x100 &amb_smmu 0x8000 0x1>;
+			pinctrl-names = "default", "idle";
+			pinctrl-0 = <&hsion_pcie0_clkreq_func &hsion_pcie0_perst>;
+			pinctrl-1 = <&hsion_pcie0_clkreq_idle &hsion_pcie0_perst>;
+			perstn-gpios = <&pinctrl_hsion 2 GPIO_ACTIVE_LOW>;
+			google,perst-delay-us = <20000>;
+			google,posted-rx-q-data-credits = <0x51>;
+			google,skip-link-equalization;
+			google,allow-suspend-in-linkup;
+			num-lanes = <1>;
+			max-link-speed = <4>;
+			dma-coherent;
+			status = "disabled";
+		};
+
+		pcie1: pcie@3c500000 {
+			compatible = "google,lga-pcie";
+			reg = <0x0 0x3c500000 0x0 0x94>,
+			      <0x0 0x3c520000 0x0 0xbc>,
+			      <0x0 0x3c550000 0x0 0xa000>,
+			      <0x0 0x3c800000 0x0 0xd00>,
+			      <0x0 0x3cb00000 0x0 0x1000>,
+			      <0x0 0x60000000 0x0 0x100000>;
+			reg-names = "sii", "top", "phy_sram", "dbi", "atu", "config";
+			#address-cells = <3>;
+			#size-cells = <2>;
+			device_type = "pci";
+			linux,pci-domain = <1>;
+			bus-range = <0x00 0xff>;
+			ranges = <0x01000000 0x0 0x60100000 0x0 0x60100000 0x0 0x100000>,
+				 <0x02000000 0x0 0x60200000 0x0 0x60200000 0x0 0x1fe00000>;
+			clocks = <&hsios_phy_fw_clk>, <&hsios_aux_clk>;
+			clock-names = "phy_fw", "aux_clk";
+			resets = <&hsios_resets 4>,
+				 <&hsios_resets 0>,
+				 <&hsios_resets 1>,
+				 <&hsios_resets 2>;
+			reset-names = "init", "perst", "app_hold_phy", "power_up";
+			power-domains = <&hsio_s_pcie_pd>;
+			interrupts-extended = <&gic GIC_SPI 524 IRQ_TYPE_EDGE_RISING 0>,
+					      <&hsios_pulse_gia_4 14>,
+					      <&hsios_pulse_gia_3 17>;
+			interrupt-names = "msi", "cpl_timeout", "link_down";
+			iommu-map = <0x100 &inf_smmu 0x8000 0x1>;
+			pinctrl-names = "default", "idle";
+			pinctrl-0 = <&hsios_pcie1_clkreq_func &hsios_pcie1_perst>;
+			pinctrl-1 = <&hsios_pcie1_clkreq_idle &hsios_pcie1_perst>;
+			perstn-gpios = <&pinctrl_hsios 11 GPIO_ACTIVE_LOW>;
+			google,perst-delay-us = <18000>;
+			google,posted-rx-q-data-credits = <0x51>;
+			google,skip-link-equalization;
+			num-lanes = <1>;
+			max-link-speed = <3>;
+			dma-coherent;
+			status = "disabled";
 		};
 	};
 
