@@ -661,7 +661,8 @@ static bool lga_aoc_level_reply(const u8 *buf, ssize_t len)
 /*
  * The closing task may already have a fatal signal pending. The AoC
  * timeout helpers wait interruptibly, so use the queue primitives for
- * teardown. Only -ENOSPC before publication and -EAGAIN on an empty
+ * teardown and the whole capture control path, including the health
+ * query in trigger STOP. Only -ENOSPC before publication and -EAGAIN on an empty
  * reply queue are wait conditions. Never resend a published command.
  * Keep the command mutex across both waits and the original deadlines.
  */
@@ -733,6 +734,9 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 			  ((struct lga_aoc_cmd_out_sink2 *)cmd_buf)->mode ==
 				LGA_AOC_SINK_MODE_IDLE)));
 	bool undo = stopping || undo_out;
+	/* A signal after any input TX could strand its reply ahead of STOP. */
+	bool bounded = is_input || undo_out;
+	u16 input_reply = cmd_id;
 	bool strict = strict_input || undo_out || on;
 	bool clean;
 
@@ -743,6 +747,11 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		if (!audio->have_in_ctrl)
 			return -ENODEV;
 		ctrl = &audio->in_ctrl;
+		/* The two DSP forwards have their own completion IDs. */
+		if (cmd_id == LGA_AOC_CMD_IN_MIC_SET_PARAMS)
+			input_reply = 103;
+		else if (cmd_id == LGA_AOC_CMD_IN_MIC_SET_PARAMS2)
+			input_reply = 118;
 		lock = &audio->in_cmd_lock;
 		rx_buf = audio->in_rsp_buf;
 	} else {
@@ -799,7 +808,7 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		dev_info(audio->dev, "cmd tx [%s] id=%u seq=%u len=%zu\n",
 			 ctrl->name, cmd_id, seq, cmd_len);
 
-	if (undo) {
+	if (bounded) {
 		deadline = jiffies + msecs_to_jiffies(LGA_AOC_AUDIO_TX_TIMEOUT_MS);
 		ret = lga_aoc_undo_io(audio->aoc_dev, ctrl->index, true,
 				      cmd_buf, cmd_len, deadline);
@@ -834,7 +843,7 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 			goto out_unlock;
 		}
 
-		if (undo)
+		if (bounded)
 			ret = lga_aoc_undo_io(audio->aoc_dev, ctrl->index, false,
 					      rx_buf, LGA_AOC_AUDIO_RSP_MAX, deadline);
 		else
@@ -881,17 +890,14 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		}
 
 		/*
-		 * AoC audio control queues are serialized one command at a
-		 * time. DSP-forwarded commands (e.g. IN_MIC_SET_PARAMS 0x00e0
-		 * -> 0x0067, OUT_EP_SETUP 0x00ce -> 0x0134) return their
-		 * completion packet with an internal reply ID rather than
-		 * echoing req_id, so accept the serialized reply header
-		 * directly and check its signed reply status field.
+		 * A delayed input reply must never complete another command.
+		 * Leave output forwarding (including OUT_EP_SETUP) alone.
 		 */
 		rhdr = (struct lga_aoc_audio_hdr *)rx_buf;
 		rx_id = le16_to_cpu(rhdr->id);
 		reply = (s16)le16_to_cpu(rhdr->reply);
-		if (strict_input && (rhdr->type != LGA_AOC_AUDIO_TYPE_CMD || reply > 0)) {
+		if (is_input && (rx_id != input_reply || rhdr->type != LGA_AOC_AUDIO_TYPE_CMD ||
+				 le16_to_cpu(rhdr->len) != ret || ret != cmd_len || reply > 0)) {
 			ret = -EPROTO;
 			goto out_unlock;
 		}
