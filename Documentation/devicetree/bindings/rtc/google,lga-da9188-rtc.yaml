@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/rtc/google,lga-da9188-rtc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Tensor G5 (Laguna) DA9188 PMIC CPM Mailbox RTC
+
+maintainers:
+  - Ryan Saari <ryan@smokyproduct.co>
+
+description: |
+  Real-time clock sub-device of the Dialog DA9188 / DA9189 PMIC on Google
+  Tensor G5 (Laguna), accessed through the parent DA9188 MFD CPM mailbox helper.
+  Uses a Laguna-specific compatible string and separate driver path to coexist
+  cleanly alongside Malibu CPM RTC bindings.
+
+allOf:
+  - $ref: rtc.yaml#
+
+properties:
+  compatible:
+    const: google,lga-da9188-rtc
+
+  mboxes:
+    maxItems: 1
+
+  mba-dest-channel:
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  interrupts:
+    maxItems: 1
+
+  wakeup-source: true
+
+required:
+  - compatible
+  - mboxes
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    rtc {
+        compatible = "google,lga-da9188-rtc";
+        mba-dest-channel = <0xa>;
+        mboxes = <&goog_mba_cpm_iface>;
+        interrupt-parent = <&cpm_irq>;
+        interrupts = <0 0>;
+        wakeup-source;
+    };
