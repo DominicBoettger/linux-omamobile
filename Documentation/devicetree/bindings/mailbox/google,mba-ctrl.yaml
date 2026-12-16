@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/mailbox/google,mba-ctrl.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Tensor G6 / Malibu MBA non-queue control mailbox
+
+maintainers:
+  - Peter Griffin <peter.griffin@linaro.org>
+
+description: |
+  Google Message Box Architecture (MBA) control mailbox exposing a single
+  payload-backed channel or up to 32 doorbell-mode channels backed by MMIO or
+  client and optional global syscon regmaps (such as the GSA client mailbox
+  and AoC doorbell controllers on Tensor G6 / Malibu).
+
+properties:
+  compatible:
+    const: google,mba-ctrl
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  '#mbox-cells':
+    const: 1
+
+  doorbell-mode:
+    type: boolean
+    description:
+      Operate as a multi-channel MBA v3 doorbell controller instead of a
+      single payload-backed control mailbox.
+
+  google,syscon-client-phandle:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Phandle to the MBA client CSR syscon node when registers are not mapped
+      directly via reg.
+
+  google,syscon-phandle:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    maxItems: 1
+    items:
+      items:
+        - description: Phandle to the global MBA syscon node.
+        - description: Client index within the global MBA block.
+    description:
+      Phandle and client index for reading the global MBA IP version and
+      per-client payload word count.
+
+  mba-ip-version:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 2
+    description:
+      Optional major and minor MBA hardware IP version override.
+
+  payload-size:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 32
+    description:
+      Optional payload word count cap (clamped to hardware storage words).
+
+required:
+  - compatible
+  - interrupts
+  - '#mbox-cells'
+
+anyOf:
+  - required:
+      - reg
+  - required:
+      - google,syscon-client-phandle
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+
+    mailbox@e011000 {
+        compatible = "google,mba-ctrl";
+        reg = <0x0e011000 0x1000>;
+        interrupts = <GIC_SPI 123 IRQ_TYPE_LEVEL_HIGH>;
+        #mbox-cells = <1>;
+    };
