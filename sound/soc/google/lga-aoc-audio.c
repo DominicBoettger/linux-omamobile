@@ -658,6 +658,38 @@ static bool lga_aoc_level_reply(const u8 *buf, ssize_t len)
 	       hdr->type == LGA_AOC_AUDIO_TYPE_CMD && le16_to_cpu(hdr->len) == len;
 }
 
+/*
+ * The closing task may already have a fatal signal pending. The AoC
+ * timeout helpers wait interruptibly, so use the queue primitives for
+ * teardown. Only -ENOSPC before publication and -EAGAIN on an empty
+ * reply queue are wait conditions. Never resend a published command.
+ * Keep the command mutex across both waits and the original deadlines.
+ */
+static ssize_t lga_aoc_undo_io(struct device *dev, u32 index, bool tx,
+			       void *buf, size_t len, unsigned long deadline)
+{
+	ssize_t ret;
+
+	for (;;) {
+		if (time_after_eq(jiffies, deadline))
+			return -ETIMEDOUT;
+		if (!lga_aoc_is_online(dev))
+			return -ENODEV;
+		/* The online check itself takes the AoC mutex. */
+		if (time_after_eq(jiffies, deadline))
+			return -ETIMEDOUT;
+
+		if (tx)
+			ret = lga_aoc_ipc_write(dev, index, buf, len);
+		else
+			ret = lga_aoc_ipc_read(dev, index, buf, len);
+		if (ret != (tx ? -ENOSPC : -EAGAIN))
+			return ret;
+
+		usleep_range(500, 1000);
+	}
+}
+
 static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 			     u16 cmd_id, void *cmd_buf, size_t cmd_len,
 			     void *rsp_buf, size_t rsp_len)
@@ -767,9 +799,15 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 		dev_info(audio->dev, "cmd tx [%s] id=%u seq=%u len=%zu\n",
 			 ctrl->name, cmd_id, seq, cmd_len);
 
-	ret = lga_aoc_ipc_write_timeout(audio->aoc_dev, ctrl->index,
-					cmd_buf, cmd_len,
-					msecs_to_jiffies(LGA_AOC_AUDIO_TX_TIMEOUT_MS));
+	if (undo) {
+		deadline = jiffies + msecs_to_jiffies(LGA_AOC_AUDIO_TX_TIMEOUT_MS);
+		ret = lga_aoc_undo_io(audio->aoc_dev, ctrl->index, true,
+				      cmd_buf, cmd_len, deadline);
+	} else {
+		ret = lga_aoc_ipc_write_timeout(audio->aoc_dev, ctrl->index,
+						cmd_buf, cmd_len,
+						msecs_to_jiffies(LGA_AOC_AUDIO_TX_TIMEOUT_MS));
+	}
 	if (ret < 0) {
 		dev_warn(audio->dev, "cmd tx [%s] id=%u failed: %zd\n",
 			 ctrl->name, cmd_id, ret);
@@ -796,9 +834,13 @@ static int lga_aoc_audio_cmd(struct lga_aoc_audio *audio, bool is_input,
 			goto out_unlock;
 		}
 
-		ret = lga_aoc_ipc_read_timeout(audio->aoc_dev, ctrl->index,
-					       rx_buf, LGA_AOC_AUDIO_RSP_MAX,
-					       rem);
+		if (undo)
+			ret = lga_aoc_undo_io(audio->aoc_dev, ctrl->index, false,
+					      rx_buf, LGA_AOC_AUDIO_RSP_MAX, deadline);
+		else
+			ret = lga_aoc_ipc_read_timeout(audio->aoc_dev, ctrl->index,
+						       rx_buf, LGA_AOC_AUDIO_RSP_MAX,
+						       rem);
 		if (ret < 0) {
 			if (ret != -EINTR)
 				dev_warn(audio->dev,
