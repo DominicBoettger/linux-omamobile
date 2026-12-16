@@ -404,13 +404,9 @@ static int google_pinconf_group_set(struct pinctrl_dev *pctldev,
 			break;
 		case PIN_CONFIG_BIAS_PULL_DOWN:
 		case PIN_CONFIG_BIAS_PULL_UP: {
-			u32 open_val = (tx_val & ~GOOGLE_TXDATA_PUPD_MASK) |
-				       FIELD_PREP(GOOGLE_TXDATA_PUPD_MASK, GOOGLE_PUPD_OPEN);
 			u32 bias = (param == PIN_CONFIG_BIAS_PULL_UP) ?
 				   GOOGLE_PUPD_PU : GOOGLE_PUPD_PD;
 
-			google_pad_write(gctl, group, GOOGLE_REG_TXDATA, open_val);
-			udelay(GOOGLE_PUPD_SETTLE_US);
 			tx_val = (tx_val & ~GOOGLE_TXDATA_PUPD_MASK) |
 				 FIELD_PREP(GOOGLE_TXDATA_PUPD_MASK, bias);
 			break;
@@ -467,8 +463,16 @@ static int google_pinconf_group_set(struct pinctrl_dev *pctldev,
 
 	if (param_val != param_orig)
 		google_pad_write(gctl, group, GOOGLE_REG_PARAM, param_val);
-	if (tx_val != tx_orig)
+	if (tx_val != tx_orig) {
+		/* Break before make only when changing the pull. */
+		if (((tx_orig ^ tx_val) & GOOGLE_TXDATA_PUPD_MASK) &&
+		    (tx_val & GOOGLE_TXDATA_PUPD_MASK)) {
+			google_pad_write(gctl, group, GOOGLE_REG_TXDATA,
+					 tx_orig & ~GOOGLE_TXDATA_PUPD_MASK);
+			udelay(GOOGLE_PUPD_SETTLE_US);
+		}
 		google_pad_write(gctl, group, GOOGLE_REG_TXDATA, tx_val);
+	}
 
 unlock:
 	raw_spin_unlock_irqrestore(&gctl->lock, flags);
