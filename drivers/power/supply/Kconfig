@@ -526,6 +526,8 @@ config CHARGER_MAX77779_I2C
 config CHARGER_MAX77779_SPMI
 	tristate "Maxim MAX77779 battery charger (SPMI)"
 	depends on CHARGER_MAX77779 && SPMI
+	depends on TYPEC_TCPCI_MAXIM_SPMI || !TYPEC_TCPCI_MAXIM_SPMI
+	depends on THERMAL || !THERMAL
 	default CHARGER_MAX77779
 	select REGMAP_SPMI
 	help
