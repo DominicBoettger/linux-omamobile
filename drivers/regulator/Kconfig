@@ -387,6 +387,14 @@ config REGULATOR_DA9121
 	  This driver can also be built as a module. If so, the module
 	  will be called da9121-regulator.
 
+config REGULATOR_DA9188
+	tristate "Dialog Semiconductor DA9188/DA9189 CPM PMIC regulators"
+	depends on MFD_DA9188 && OF
+	default MFD_DA9188
+	help
+	  Say Y here to support the buck, buck-boost, and LDO regulators
+	  of the Dialog DA9188 and DA9189 PMICs controlled via CPM MBA.
+
 config REGULATOR_DA9210
 	tristate "Dialog Semiconductor DA9210 regulator"
 	depends on I2C
