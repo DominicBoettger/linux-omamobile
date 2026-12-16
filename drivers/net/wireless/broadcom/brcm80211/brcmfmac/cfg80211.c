@@ -3811,9 +3811,11 @@ brcmf_cfg80211_escan_handler(struct brcmf_if *ifp,
 		goto exit;
 
 	if (!test_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status)) {
-		bphy_err(drvr, "scan not ready, bsscfgidx=%d\n",
-			 ifp->bsscfgidx);
-		return -EPERM;
+		/* Results queued before a scan abort can outlive the scan. */
+		wiphy_warn_ratelimited(drvr->wiphy,
+				       "Ignoring escan event without a scan (bsscfgidx=%d status=%d)\n",
+				       ifp->bsscfgidx, status);
+		goto exit;
 	}
 
 	if (status == BRCMF_E_STATUS_PARTIAL) {
