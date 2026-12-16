@@ -1353,7 +1353,7 @@ static int prot_init(struct cs35l43_private *amp)
 	if (!of_machine_is_compatible("google,lga-rango") || side > 1 ||
 	    !amp->limit_spi_clock || amp->max_spi_freq != 10000000 ||
 	    amp->low_pwr_mode != CS35L43_LOW_PWR_MODE_STANDBY ||
-	    max_gain != 6 || max_pcm != 817 ||
+	    max_gain != CS35L43_CAP_GAIN || max_pcm != CS35L43_CAP_PCM ||
 	    prot_expect(amp->regmap, CS35L43_DEVID, U32_MAX, 0x35a43) ||
 	    prot_expect(amp->regmap, CS35L43_REVID, U32_MAX, 0xb1))
 		return -ENODEV;

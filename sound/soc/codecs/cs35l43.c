@@ -157,18 +157,18 @@ static struct {
 	int error;
 } rango_ep1;
 
-/* The first protected build deliberately retains the daily ceiling. */
-#define CS35L43_CAP_GAIN	6
-#define CS35L43_CAP_PCM		817
+/* Keep the control zero point independent of the protected ceiling. */
+#define CS35L43_CAP_GAIN	1
+#define CS35L43_CAP_PCM		657
 #define CS35L43_PCM_VOL_0DB	817
 
 static unsigned int max_gain = CS35L43_CAP_GAIN;
 module_param(max_gain, uint, 0444);
-MODULE_PARM_DESC(max_gain, "Highest Amp Gain (0..6)");
+MODULE_PARM_DESC(max_gain, "Highest Amp Gain (0..1)");
 
 static unsigned int max_pcm = CS35L43_CAP_PCM;
 module_param(max_pcm, uint, 0444);
-MODULE_PARM_DESC(max_pcm, "Highest Digital PCM Volume (0..817, 817 = 0 dB)");
+MODULE_PARM_DESC(max_pcm, "Highest Digital PCM Volume (0..657)");
 
 static unsigned int cs35l43_cap_gain(void)
 {
@@ -489,7 +489,7 @@ static int cs35l43_read_levels(struct cs35l43_private *cs35l43,
 		dev_err(cs35l43->dev, "digital PCM volume read failed: %d\n", ret);
 		return ret;
 	}
-	/* 11-bit two's complement in 0.25 dB steps, 0 = 0 dB = control 817 */
+	/* 11-bit two's complement, 0 = 0 dB = control 817 */
 	*pcm = sign_extend32((v & CS35L43_AMP_VOL_PCM_MASK) >>
 			     CS35L43_AMP_VOL_PCM_SHIFT, 10) + CS35L43_PCM_VOL_0DB;
 
@@ -2491,13 +2491,23 @@ static int cs35l43_ep1_steady(const struct cs35l43_private *amp, bool bind)
 	return cs35l43_ep1_ready(amp, bind, 0);
 }
 
+/* Read the live fields together. The HPF must already be enabled. */
+static int cs35l43_output_levels(struct cs35l43_private *a)
+{
+	u32 volume = (CS35L43_CAP_PCM - CS35L43_PCM_VOL_0DB) &
+		     (CS35L43_AMP_VOL_PCM_MASK >> CS35L43_AMP_VOL_PCM_SHIFT);
+
+	return prot_expect(a->regmap, CS35L43_AMP_GAIN, CS35L43_AMP_GAIN_PCM_MASK,
+			   CS35L43_CAP_GAIN << CS35L43_AMP_GAIN_PCM_SHIFT) ?:
+	       prot_expect(a->regmap, CS35L43_AMP_CTRL,
+			   CS35L43_AMP_HPF_PCM_EN_MASK | CS35L43_AMP_VOL_PCM_MASK,
+			   CS35L43_AMP_HPF_PCM_EN_MASK | (volume << CS35L43_AMP_VOL_PCM_SHIFT));
+}
+
 /* The daily levels with the AMP output of each side as expected now. */
 static int cs35l43_daily_levels(struct cs35l43_private *a, bool enabled)
 {
-	return prot_expect(a->regmap, CS35L43_AMP_GAIN, CS35L43_AMP_GAIN_PCM_MASK,
-			   1 << CS35L43_AMP_GAIN_PCM_SHIFT) ?:
-	       prot_expect(a->regmap, CS35L43_AMP_CTRL, CS35L43_AMP_VOL_PCM_MASK, 0) ?:
-	       prot_route(a) ?: prot_blocks(a, enabled, 0);
+	return cs35l43_output_levels(a) ?: prot_route(a) ?: prot_blocks(a, enabled, 0);
 }
 
 static int cs35l43_guard_route(struct cs35l43_private *a, u32 source);
@@ -2545,10 +2555,7 @@ static int cs35l43_guard_route(struct cs35l43_private *a, u32 source)
 {
 	int ret;
 
-	ret = prot_expect(a->regmap, CS35L43_AMP_GAIN, CS35L43_AMP_GAIN_PCM_MASK,
-			  1 << CS35L43_AMP_GAIN_PCM_SHIFT) ?:
-	      prot_expect(a->regmap, CS35L43_AMP_CTRL, CS35L43_AMP_VOL_PCM_MASK, 0) ?:
-	      cs35l43_guard_inputs(a);
+	ret = cs35l43_output_levels(a) ?: cs35l43_guard_inputs(a);
 	return ret ?:
 	       prot_expect(a->regmap, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_MASK, source) ?:
 	       prot_expect(a->regmap, CS35L43_ASP_ENABLES1, CS35L43_ASP_RX1_EN_MASK,
@@ -5822,7 +5829,8 @@ static int cs35l43_sleep_pair(bool resume)
 			return ret;
 	}
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
-		ret = cs35l43_sleep_dsp(rango_amps[i]->protection, warm, resume);
+		ret = cs35l43_output_levels(rango_amps[i]) ?:
+		      cs35l43_sleep_dsp(rango_amps[i]->protection, warm, resume);
 		if (ret)
 			return ret;
 	}
