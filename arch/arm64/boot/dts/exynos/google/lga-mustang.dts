@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Google Pixel 10 Pro XL (mustang) board device tree.
+ */
+
+/dts-v1/;
+
+#include "lga.dtsi"
+
+/ {
+	model = "Google Pixel 10 Pro XL";
+	compatible = "google,lga-mustang", "google,lga";
+
+	chosen {
+		bootargs = "earlycon=uart8250,mmio32,0xdb62000 console=ttyS0,115200n8 keep_bootcon clk_ignore_unused pd_ignore_unused";
+	};
+};
+
+&amb_smmu {
+	status = "okay";
+};
+
+&cpuacc_level_gia {
+	status = "okay";
+};
+
+&cpuacc_pulse_gia {
+	status = "okay";
+};
+
+&gpio_keys {
+	status = "okay";
+};
+
+&hsios_level_gia_6 {
+	status = "okay";
+};
+
+&hsios_pulse_gia_3 {
+	status = "okay";
+};
+
+&hsios_pulse_gia_4 {
+	status = "okay";
+};
+
+&inf_smmu {
+	status = "okay";
+};
+
+&inftcu_level_gia_3 {
+	status = "okay";
+};
+
+&inftcu_pulse_gia_0 {
+	status = "okay";
+};
+
+&ldo_10s_reg {
+	google,monitor-only;
+};
+
+&ldo_14m_reg {
+	google,monitor-only;
+};
+
+&ldo_24m_reg {
+	google,monitor-only;
+};
+
+&ldo_26m_reg {
+	google,monitor-only;
+};
+
+&lsioe_level_gia_0 {
+	status = "okay";
+};
+
+&lsioe_level_gia_4 {
+	status = "okay";
+};
+
+&lsion_level_gia_4 {
+	status = "okay";
+};
+
+&pinctrl_aoc {
+	status = "okay";
+};
+
+&pinctrl_cpm {
+	status = "okay";
+};
+
+&pinctrl_hsios {
+	status = "okay";
+};
+
+&pinctrl_hsios_stby {
+	status = "okay";
+};
+
+&pinctrl_lsioe {
+	status = "okay";
+};
+
+&pinctrl_lsios {
+	gpio-reserved-ranges = <0x28 0x4 0x36 0x1>;
+};
+
+&uart16 {
+	status = "okay";
+};
+
+&usb {
+	status = "okay";
+};
+
+&usb_phy {
+	status = "okay";
+};
+
+&watchdog_cl0 {
+	status = "okay";
+};
+
+&watchdog_cl1 {
+	status = "okay";
+};

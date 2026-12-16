@@ -8,6 +8,8 @@ dtb-$(CONFIG_ARCH_EXYNOS) += \
 	gs201-felix.dtb \
 	gs201-lynx.dtb \
 	gs201-panther.dtb \
+	lga-mustang.dtb \
+	lga-rango.dtb \
 	zuma-akita.dtb \
 	zuma-husky.dtb \
 	zumapro-tegu.dtb
@@ -22,4 +24,6 @@ DTC_FLAGS_gs201-lynx += -@
 DTC_FLAGS_gs201-panther += -@
 DTC_FLAGS_zuma-akita += -@
 DTC_FLAGS_zuma-husky += -@
+DTC_FLAGS_lga-mustang += -@
+DTC_FLAGS_lga-rango += -@
 DTC_FLAGS_zumapro-tegu += -@

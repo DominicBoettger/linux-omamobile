@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Google Pixel 10 Pro Fold (rango) board device tree.
+ */
+
+/dts-v1/;
+
+#include "lga.dtsi"
+
+/ {
+	model = "Google Pixel 10 Pro Fold";
+	compatible = "google,lga-rango", "google,lga";
+
+	chosen {
+		bootargs = "earlycon=uart8250,mmio32,0xdb62000 console=ttyS0,115200n8 keep_bootcon clk_ignore_unused pd_ignore_unused";
+	};
+};
+
+&amb_smmu {
+	status = "okay";
+};
+
+&cpuacc_level_gia {
+	status = "okay";
+};
+
+&cpuacc_pulse_gia {
+	status = "okay";
+};
+
+&gpio_keys {
+	pinctrl-0 = <&vol_dn_l &vol_up_l &pmicm2ap_gsc_pwron_od_l
+		     &hall1_2_aoc_ap_l>;
+	status = "okay";
+
+	lid-switch {
+		label = "SW_LID";
+		linux,input-type = <EV_SW>;
+		linux,code = <SW_LID>;
+		gpios = <&pinctrl_cpm 0x38 GPIO_ACTIVE_LOW>;
+		wakeup-source;
+	};
+};
+
+&hsios_level_gia_6 {
+	status = "okay";
+};
+
+&hsios_pulse_gia_3 {
+	status = "okay";
+};
+
+&hsios_pulse_gia_4 {
+	status = "okay";
+};
+
+&inf_smmu {
+	status = "okay";
+};
+
+&inftcu_level_gia_3 {
+	status = "okay";
+};
+
+&inftcu_pulse_gia_0 {
+	status = "okay";
+};
+
+&ldo_27s_reg {
+	regulator-min-microvolt = <1850000>;
+	regulator-max-microvolt = <1850000>;
+};
+
+&lsioe_level_gia_0 {
+	status = "okay";
+};
+
+&lsioe_level_gia_4 {
+	status = "okay";
+};
+
+&lsion_level_gia_4 {
+	status = "okay";
+};
+
+&lsios_level_gia_0 {
+	status = "okay";
+};
+
+&lsios_level_gia_4 {
+	status = "okay";
+};
+
+&pinctrl_aoc {
+	status = "okay";
+};
+
+&pinctrl_cpm {
+	status = "okay";
+};
+
+&pinctrl_hsios {
+	status = "okay";
+};
+
+&pinctrl_hsios_stby {
+	status = "okay";
+};
+
+&pinctrl_lsioe {
+	status = "okay";
+};
+
+&pinctrl_lsios {
+	gpio-reserved-ranges = <0xf 0x4 0x36 0x1>;
+	status = "okay";
+};
+
+&uart16 {
+	status = "okay";
+};
+
+&usb {
+	status = "okay";
+};
+
+&usb_phy {
+	status = "okay";
+};
+
+&watchdog_cl0 {
+	status = "okay";
+};
+
+&watchdog_cl1 {
+	status = "okay";
+};
