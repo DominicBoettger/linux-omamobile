@@ -90,6 +90,11 @@
 			no-map;
 		};
 
+		aoc_rmem: aoc@8d200000 {
+			reg = <0x0 0x8d200000 0x0 0x3000000>;
+			no-map;
+		};
+
 		cdd_log_reserved@90700000 {
 			reg = <0x0 0x90700000 0x0 0x10000>;
 			no-map;
@@ -124,6 +129,11 @@
 
 		xhci_dma_dram@97000000 {
 			reg = <0x0 0x97000000 0x0 0x400000>;
+			no-map;
+		};
+
+		gsa_reserved_log: gsa_reserved_log@a61b0000 {
+			reg = <0x0 0xa61b0000 0x0 0x4000>;
 			no-map;
 		};
 
@@ -1331,8 +1341,30 @@
 			clocks = <&lsioe_cli12_uart_clk>, <&lsioe_cli12_cfg_clk>;
 			clock-names = "baudclk", "apb_pclk";
 			resets = <&lsioe_resets 0x16>;
+			reset-names = "s_rst_n";
 			power-domains = <&lsio_e_cli_gpio_pd>;
+			pinctrl-0 = <&xlsioe_cli12_pin0 &xlsioe_cli12_pin1
+				     &xlsioe_cli12_pin2 &xlsioe_cli12_pin3
+				     &cli12_uart_conf>;
+			pinctrl-1 = <&xlsioe_cli12_pin0_sleep &xlsioe_cli12_pin1_sleep
+				     &xlsioe_cli12_pin2_sleep &xlsioe_cli12_pin3_sleep>;
+			pinctrl-2 = <&cli12_uart_conf>;
+			pinctrl-names = "default", "sleep", "cli";
 			status = "disabled";
+
+			bt_bcm4390: bluetooth {
+				compatible = "brcm,bcm4390-bt";
+				pinctrl-names = "default";
+				pinctrl-0 = <&bt_dev_wake &bt_host_wake
+					     &bt_aoc_uart0_hiz>;
+				shutdown-gpios = <&da9188_vgpio 0x13 GPIO_ACTIVE_HIGH>;
+				brcm,ble-dbo-gpios = <&da9188_vgpio 0x14 GPIO_ACTIVE_HIGH>;
+				device-wakeup-gpios = <&pinctrl_aoc 0xd GPIO_ACTIVE_HIGH>;
+				interrupts-extended = <&pinctrl_aoc 0x16 IRQ_TYPE_EDGE_RISING>;
+				interrupt-names = "host-wakeup";
+				max-speed = <3000000>;
+				status = "disabled";
+			};
 		};
 
 		pinctrl_cpm: pinctrl@5280000 {
@@ -2631,6 +2663,287 @@
 				};
 			};
 		};
+
+		/* === Stage 1 AoC MBA v2.0 Mailboxes & DSP Complex (disabled by default) === */
+		aoc_mba_syscon: syscon@b490000 {
+			compatible = "google,aoc-mba-global", "syscon";
+			reg = <0x0 0x0b490000 0x0 0x80>;
+			status = "disabled";
+		};
+
+		aoc_ap_0_mba: mailbox@b4a0000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4a0000 0x0 0x1000>;
+			interrupts = <GIC_SPI 0 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 0>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_1_mba: mailbox@b4a1000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4a1000 0x0 0x1000>;
+			interrupts = <GIC_SPI 1 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 1>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_2_mba: mailbox@b4a2000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4a2000 0x0 0x1000>;
+			interrupts = <GIC_SPI 2 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 2>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_3_mba: mailbox@b4a3000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4a3000 0x0 0x1000>;
+			interrupts = <GIC_SPI 3 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 3>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_4_mba: mailbox@b4a4000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4a4000 0x0 0x1000>;
+			interrupts = <GIC_SPI 4 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 4>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_5_mba: mailbox@b4a5000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4a5000 0x0 0x1000>;
+			interrupts = <GIC_SPI 5 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 5>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_6_mba: mailbox@b4a6000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4a6000 0x0 0x1000>;
+			interrupts = <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 6>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_7_mba: mailbox@b4a7000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4a7000 0x0 0x1000>;
+			interrupts = <GIC_SPI 7 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 7>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_8_mba: mailbox@b4a8000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4a8000 0x0 0x1000>;
+			interrupts = <GIC_SPI 8 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 8>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_9_mba: mailbox@b4a9000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4a9000 0x0 0x1000>;
+			interrupts = <GIC_SPI 9 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 9>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_10_mba: mailbox@b4aa000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4aa000 0x0 0x1000>;
+			interrupts = <GIC_SPI 10 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 10>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_11_mba: mailbox@b4ab000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4ab000 0x0 0x1000>;
+			interrupts = <GIC_SPI 11 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 11>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_12_mba: mailbox@b4ac000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4ac000 0x0 0x1000>;
+			interrupts = <GIC_SPI 12 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 12>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_13_mba: mailbox@b4ad000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4ad000 0x0 0x1000>;
+			interrupts = <GIC_SPI 13 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 13>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_14_mba: mailbox@b4ae000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4ae000 0x0 0x1000>;
+			interrupts = <GIC_SPI 14 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 14>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_15_mba: mailbox@b4af000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4af000 0x0 0x1000>;
+			interrupts = <GIC_SPI 15 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 15>;
+			mba-ip-version = <2 0>;
+			payload-size = <1>;
+			status = "disabled";
+		};
+
+		aoc_ap_16_mba: mailbox@b4b0000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4b0000 0x0 0x1000>;
+			interrupts = <GIC_SPI 16 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 16>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_17_mba: mailbox@b4b1000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4b1000 0x0 0x1000>;
+			interrupts = <GIC_SPI 17 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 17>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_18_mba: mailbox@b4b2000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4b2000 0x0 0x1000>;
+			interrupts = <GIC_SPI 18 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 18>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc_ap_19_mba: mailbox@b4b3000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0b4b3000 0x0 0x1000>;
+			interrupts = <GIC_SPI 19 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&aoc_mba_syscon 19>;
+			mba-ip-version = <2 0>;
+			payload-size = <0>;
+			status = "disabled";
+		};
+
+		aoc: aoc@9000000 {
+			compatible = "google,lga-aoc";
+			reg = <0x0 0x09000000 0x0 0x02000000>,
+			      <0x0 0x0b4c0000 0x0 0x0000be28>;
+			reg-names = "blk_aoc", "lcpm";
+			wakeup-source;
+			iommus = <&amb_smmu 0x8300>, <&amb_smmu 0x8309>;
+			memory-region = <&aoc_rmem>;
+			mboxes = <&aoc_ap_0_mba 0>, <&aoc_ap_1_mba 0>,
+				 <&aoc_ap_2_mba 0>, <&aoc_ap_3_mba 0>,
+				 <&aoc_ap_4_mba 0>, <&aoc_ap_5_mba 0>,
+				 <&aoc_ap_6_mba 0>, <&aoc_ap_7_mba 0>,
+				 <&aoc_ap_8_mba 0>, <&aoc_ap_9_mba 0>,
+				 <&aoc_ap_10_mba 0>, <&aoc_ap_11_mba 0>,
+				 <&aoc_ap_12_mba 0>, <&aoc_ap_13_mba 0>,
+				 <&aoc_ap_14_mba 0>, <&aoc_ap_15_mba 0>,
+				 <&aoc_ap_16_mba 0>, <&aoc_ap_17_mba 0>,
+				 <&aoc_ap_18_mba 0>, <&aoc_ap_19_mba 0>;
+			power-domains = <&sswrp_aoc_pd>, <&aoc_core_pd>;
+			power-domain-names = "sswrp_aoc_pd", "aoc_core_pd";
+			gsa-device = <&gsa>;
+			sensor-1v8-supply = <&ldo_7s_reg>;
+			sensor-3v3-supply = <&ldo_5s_reg>;
+			google,gnss-type = <2>;
+			google,coredump-mbox = <19>;
+			status = "disabled";
+		};
+
+		gsa_mba_syscon: syscon@e000000 {
+			compatible = "google,gsa-mba-global", "syscon";
+			reg = <0x0 0x0e000000 0x0 0x30>;
+			status = "disabled";
+		};
+
+		gsa_ap_0_mba: mailbox@e010000 {
+			compatible = "google,mba-ctrl";
+			reg = <0x0 0x0e010000 0x0 0x1000>;
+			interrupts = <GIC_SPI 950 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			google,syscon-phandle = <&gsa_mba_syscon 0>;
+			mba-ip-version = <2 0>;
+			status = "disabled";
+		};
+	};
+
+	gsa: gsa {
+		compatible = "google,lga-gsa";
+		log-region = <&gsa_reserved_log>;
+		iommus = <&amb_smmu 0x8201>;
+		mboxes = <&gsa_ap_0_mba 0>;
+		mbox-channels = <1>;
+		channel-max-pending-msgs = <1>;
+		status = "disabled";
 	};
 
 	thermal-zones {
