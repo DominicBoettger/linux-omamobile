@@ -110,6 +110,11 @@ Optional properties:
   may attempt to retrieve pages from secondary storage in a stalled
   domain, leading to a deadlock.
 
+- iommu-idmapped: Boolean flag indicating that transactions from this master
+  should use an identity (bypass) IOMMU mapping rather than dynamic DMA
+  translation, for devices whose firmware programs physical addresses
+  directly.
+
 
 Notes:
 ======

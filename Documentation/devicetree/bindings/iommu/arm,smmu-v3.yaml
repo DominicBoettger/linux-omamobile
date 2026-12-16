@@ -83,6 +83,30 @@ properties:
       register access with page 0 offsets. Set for Cavium ThunderX2 silicon that
       doesn't support SMMU page1 register space.
 
+  power-domains:
+    maxItems: 1
+
+  arm,instdata-override:
+    type: boolean
+    description:
+      Override incoming transaction instruction/data attributes in STEs to
+      data accesses.
+
+  arm,max-sid-bits:
+    minimum: 1
+    maximum: 32
+    description: Maximum supported StreamID width in bits.
+
+  disable-runtime-pm:
+    type: boolean
+    description: Disable runtime PM on platforms where SMMU runtime PM is enabled.
+
+  non-coherent-ttw:
+    type: boolean
+    description:
+      Treat translation table walks as non-cache-coherent even if the SMMU
+      advertises hardware coherency.
+
 allOf:
   - if:
       not:
