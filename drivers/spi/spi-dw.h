@@ -203,6 +203,7 @@ struct dw_spi {
 	u32			reg_io_width;	/* DR I/O width in bytes */
 	u32			num_cs;		/* chip select lines */
 	u16			bus_num;
+	int (*restore_pins)(struct dw_spi *dws);
 	void (*set_cs)(struct spi_device *spi, bool enable);
 	int (*set_addr_nbyte)(struct spi_device *spi, u8 nbyte);
 

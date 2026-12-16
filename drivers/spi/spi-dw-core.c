@@ -1419,7 +1419,17 @@ EXPORT_SYMBOL_NS_GPL(dw_spi_suspend_controller, "SPI_DW_CORE");
 
 int dw_spi_resume_controller(struct dw_spi *dws)
 {
+	int ret;
+
 	dw_spi_hw_init(&dws->ctlr->dev, dws);
+
+	/* Some hosts keep the external pins isolated during reinitialization. */
+	if (dws->restore_pins) {
+		ret = dws->restore_pins(dws);
+		if (ret)
+			return ret;
+	}
+
 	return spi_controller_resume(dws->ctlr);
 }
 EXPORT_SYMBOL_NS_GPL(dw_spi_resume_controller, "SPI_DW_CORE");

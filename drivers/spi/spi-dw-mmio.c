@@ -35,6 +35,8 @@ struct dw_spi_mmio {
 	struct reset_control *rstc;
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *cli_state;
+	struct pinctrl_state *sleep_state;
+	struct pinctrl_state *default_state;
 	void (*platform_suspend)(struct dw_spi_mmio *dwsmmio);
 	int (*platform_resume)(struct dw_spi_mmio *dwsmmio);
 	u32 cs_delay;
@@ -397,7 +399,15 @@ static int dw_spi_google_resume(struct dw_spi_mmio *dwsmmio)
 	if (!clk_set_rate(dwsmmio->clk, GOOGLE_SPI_MAX_CLK_HZ))
 		dwsmmio->dws.max_freq = clk_get_rate(dwsmmio->clk);
 
-	return 0;
+	/* Restore the serial interface mux before dw_spi_hw_init(). */
+	return pinctrl_select_state(dwsmmio->pinctrl, dwsmmio->cli_state);
+}
+
+static int dw_spi_google_restore_pins(struct dw_spi *dws)
+{
+	struct dw_spi_mmio *dwsmmio = container_of(dws, struct dw_spi_mmio, dws);
+
+	return pinctrl_select_state(dwsmmio->pinctrl, dwsmmio->default_state);
 }
 
 static int dw_spi_google_init(struct platform_device *pdev,
@@ -405,7 +415,6 @@ static int dw_spi_google_init(struct platform_device *pdev,
 {
 	struct dw_spi *dws = &dwsmmio->dws;
 	struct pinctrl *pinctrl;
-	struct pinctrl_state *cli_state;
 
 	if (device_property_read_bool(&pdev->dev, "polling-busy-wait-mode"))
 		dws->irq = IRQ_NOTCONNECTED;
@@ -414,19 +423,29 @@ static int dw_spi_google_init(struct platform_device *pdev,
 				 &dwsmmio->cs_delay);
 
 	pinctrl = devm_pinctrl_get(&pdev->dev);
-	if (!IS_ERR(pinctrl)) {
-		cli_state = pinctrl_lookup_state(pinctrl, "cli");
-		if (!IS_ERR(cli_state)) {
-			dwsmmio->pinctrl = pinctrl;
-			dwsmmio->cli_state = cli_state;
-		}
-	}
+	if (IS_ERR(pinctrl))
+		return dev_err_probe(&pdev->dev, PTR_ERR(pinctrl), "no pin controller\n");
+
+	dwsmmio->pinctrl = pinctrl;
+	dwsmmio->cli_state = pinctrl_lookup_state(pinctrl, "cli");
+	if (IS_ERR_OR_NULL(dwsmmio->cli_state))
+		return dev_err_probe(&pdev->dev, PTR_ERR(dwsmmio->cli_state) ?: -EINVAL,
+				     "missing cli pin state\n");
+	dwsmmio->sleep_state = pinctrl_lookup_state(pinctrl, PINCTRL_STATE_SLEEP);
+	if (IS_ERR_OR_NULL(dwsmmio->sleep_state))
+		return dev_err_probe(&pdev->dev, PTR_ERR(dwsmmio->sleep_state) ?: -EINVAL,
+				     "missing sleep pin state\n");
+	dwsmmio->default_state = pinctrl_lookup_state(pinctrl, PINCTRL_STATE_DEFAULT);
+	if (IS_ERR_OR_NULL(dwsmmio->default_state))
+		return dev_err_probe(&pdev->dev, PTR_ERR(dwsmmio->default_state) ?: -EINVAL,
+				     "missing default pin state\n");
 
 	if (!clk_set_rate(dwsmmio->clk, GOOGLE_SPI_MAX_CLK_HZ))
 		dws->max_freq = clk_get_rate(dwsmmio->clk);
 
 	dwsmmio->platform_resume = dw_spi_google_resume;
 	dws->set_cs = dw_spi_google_set_cs;
+	dws->restore_pins = dw_spi_google_restore_pins;
 	return 0;
 }
 
@@ -522,8 +541,14 @@ static int dw_spi_mmio_suspend(struct device *dev)
 	if (dwsmmio->platform_suspend)
 		dwsmmio->platform_suspend(dwsmmio);
 
-	if (dwsmmio->cli_state)
-		pinctrl_pm_select_sleep_state(dev);
+	if (dwsmmio->cli_state) {
+		ret = pinctrl_select_state(dwsmmio->pinctrl, dwsmmio->sleep_state);
+		if (ret) {
+			if (!dw_spi_google_restore_pins(&dwsmmio->dws))
+				dw_spi_resume_controller(&dwsmmio->dws);
+			return ret;
+		}
+	}
 
 	reset_control_assert(dwsmmio->rstc);
 
@@ -537,12 +562,6 @@ static int dw_spi_mmio_resume(struct device *dev)
 {
 	struct dw_spi_mmio *dwsmmio = dev_get_drvdata(dev);
 	int ret;
-
-	if (dwsmmio->cli_state) {
-		ret = pinctrl_select_state(dwsmmio->pinctrl, dwsmmio->cli_state);
-		if (ret)
-			return ret;
-	}
 
 	ret = clk_prepare_enable(dwsmmio->clk);
 	if (ret)
@@ -572,14 +591,7 @@ static int dw_spi_mmio_resume(struct device *dev)
 		}
 	}
 
-	ret = dw_spi_resume_controller(&dwsmmio->dws);
-	if (ret)
-		return ret;
-
-	if (dwsmmio->cli_state)
-		return pinctrl_pm_select_default_state(dev);
-
-	return 0;
+	return dw_spi_resume_controller(&dwsmmio->dws);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(dw_spi_mmio_pm_ops,
