@@ -21,4 +21,13 @@
 
 #define MAX77779_N_SGPIO		8
 
+struct device;
+struct regmap;
+struct regmap_config;
+
+extern const struct regmap_config max77779_pmic_regmap_config;
+extern const struct regmap_config max77779_pmic_spmi_regmap_config;
+
+int max77779_pmic_probe(struct device *dev, struct regmap *map, int irq);
+
 #endif /* __LINUX_MFD_MAX77779_H */

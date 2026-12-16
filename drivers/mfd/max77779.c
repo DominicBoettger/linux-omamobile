@@ -2,23 +2,23 @@
 //
 // Core driver for the Maxim MAX77779 interface PMIC's PMIC block
 //
-// The MAX77779 (Google Pixel 9a) is a set of I2C blocks on one chip: the
-// charger, the fuel gauge, the Type-C port controller, the battery voltage
-// and current monitor (VIMON), an I2C master and, at 0x66, the PMIC block.
-// The PMIC block owns the chip's interrupt line (INTB) and collects the
-// other blocks' interrupts as sources in INTSRC_STS, masked in INTB_MASK.
+// The MAX77779 is a set of I2C or SPMI blocks on one chip: the charger,
+// the fuel gauge, the Type-C port controller, the battery voltage and
+// current monitor (VIMON), an I2C master and the PMIC block. The PMIC
+// block owns the chip's interrupt line (INTB) and collects the other
+// blocks' interrupts as sources in INTSRC_STS, masked in INTB_MASK.
 // This driver is the interrupt controller for those sources; the blocks
 // at their own addresses name their source in it. The block's eight SGPIOs
 // interrupt through source 5 and are added as a child device.
 
 #include <linux/array_size.h>
 #include <linux/bits.h>
+#include <linux/device.h>
 #include <linux/err.h>
-#include <linux/i2c.h>
+#include <linux/export.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/max77779.h>
-#include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/regmap.h>
 
@@ -62,14 +62,22 @@ static const struct regmap_access_table max77779_pmic_wr_table = {
 };
 
 /* No cache: the status registers and CNFGx's live level change under us */
-static const struct regmap_config max77779_pmic_regmap_config = {
-	.reg_bits = 8,
-	.val_bits = 8,
-	.max_register = MAX77779_SGPIO_CNFG(7),
-	.rd_table = &max77779_pmic_rd_table,
-	.wr_table = &max77779_pmic_wr_table,
-	.cache_type = REGCACHE_NONE,
-};
+#define MAX77779_PMIC_REGMAP_CONFIG(_reg_bits) {		\
+	.reg_bits = (_reg_bits),				\
+	.val_bits = 8,						\
+	.max_register = MAX77779_SGPIO_CNFG(7),			\
+	.rd_table = &max77779_pmic_rd_table,			\
+	.wr_table = &max77779_pmic_wr_table,			\
+	.cache_type = REGCACHE_NONE,				\
+}
+
+const struct regmap_config max77779_pmic_regmap_config =
+	MAX77779_PMIC_REGMAP_CONFIG(8);
+EXPORT_SYMBOL_GPL(max77779_pmic_regmap_config);
+
+const struct regmap_config max77779_pmic_spmi_regmap_config =
+	MAX77779_PMIC_REGMAP_CONFIG(16);
+EXPORT_SYMBOL_GPL(max77779_pmic_spmi_regmap_config);
 
 static const struct regmap_irq max77779_pmic_irqs[] = {
 	REGMAP_IRQ_REG(MAX77779_PMIC_INT_TCPC, 0, BIT(MAX77779_PMIC_INT_TCPC)),
@@ -114,17 +122,11 @@ static const struct mfd_cell max77779_pmic_cells_no_irq[] = {
 		    "maxim,max77779-sgpio"),
 };
 
-static int max77779_pmic_probe(struct i2c_client *client)
+int max77779_pmic_probe(struct device *dev, struct regmap *map, int irq)
 {
-	struct device *dev = &client->dev;
 	struct regmap_irq_chip_data *irq_data;
-	struct regmap *map;
 	unsigned int id, rev;
 	int ret;
-
-	map = devm_regmap_init_i2c(client, &max77779_pmic_regmap_config);
-	if (IS_ERR(map))
-		return dev_err_probe(dev, PTR_ERR(map), "can't init the regmap\n");
 
 	ret = regmap_read(map, MAX77779_PMIC_ID, &id);
 	if (ret)
@@ -136,7 +138,7 @@ static int max77779_pmic_probe(struct i2c_client *client)
 		return dev_err_probe(dev, ret, "can't read the revision\n");
 	dev_info(dev, "MAX77779 PMIC revision 0x%02x\n", rev);
 
-	if (client->irq <= 0) {
+	if (irq <= 0) {
 		dev_info(dev, "no interrupt line: the sources don't interrupt\n");
 		return devm_mfd_add_devices(dev, PLATFORM_DEVID_AUTO,
 					    max77779_pmic_cells_no_irq,
@@ -144,7 +146,7 @@ static int max77779_pmic_probe(struct i2c_client *client)
 					    NULL, 0, NULL);
 	}
 
-	ret = devm_regmap_add_irq_chip(dev, map, client->irq, IRQF_ONESHOT, 0,
+	ret = devm_regmap_add_irq_chip(dev, map, irq, IRQF_ONESHOT, 0,
 				       &max77779_pmic_irq_chip, &irq_data);
 	if (ret)
 		return dev_err_probe(dev, ret, "can't add the interrupt controller\n");
@@ -154,28 +156,7 @@ static int max77779_pmic_probe(struct i2c_client *client)
 				    ARRAY_SIZE(max77779_pmic_cells), NULL, 0,
 				    regmap_irq_get_domain(irq_data));
 }
-
-static const struct of_device_id max77779_pmic_of_match[] = {
-	{ .compatible = "maxim,max77779-pmic" },
-	{ }
-};
-MODULE_DEVICE_TABLE(of, max77779_pmic_of_match);
-
-static const struct i2c_device_id max77779_pmic_i2c_id[] = {
-	{ "max77779-pmic" },
-	{ }
-};
-MODULE_DEVICE_TABLE(i2c, max77779_pmic_i2c_id);
-
-static struct i2c_driver max77779_pmic_driver = {
-	.driver = {
-		.name = "max77779-pmic",
-		.of_match_table = max77779_pmic_of_match,
-	},
-	.probe = max77779_pmic_probe,
-	.id_table = max77779_pmic_i2c_id,
-};
-module_i2c_driver(max77779_pmic_driver);
+EXPORT_SYMBOL_GPL(max77779_pmic_probe);
 
 MODULE_AUTHOR("W4HO <87742609+W4HO-ham@users.noreply.github.com>");
 MODULE_DESCRIPTION("Maxim MAX77779 PMIC block core driver");

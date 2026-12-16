@@ -1059,11 +1059,10 @@ config MFD_MAX77759
 
 config MFD_MAX77779
 	tristate "Maxim Integrated MAX77779 PMIC block"
-	depends on I2C
+	depends on I2C || SPMI
 	depends on OF
 	select IRQ_DOMAIN
 	select MFD_CORE
-	select REGMAP_I2C
 	select REGMAP_IRQ
 	help
 	  Say yes here to add support for the PMIC block of the Maxim
@@ -1076,6 +1075,34 @@ config MFD_MAX77779
 
 	  To compile this driver as a module, choose M here: the module will be
 	  called max77779.
+
+config MFD_MAX77779_I2C
+	tristate "Maxim Integrated MAX77779 PMIC block (I2C)"
+	depends on MFD_MAX77779 && I2C
+	default MFD_MAX77779
+	select REGMAP_I2C
+	help
+	  Say yes here to add I2C bus support for the Maxim Integrated
+	  MAX77779 PMIC block, as used on the Google Pixel 9a. This driver
+	  registers the I2C regmap and passes interrupt handling to the
+	  core driver.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called max77779-i2c.
+
+config MFD_MAX77779_SPMI
+	tristate "Maxim Integrated MAX77779 PMIC block (SPMI)"
+	depends on MFD_MAX77779 && SPMI
+	default MFD_MAX77779
+	select REGMAP_SPMI
+	help
+	  Say yes here to add SPMI bus support for the Maxim Integrated
+	  MAX77779 PMIC block, as used on Google Tensor SoCs with SPMI PMIC attachment.
+	  This driver registers the extended SPMI regmap and passes
+	  optional interrupt handling to the core driver.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called max77779-spmi.
 
 config MFD_MAX77843
 	bool "Maxim Semiconductor MAX77843 PMIC Support"
