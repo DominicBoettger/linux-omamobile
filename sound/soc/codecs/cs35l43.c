@@ -18,6 +18,7 @@
 #include <linux/version.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/slab.h>
@@ -66,6 +67,9 @@ static int cs35l43_exit_hibernate(struct cs35l43_private *cs35l43);
 static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43);
 /* Stream generation, random per boot: a stale guard can never match. */
 static atomic64_t rango_generation = ATOMIC64_INIT(1);
+
+/* A system sleep began since the last verified speaker stop. Under rango_lock. */
+static bool rango_slept;
 
 /* Keep a keyed equality check, not a second copy of either calibration. */
 static siphash_key_t rango_cal_key;
@@ -2901,9 +2905,11 @@ static int cs35l43_daily_stop(struct cs35l43_private *amp, int fault)
 	 * start can halt before either PLAY or after L alone. An untouched
 	 * side must have stayed READY. An earpiece sends no PLAY.
 	 */
-	if (!ret && !rx && t->pause_n)
+	if (!ret && !rx && t->pause_n) {
 		for (i = 0; i < ARRAY_SIZE(rango_amps); i++)
 			WRITE_ONCE(rango_amps[i]->protection->rested, true);
+		rango_slept = false;
+	}
 	scoped_guard(mutex, &rango_daily.setup)
 		rango_daily.active = false;
 	rango_daily.rx = false;
@@ -5028,6 +5034,8 @@ static const struct snd_kcontrol_new cs35l43_earpiece_controls[] = {
 	SOC_SINGLE_BOOL_EXT("Earpiece Switch", 0, cs35l43_earpiece_get, cs35l43_earpiece_put),
 };
 
+static void cs35l43_debugfs_init(struct snd_soc_component *component);
+
 static int cs35l43_component_probe(struct snd_soc_component *component)
 {
 	int ret = 0;
@@ -5049,6 +5057,7 @@ static int cs35l43_component_probe(struct snd_soc_component *component)
 	ret = wm_adsp2_component_probe(&cs35l43->dsp, component);
 	if (ret)
 		return ret;
+	cs35l43_debugfs_init(component);
 
 	guard(mutex)(&rango_lock);
 	cs35l43->component = component;
@@ -5860,6 +5869,7 @@ static int cs35l43_sleep_enter(struct cs35l43_private *amp)
 	int i, ret;
 
 	guard(mutex)(&rango_lock);
+	rango_slept = true;
 	if (cs35l43_cutoff_latched() || atomic_read(&rango_irq_error))
 		return -EIO;
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
@@ -5952,6 +5962,134 @@ static int cs35l43_sleep_prepare(struct device *dev)
 	}
 	return 0;
 }
+
+#ifdef CONFIG_DEBUG_FS
+static int cs35l43_log_reg(struct regmap *map, u32 reg, u32 mask, u32 want)
+{
+	unsigned int v;
+	int ret = regmap_read_bypassed(map, reg, &v);
+
+	return ret ?: ((v & mask) == want ? 0 : -EBUSY);
+}
+
+/*
+ * The DSP memory may be read in two states only: after a verified stop of
+ * the last stream on both sides, or with no clock edge at all since the
+ * preload. A start that did not play ends either one, and so does the
+ * beginning of a system sleep, until the next verified stop. Neither an
+ * interrupt's fault nor the cutoff waits for
+ * rango_lock, so the caller asks for them again after its read.
+ */
+static bool cs35l43_log_allowed(struct cs35l43_private *amp)
+{
+	u64 epoch;
+	int i;
+
+	lockdep_assert_held(&rango_lock);
+	if (!rango_amps[0] || !rango_amps[1] || !cs35l43_member(amp) ||
+	    rango_slept || prot_sleeping() || prot_daily_active() ||
+	    cs35l43_cutoff_armed() || cs35l43_cutoff_latched() ||
+	    atomic_read(&rango_irq_error))
+		return false;
+
+	epoch = rango_amps[0]->protection->epoch;
+	if (epoch && epoch != rango_daily.gen)
+		return false;
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		struct cs35l43_private *a = rango_amps[i];
+		struct cs35l43_protection *p = a->protection;
+
+		if (!a->component || a->low_pwr_mode != CS35L43_LOW_PWR_MODE_STANDBY ||
+		    a->amp_requested || a->amp_powered || a->clock_ready ||
+		    a->clock_pending || a->clock_stopping || p->tdm_running ||
+		    p->playing || p->pup_pending || p->off_error || prot_preloaded(p) ||
+		    p->epoch != epoch || READ_ONCE(p->rested) != !!epoch ||
+		    p->applied != !!epoch || p->play_attempted != !!epoch ||
+		    p->pause_attempted != !!epoch)
+			return false;
+	}
+	return true;
+}
+
+/* Both outputs off and both DSPs awake, as the parts say. Never wakes one. */
+static int cs35l43_log_idle(void)
+{
+	int i, ret = 0;
+
+	for (i = 0; !ret && i < ARRAY_SIZE(rango_amps); i++) {
+		struct regmap *map = rango_amps[i]->regmap;
+
+		ret = cs35l43_log_reg(map, CS35L43_GLOBAL_ENABLES, U32_MAX, 0) ?:
+		      cs35l43_log_reg(map, CS35L43_BLOCK_ENABLES, CS35L43_AMP_EN_MASK, 0) ?:
+		      cs35l43_log_reg(map, CS35L43_PWRMGT_CTL, CS35L43_MEM_RDY, CS35L43_MEM_RDY) ?:
+		      cs35l43_log_reg(map, CS35L43_DSP1_CCM_CORE_CONTROL, U32_MAX, 0x81);
+	}
+	return ret;
+}
+
+/*
+ * The first six words of CP4A's logger 0x5f21f as the DSP left them, raw.
+ * Never waits for the pair: a start takes rango_lock before it arms its
+ * deadline and holds it until the stream is on, so this can delay a start
+ * but no deadline.
+ */
+static int cs35l43_dsp_log_show(struct seq_file *s, void *unused)
+{
+	static const char * const names[] = {
+		"enable", "max_temp", "max_exc", "over_temp_count",
+		"over_exc_count", "abnormal_mute",
+	};
+	struct cs35l43_private *amp = s->private;
+	struct cs35l43_protection *p = amp->protection;
+	const struct cs_dsp_alg_region *region;
+	__be32 raw[ARRAY_SIZE(names)];
+	unsigned int reg;
+	int i, ret;
+
+	scoped_cond_guard(mutex_try, return -EBUSY, &rango_lock) {
+		if (!cs35l43_log_allowed(amp))
+			return -EBUSY;
+		scoped_guard(mutex, &p->dsp.pwr_lock) {
+			region = cs_dsp_find_alg_region(&p->dsp, WMFW_ADSP2_XM, 0x5f21f);
+			if (!region || !prot_region(region, sizeof(raw)))
+				return -EINVAL;
+			reg = CS35L43_DSP1_XMEM_UNPACKED24_0 + region->base * 4;
+		}
+		/* Volatile, so from the part. An error on the DSP's own map would stick. */
+		ret = cs35l43_log_idle() ?:
+		      regmap_raw_read(amp->regmap, reg, raw, sizeof(raw));
+		if (ret)
+			return ret;
+		if (!cs35l43_log_allowed(amp))
+			return -EBUSY;
+	}
+	for (i = 0; i < ARRAY_SIZE(raw); i++)
+		if (be32_to_cpu(raw[i]) & 0xff000000)
+			return -EIO;
+	for (i = 0; i < ARRAY_SIZE(raw); i++)
+		seq_printf(s, "%s=%06x\n", names[i], be32_to_cpu(raw[i]));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(cs35l43_dsp_log);
+
+/*
+ * The ASoC core removes the file with the component's directory. Without
+ * one, as the card has none, there is no file either: it would be left at
+ * the top of debugfs.
+ */
+static void cs35l43_debugfs_init(struct snd_soc_component *component)
+{
+	if (IS_ERR_OR_NULL(component->debugfs_root))
+		return;
+	debugfs_create_file("dsp_log", 0400, component->debugfs_root,
+			    snd_soc_component_get_drvdata(component),
+			    &cs35l43_dsp_log_fops);
+}
+#else
+static void cs35l43_debugfs_init(struct snd_soc_component *component)
+{
+}
+#endif
 
 const struct dev_pm_ops cs35l43_pm_ops = {
 	.prepare = pm_sleep_ptr(cs35l43_sleep_prepare),
