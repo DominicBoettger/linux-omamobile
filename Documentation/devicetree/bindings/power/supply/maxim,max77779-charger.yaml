@@ -22,7 +22,10 @@ allOf:
 
 properties:
   compatible:
-    const: maxim,max77779-charger
+    enum:
+      - maxim,max77779-charger
+      - maxim,max77779-charger-spmi
+      - maxim,max77779chrg-spmi
 
   reg:
     maxItems: 1
@@ -32,6 +35,18 @@ properties:
     description: The charger's interrupt, through the PMIC's interrupt
       controller (maxim,max77779-pmic), whose cells name the chip's
       interrupt sources; the charger is source 2.
+
+  maxim,pmic:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to the sibling MAX77779 PMIC node on SPMI.
+
+  maxim,tcpc:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to the sibling MAX77779 Type-C port controller node
+      used for overheat CC detach and shutdown VBUS isolation.
+
+  '#cooling-cells':
+    const: 2
 
   otg-boost-supply:
     description: An external boost that supplies VBUS to a device on the

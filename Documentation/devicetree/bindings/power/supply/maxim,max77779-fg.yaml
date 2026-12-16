@@ -9,26 +9,47 @@ title: Maxim MAX77779 fuel gauge
 maintainers:
   - W4HO <87742609+W4HO-ham@users.noreply.github.com>
 
-description:
+description: |
   Fuel-gauge measurements from a MAX77779. The gauge keeps its battery model
   across reboots; after a power-on reset (Status bit 1) it starts from its
   defaults, and the operating system loads the model again. Charger control
   belongs to the charger.
 
+  On Google Tensor SPMI buses, the fuel gauge accepts "maxim,max77779-fg-spmi"
+  alongside legacy "maxim,max77779fg-spmi".
+
 allOf:
   - $ref: power-supply.yaml#
+  - if:
+      properties:
+        compatible:
+          const: maxim,max77779-fg
+    then:
+      required:
+        - shunt-resistor-micro-ohms
 
 properties:
   compatible:
-    const: maxim,max77779-fg
+    enum:
+      - maxim,max77779-fg
+      - maxim,max77779-fg-spmi
+      - maxim,max77779fg-spmi
 
   reg:
     maxItems: 1
+
+  interrupts:
+    maxItems: 1
+    description: The fuel gauge's interrupt, through the PMIC's interrupt
+      controller (maxim,max77779-pmic), source 1.
 
   shunt-resistor-micro-ohms:
     description: Resistance of the battery current sense resistor in micro-ohms.
     minimum: 100
     maximum: 100000
+
+  '#thermal-sensor-cells':
+    const: 0
 
   maxim,fg-model:
     $ref: /schemas/types.yaml#/definitions/uint16-array
@@ -57,13 +78,14 @@ properties:
         nFilterCfg (0x9d).
 
 dependencies:
-  maxim,fg-model: [ 'maxim,fg-params' ]
-  maxim,fg-params: [ 'maxim,fg-model' ]
+  maxim,fg-model:
+    - maxim,fg-params
+  maxim,fg-params:
+    - maxim,fg-model
 
 required:
   - compatible
   - reg
-  - shunt-resistor-micro-ohms
 
 unevaluatedProperties: false
 

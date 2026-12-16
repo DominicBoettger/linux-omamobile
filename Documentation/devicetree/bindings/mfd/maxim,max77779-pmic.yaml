@@ -10,11 +10,19 @@ maintainers:
   - W4HO <87742609+W4HO-ham@users.noreply.github.com>
 
 description: |
-  The MAX77779 interface PMIC is a set of I2C blocks on one chip: the
-  charger (maxim,max77779-charger), the fuel gauge (maxim,max77779-fg), the
-  Type-C port controller (maxim,max77779-tcpc), the battery voltage and
-  current monitor, an I2C master and the PMIC block, which this binding
-  describes.
+  The MAX77779 interface PMIC is a set of I2C or SPMI blocks on one chip:
+  the charger (maxim,max77779-charger / maxim,max77779-charger-spmi), the
+  fuel gauge (maxim,max77779-fg / maxim,max77779-fg-spmi), the Type-C port
+  controller (maxim,max77779-tcpc / maxim,max77779-tcpc-spmi), the battery
+  voltage and current monitor, an I2C master and the PMIC block, which this
+  binding describes.
+
+  On Google Tensor G6 (Malibu), the MAX77779 functions sit on the SmartDV
+  SPMI bus (spmi@ebf1000, PMIC block at USID 0xf). Vendor stock device trees
+  use "maxim,max77779pmic-spmi" with a nested "max77779-pmic-irq" node; in
+  mainline DT this reconciles to "maxim,max77779-pmic-spmi" with flat
+  interrupt-controller properties matching "maxim,max77779-pmic". The stock
+  compatible alias is also accepted alongside the mainline SPMI string.
 
   The PMIC block owns the chip's interrupt line (INTB) and is the interrupt
   controller for the chip's interrupt sources. The first cell of an
@@ -35,7 +43,10 @@ description: |
 
 properties:
   compatible:
-    const: maxim,max77779-pmic
+    enum:
+      - maxim,max77779-pmic
+      - maxim,max77779-pmic-spmi
+      - maxim,max77779pmic-spmi
 
   reg:
     maxItems: 1
