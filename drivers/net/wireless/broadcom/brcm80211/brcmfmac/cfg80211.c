@@ -1771,14 +1771,15 @@ static int brcmf_set_pmk(struct brcmf_if *ifp, const u8 *pmk_data, u16 pmk_len)
 	return brcmf_set_wsec(ifp, pmk_data, pmk_len, 0);
 }
 
-static void brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
-			    bool locally_generated)
+static void __brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
+			      bool locally_generated)
 {
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(vif->wdev.wiphy);
 	struct brcmf_pub *drvr = cfg->pub;
 	bool bus_up = drvr->bus_if->state == BRCMF_BUS_UP;
 	s32 err = 0;
 
+	lockdep_assert_held(&vif->roam_lock);
 	brcmf_dbg(TRACE, "Enter\n");
 
 	if (test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state)) {
@@ -1807,6 +1808,13 @@ static void brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
 		vif->profile.use_fwsup = BRCMF_PROFILE_FWSUP_NONE;
 	}
 	brcmf_dbg(TRACE, "Exit\n");
+}
+
+static void brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
+			    bool locally_generated)
+{
+	guard(mutex)(&vif->roam_lock);
+	__brcmf_link_down(vif, reason, locally_generated);
 }
 
 static s32
@@ -2504,6 +2512,9 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 		return -EOPNOTSUPP;
 	}
 
+	guard(mutex)(&ifp->vif->roam_lock);
+	ifp->vif->connect_id++;
+
 	if (sme->channel_hint)
 		chan = sme->channel_hint;
 
@@ -2726,8 +2737,12 @@ set_ssid:
 		bphy_err(drvr, "BRCMF_C_SET_SSID failed (%d)\n", err);
 
 done:
-	if (err)
+	if (err) {
 		clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
+	} else {
+		ifp->vif->ssid.ssid_len = ssid_len_of(sme);
+		memcpy(ifp->vif->ssid.ssid, sme->ssid, ifp->vif->ssid.ssid_len);
+	}
 	brcmf_dbg(TRACE, "Exit\n");
 	return err;
 }
@@ -2747,6 +2762,7 @@ brcmf_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *ndev,
 	if (!check_vif_up(ifp->vif))
 		return -EIO;
 
+	guard(mutex)(&ifp->vif->roam_lock);
 	clear_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state);
 	clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
 	clear_bit(BRCMF_VIF_STATUS_EAP_SUCCESS, &ifp->vif->sme_state);
@@ -3463,7 +3479,8 @@ done:
 }
 
 static s32 brcmf_inform_single_bss(struct brcmf_cfg80211_info *cfg,
-				   struct brcmf_bss_info_le *bi)
+				   struct brcmf_bss_info_le *bi,
+				   struct cfg80211_bss **result)
 {
 	struct wiphy *wiphy = cfg_to_wiphy(cfg);
 	struct brcmf_pub *drvr = cfg->pub;
@@ -3531,7 +3548,10 @@ static s32 brcmf_inform_single_bss(struct brcmf_cfg80211_info *cfg,
 	if (!bss)
 		return -ENOMEM;
 
-	cfg80211_put_bss(wiphy, bss);
+	if (result)
+		*result = bss;
+	else
+		cfg80211_put_bss(wiphy, bss);
 
 	return 0;
 }
@@ -3564,7 +3584,7 @@ static s32 brcmf_inform_bss(struct brcmf_cfg80211_info *cfg)
 	brcmf_dbg(SCAN, "scanned AP count (%d)\n", bss_list->count);
 	for (i = 0; i < bss_list->count; i++) {
 		bi = next_bss_le(bss_list, bi);
-		err = brcmf_inform_single_bss(cfg, bi);
+		err = brcmf_inform_single_bss(cfg, bi, NULL);
 		if (err)
 			break;
 	}
@@ -3654,29 +3674,44 @@ CleanUp:
 	return err;
 }
 
-static s32 brcmf_update_bss_info(struct brcmf_cfg80211_info *cfg,
-				 struct brcmf_if *ifp)
+static int brcmf_update_bss_info(struct brcmf_cfg80211_info *cfg,
+				 struct brcmf_if *ifp,
+				 struct cfg80211_bss **result)
 {
-	struct brcmf_pub *drvr = cfg->pub;
-	struct brcmf_bss_info_le *bi = NULL;
-	s32 err = 0;
+	struct brcmf_bss_info_le *bi;
+	u32 len, offset;
+	u8 *buf;
+	int err;
 
-	brcmf_dbg(TRACE, "Enter\n");
 	if (brcmf_is_ibssmode(ifp->vif))
-		return err;
+		return 0;
 
-	*(__le32 *)cfg->extra_buf = cpu_to_le32(WL_EXTRA_BUF_MAX);
-	err = brcmf_fil_cmd_data_get(ifp, BRCMF_C_GET_BSS_INFO,
-				     cfg->extra_buf, WL_EXTRA_BUF_MAX);
+	/* GET_BSS_INFO prefixes the record with the buffer size. */
+	buf = kzalloc(WL_BSS_INFO_MAX, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	*(__le32 *)buf = cpu_to_le32(WL_BSS_INFO_MAX);
+	err = brcmf_fil_cmd_data_get(ifp, BRCMF_C_GET_BSS_INFO, buf,
+				     WL_BSS_INFO_MAX);
 	if (err) {
-		bphy_err(drvr, "Could not get bss info %d\n", err);
-		goto update_bss_info_out;
+		bphy_err(cfg->pub, "Could not get bss info %d\n", err);
+		goto out;
 	}
-	bi = (struct brcmf_bss_info_le *)(cfg->extra_buf + 4);
-	err = brcmf_inform_single_bss(cfg, bi);
 
-update_bss_info_out:
-	brcmf_dbg(TRACE, "Exit");
+	bi = (struct brcmf_bss_info_le *)(buf + sizeof(__le32));
+	len = le32_to_cpu(bi->length);
+	offset = le16_to_cpu(bi->ie_offset);
+	if (len > WL_BSS_INFO_MAX - sizeof(__le32) ||
+	    offset < offsetofend(struct brcmf_bss_info_le, ie_length) ||
+	    offset > len || le32_to_cpu(bi->ie_length) > len - offset) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	err = brcmf_inform_single_bss(cfg, bi, result);
+out:
+	kfree(buf);
 	return err;
 }
 
@@ -6199,6 +6234,7 @@ struct brcmf_cfg80211_vif *brcmf_alloc_vif(struct brcmf_cfg80211_info *cfg,
 
 	vif->wdev.wiphy = cfg->wiphy;
 	vif->wdev.iftype = type;
+	mutex_init(&vif->roam_lock);
 	init_completion(&vif->mgmt_tx);
 
 	brcmf_init_prof(&vif->profile);
@@ -6548,55 +6584,60 @@ brcmf_bss_roaming_done(struct brcmf_cfg80211_info *cfg,
 		       const struct brcmf_event_msg *e)
 {
 	struct brcmf_if *ifp = netdev_priv(ndev);
-	struct brcmf_cfg80211_profile *profile = &ifp->vif->profile;
+	struct brcmf_cfg80211_vif *vif = ifp->vif;
+	struct brcmf_cfg80211_profile *profile = &vif->profile;
 	struct brcmf_cfg80211_connect_info *conn_info = cfg_to_conn(cfg);
 	struct wiphy *wiphy = cfg_to_wiphy(cfg);
-	struct ieee80211_channel *notify_channel = NULL;
-	struct ieee80211_supported_band *band;
-	struct brcmf_bss_info_le *bi;
-	struct brcmu_chan ch;
 	struct cfg80211_roam_info roam_info = {};
-	u32 freq;
-	s32 err = 0;
-	u8 *buf;
+	struct cfg80211_bss *bss = NULL;
+	u32 connect_id;
+	int err;
 
 	brcmf_dbg(TRACE, "Enter\n");
 
-	brcmf_get_assoc_ies(cfg, ifp);
-	memcpy(profile->bssid, e->addr, ETH_ALEN);
-	brcmf_update_bss_info(cfg, ifp);
-
-	buf = kzalloc(WL_BSS_INFO_MAX, GFP_KERNEL);
-	if (buf == NULL) {
-		err = -ENOMEM;
-		goto done;
+	/* The event worker must not wait for the wiphy mutex: interface
+	 * changes can hold it while waiting for an event from this worker.
+	 */
+	scoped_guard(mutex, &vif->roam_lock) {
+		if (!test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state) ||
+		    test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state))
+			return 0;
+		connect_id = vif->connect_id;
 	}
 
-	/* data sent to dongle has to be little endian */
-	*(__le32 *)buf = cpu_to_le32(WL_BSS_INFO_MAX);
-	err = brcmf_fil_cmd_data_get(ifp, BRCMF_C_GET_BSS_INFO,
-				     buf, WL_BSS_INFO_MAX);
+	brcmf_get_assoc_ies(cfg, ifp);
 
-	if (err)
-		goto done;
+	/* The firmware may have roamed again since it queued the event. */
+	err = brcmf_update_bss_info(cfg, ifp, &bss);
+	guard(mutex)(&vif->roam_lock);
+	if (!test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state) ||
+	    connect_id != vif->connect_id) {
+		cfg80211_put_bss(wiphy, bss);
+		return 0;
+	}
 
-	bi = (struct brcmf_bss_info_le *)(buf + 4);
-	ch.chspec = le16_to_cpu(bi->chanspec);
-	cfg->d11inf.decchspec(&ch);
+	if (bss && (!is_valid_ether_addr(bss->bssid) ||
+		    !ether_addr_equal(bss->bssid, e->addr))) {
+		cfg80211_put_bss(wiphy, bss);
+		bss = NULL;
+	}
 
-	if (ch.band == BRCMU_CHAN_BAND_2G)
-		band = wiphy->bands[NL80211_BAND_2GHZ];
-	else
-		band = wiphy->bands[NL80211_BAND_5GHZ];
+	/* A failed query or a skipped channel can still have a scan entry. */
+	if (!bss)
+		bss = cfg80211_get_bss(wiphy, NULL, e->addr,
+				       vif->ssid.ssid, vif->ssid.ssid_len,
+				       IEEE80211_BSS_TYPE_ESS,
+				       IEEE80211_PRIVACY_ANY);
+	if (!bss) {
+		bphy_err(cfg->pub, "No BSS for roam to %pM\n", e->addr);
+		__brcmf_link_down(vif, WLAN_REASON_UNSPECIFIED, true);
+		brcmf_init_prof(profile);
+		brcmf_net_setcarrier(ifp, false);
+		return err ?: -ENOENT;
+	}
 
-	freq = ieee80211_channel_to_frequency(ch.control_ch_num, band->band);
-	notify_channel = ieee80211_get_channel(wiphy, freq);
-
-done:
-	kfree(buf);
-
-	roam_info.links[0].channel = notify_channel;
-	roam_info.links[0].bssid = profile->bssid;
+	ether_addr_copy(profile->bssid, e->addr);
+	roam_info.links[0].bss = bss;
 	roam_info.req_ie = conn_info->req_ie;
 	roam_info.req_ie_len = conn_info->req_ie_len;
 	roam_info.resp_ie = conn_info->resp_ie;
@@ -6610,9 +6651,8 @@ done:
 		brcmf_dbg(CONN, "Report port authorized\n");
 	}
 
-	set_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state);
 	brcmf_dbg(TRACE, "Exit\n");
-	return err;
+	return 0;
 }
 
 static s32
@@ -6632,7 +6672,7 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 		memset(&conn_params, 0, sizeof(conn_params));
 		if (completed) {
 			brcmf_get_assoc_ies(cfg, ifp);
-			brcmf_update_bss_info(cfg, ifp);
+			brcmf_update_bss_info(cfg, ifp, NULL);
 			set_bit(BRCMF_VIF_STATUS_CONNECTED,
 				&ifp->vif->sme_state);
 			conn_params.status = WLAN_STATUS_SUCCESS;
@@ -6781,12 +6821,15 @@ brcmf_notify_roaming_status(struct brcmf_if *ifp,
 
 	if (event == BRCMF_E_ROAM && status == BRCMF_E_STATUS_SUCCESS) {
 		if (test_bit(BRCMF_VIF_STATUS_CONNECTED,
-			     &ifp->vif->sme_state)) {
-			brcmf_bss_roaming_done(cfg, ifp->ndev, e);
-		} else {
-			brcmf_bss_connect_done(cfg, ifp->ndev, e, true);
-			brcmf_net_setcarrier(ifp, true);
-		}
+			     &ifp->vif->sme_state))
+			return brcmf_bss_roaming_done(cfg, ifp->ndev, e);
+
+		guard(mutex)(&ifp->vif->roam_lock);
+		if (!test_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state))
+			return 0;
+
+		brcmf_bss_connect_done(cfg, ifp->ndev, e, true);
+		brcmf_net_setcarrier(ifp, true);
 	}
 
 	return 0;
