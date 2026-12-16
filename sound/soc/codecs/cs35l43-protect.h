@@ -83,6 +83,8 @@ struct cs35l43_protection {
 	bool ready;
 	bool tdm_running;
 	bool sleep_prepared;
+	u32 sleep_ram_count;
+	u64 cal_tag;
 	bool initialized;
 	bool playing;
 	bool play_attempted;
@@ -1432,9 +1434,11 @@ static int prot_init(struct cs35l43_private *amp)
 		phase = "calibration persistence";
 		ret = prot_cal_word(dsp, in.resistance, false);
 	}
-	memzero_explicit(&in, sizeof(in));
 	if (!ret)
 		ret = p->error;
+	if (!ret)
+		p->cal_tag = siphash_1u32(in.resistance, &rango_cal_key);
+	memzero_explicit(&in, sizeof(in));
 	if (!ret) {
 		p->ready = true;
 		dev_info(dev, "cold preload verified, calibration matched twice\n");

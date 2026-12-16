@@ -45,6 +45,7 @@
 #include <linux/timekeeping.h>
 #include <linux/preempt.h>
 #include <linux/random.h>
+#include <linux/siphash.h>
 #include <linux/sched.h>
 #include <linux/smp.h>
 
@@ -66,8 +67,12 @@ static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43);
 /* Stream generation, random per boot: a stale guard can never match. */
 static atomic64_t rango_generation = ATOMIC64_INIT(1);
 
+/* Keep a keyed equality check, not a second copy of either calibration. */
+static siphash_key_t rango_cal_key;
+
 void cs35l43_generation_init(void)
 {
+	get_random_bytes(&rango_cal_key, sizeof(rango_cal_key));
 	atomic64_set(&rango_generation, get_random_u64() >> 1);
 }
 
@@ -5735,7 +5740,7 @@ static int cs35l43_sleep_check(struct cs35l43_private *amp)
 	ret = cs35l43_verify_off(map);
 	if (ret) {
 		amp->amp_powered = true;
-		return cs35l43_sleep_fault(amp, ret);
+		return ret;
 	}
 
 	if (!amp->protection->ready)
@@ -5746,12 +5751,104 @@ static int cs35l43_sleep_check(struct cs35l43_private *amp)
 	      prot_expect(map, CS35L43_DSP1_CCM_CORE_CONTROL, U32_MAX, 0x81) ?:
 	      prot_expect(map, CS35L43_IRQ1_EINT_1, GENMASK(29, 18), 0) ?:
 	      prot_expect(map, CS35L43_IRQ1_EINT_3, 0x400c1, 0);
-	return ret ? cs35l43_sleep_fault(amp, ret) : 0;
+	return ret;
+}
+
+/* Check standby retention via the private uncached map. Do not wake a sleeping
+ * DSP here or replay its cache. The caller has proved power and outputs.
+ */
+static int cs35l43_sleep_dsp(struct cs35l43_protection *p, bool warm, bool resume)
+{
+	const u32 count_reg = CS35L43_DSP1_XMEM_UNPACKED24_0 + 4 * 0x48f;
+	struct prot_window w;
+	u32 count, value = 0;
+	int ret;
+
+	ret = prot_preloaded(p) ?: prot_live(p) ?: prot_window_read(p, &w);
+	if (ret)
+		return ret;
+	if (w.state != CS35L43_AUDIO_STATE_READY || w.last != (warm ? PROT_LAST_PAUSE : 0))
+		return -EPROTO;
+
+	ret = regmap_read(p->dsp.regmap, count_reg, &count);
+	if (ret)
+		return ret;
+	if (resume && count != p->sleep_ram_count)
+		return -ESTALE;
+	if (!resume)
+		p->sleep_ram_count = count;
+
+	scoped_guard(mutex, &p->dsp.pwr_lock) {
+		ret = cs_dsp_read_data_word(&p->dsp, WMFW_ADSP2_XM, CAL_ADDR, &value);
+	}
+	if (!ret && siphash_1u32(value, &rango_cal_key) != p->cal_tag)
+		ret = -EBADMSG;
+	memzero_explicit(&value, sizeof(value));
+	return ret;
+}
+
+/* The first prepare and last complete can belong to either codec, even
+ * the same one on partial unwind. Never reconstruct a history from the
+ * last command alone. Keep both starts blocked throughout the interval.
+ */
+static u64 rango_sleep_gen;
+static bool rango_sleep_warm;
+static bool rango_sleep_saved;
+
+static int cs35l43_sleep_pair(bool resume)
+{
+	u64 gen = atomic64_read(&rango_generation);
+	bool warm;
+	int i, ret;
+
+	lockdep_assert_held(&rango_lock);
+	if (!rango_amps[0] || !rango_amps[1])
+		return -ENODEV;
+	if (resume && gen != rango_sleep_gen)
+		return -ESTALE;
+	warm = resume ? rango_sleep_warm : READ_ONCE(rango_amps[0]->protection->rested);
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		struct cs35l43_private *a = rango_amps[i];
+		struct cs35l43_protection *p = a->protection;
+
+		if (a->low_pwr_mode != CS35L43_LOW_PWR_MODE_STANDBY ||
+		    a->amp_requested || a->amp_powered || a->clock_ready ||
+		    a->clock_pending || a->clock_stopping || p->tdm_running ||
+		    p->playing || p->pup_pending || p->off_error ||
+		    READ_ONCE(p->rested) != (warm && !resume) || p->applied != warm)
+			return -EPROTO;
+		ret = cs35l43_sleep_check(a);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		ret = cs35l43_sleep_dsp(rango_amps[i]->protection, warm, resume);
+		if (ret)
+			return ret;
+	}
+
+	guard(mutex)(&rango_irq_lock);
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
+		ret = cs35l43_sleep_check(rango_amps[i]);
+		if (ret)
+			return ret;
+	}
+	if (gen != atomic64_read(&rango_generation) || atomic_read(&rango_irq_error) ||
+	    cs35l43_cutoff_armed() || cs35l43_cutoff_latched())
+		return -EIO;
+	if (!resume) {
+		rango_sleep_gen = gen;
+		rango_sleep_warm = warm;
+	}
+	for (i = 0; i < ARRAY_SIZE(rango_amps); i++)
+		WRITE_ONCE(rango_amps[i]->protection->rested, resume && warm);
+	return 0;
 }
 
 /* System sleep is idle-only until the card can quiesce active streams. */
 static int cs35l43_sleep_enter(struct cs35l43_private *amp)
 {
+	bool pair = true;
 	int i, ret;
 
 	guard(mutex)(&rango_lock);
@@ -5760,15 +5857,37 @@ static int cs35l43_sleep_enter(struct cs35l43_private *amp)
 	for (i = 0; i < ARRAY_SIZE(rango_amps); i++) {
 		struct cs35l43_private *a = rango_amps[i];
 
-		if (a && (a->amp_requested || a->amp_powered || a->clock_ready ||
-			  a->protection->tdm_running || a->protection->playing ||
-			  a->protection->pup_pending || a->protection->off_error))
+		if (!a) {
+			pair = false;
+			continue;
+		}
+		if (a->amp_requested || a->amp_powered || a->clock_ready ||
+		    a->clock_pending || a->clock_stopping ||
+		    a->protection->tdm_running || a->protection->playing ||
+		    a->protection->pup_pending || a->protection->off_error)
 			return -EBUSY;
+		if (!a->protection->ready || a->protection->error ||
+		    (a->protection->applied && !READ_ONCE(a->protection->rested)))
+			pair = false;
 	}
 
-	ret = cs35l43_sleep_check(amp);
+	if (!cs35l43_member(amp) || amp->protection->sleep_prepared)
+		return -EBUSY;
+	if (prot_sleeping()) {
+		ret = cs35l43_sleep_check(amp);
+	} else {
+		/* No usable pair before sleep: keep output and IRQ checks,
+		 * never grant a warm history or touch uninitialized DSP RAM.
+		 */
+		rango_sleep_saved = pair;
+		if (!pair)
+			for (i = 0; i < ARRAY_SIZE(rango_amps); i++)
+				if (rango_amps[i])
+					WRITE_ONCE(rango_amps[i]->protection->rested, false);
+		ret = pair ? cs35l43_sleep_pair(false) : cs35l43_sleep_check(amp);
+	}
 	if (ret)
-		return ret;
+		return cs35l43_sleep_fault(amp, ret);
 
 	/* Mask only this idle chip. Do not clear any pending fault. */
 	ret = cs35l43_protect_irqs(amp->regmap, true);
@@ -5777,7 +5896,6 @@ static int cs35l43_sleep_enter(struct cs35l43_private *amp)
 		return cs35l43_sleep_fault(amp, ret);
 	}
 
-	WRITE_ONCE(amp->protection->rested, false);
 	WRITE_ONCE(amp->protection->sleep_prepared, true);
 	return 0;
 }
@@ -5793,12 +5911,18 @@ static void cs35l43_sleep_complete(struct device *dev)
 		return;
 	/* Inspect the latches before the handler can acknowledge them. */
 	ret = cs35l43_sleep_check(amp);
-	if (ret)
-		dev_err(dev, "speaker retention unverified: %d\n", ret);
 	WRITE_ONCE(amp->protection->sleep_prepared, false);
-	ret = cs35l43_protect_irqs(amp->regmap, false);
-	if (ret)
+	ret = cs35l43_protect_irqs(amp->regmap, false) ?: ret;
+	if (!ret && !prot_sleeping() && rango_sleep_saved) {
+		ret = cs35l43_sleep_pair(true);
+		if (!ret)
+			dev_info(dev, "retention pair verified warm=%d irqs=restored\n",
+				 rango_sleep_warm);
+	}
+	if (ret) {
+		dev_err(dev, "speaker retention unverified: %d\n", ret);
 		cs35l43_sleep_fault(amp, ret);
+	}
 }
 
 static int cs35l43_sleep_prepare(struct device *dev)
