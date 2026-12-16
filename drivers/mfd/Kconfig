@@ -507,6 +507,15 @@ config MFD_DA9150
 	  Additional drivers must be enabled in order to use the specific
 	  features of the device.
 
+config MFD_DA9188
+	tristate "Dialog Semiconductor DA9188/DA9189 CPM PMIC Support"
+	depends on GOOGLE_MBA_CPM_INTERFACE && OF
+	select MFD_CORE
+	default GOOGLE_MBA_CPM_INTERFACE
+	help
+	  Say yes here for support for the DA9188 and DA9189 PMICs managed
+	  through the Google Tensor CPM mailbox service.
+
 config MFD_DLN2
 	tristate "Diolan DLN2 support"
 	select MFD_CORE
