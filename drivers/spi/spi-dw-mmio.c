@@ -446,7 +446,7 @@ static int dw_spi_google_init(struct platform_device *pdev,
 	dwsmmio->platform_resume = dw_spi_google_resume;
 	dws->set_cs = dw_spi_google_set_cs;
 	dws->restore_pins = dw_spi_google_restore_pins;
-	return 0;
+	return dw_spi_google_restore_pins(dws);
 }
 
 static int dw_spi_mmio_probe(struct platform_device *pdev)
