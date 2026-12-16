@@ -54,4 +54,13 @@ config SPMI_MTK_PMIF
 	  This is required for communicating with Mediatek PMICs and
 	  other devices that have the SPMI interface.
 
+config SPMI_SMARTDV
+	tristate "SmartDV SPMI Controller"
+	depends on HAS_IOMEM
+	depends on ARCH_EXYNOS || ARM64 || COMPILE_TEST
+	default ARCH_EXYNOS
+	help
+	  Say Y here to enable support for the SmartDV SPMI master
+	  controller found on Google Laguna (Tensor G5) SoCs.
+
 endif
