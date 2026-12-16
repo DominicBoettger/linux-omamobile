@@ -53,14 +53,13 @@ config TYPEC_TCPCI_MAXIM
 	  with Type-C Port Controller Manager.
 
 config TYPEC_TCPCI_MAXIM_SPMI
-	tristate "Maxim MAX77779 SPMI Type-C sink driver"
+	tristate "Maxim MAX77779 SPMI Type-C controller"
 	depends on SPMI && OF
+	default ARCH_EXYNOS
 	select REGMAP_SPMI
 	help
-	  Support the MAX77779 Type-C controller on an SPMI bus in
-	  USB2 sink mode. Its local USB session is enabled after the
-	  data switch and VBUS are verified. USB Power Delivery is
-	  disabled for this configuration.
+	  Support the MAX77779 Type-C controller on an SPMI bus in USB2 sink
+	  mode or serialized thermal CC isolation mode.
 
 endif # TYPEC_TCPCI
 
