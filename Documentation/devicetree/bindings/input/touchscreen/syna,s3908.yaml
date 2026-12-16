@@ -20,7 +20,9 @@ allOf:
 
 properties:
   compatible:
-    const: syna,s3908
+    enum:
+      - syna,s3908
+      - synaptics,tcm-spi
 
   reg:
     maxItems: 1
@@ -38,6 +40,20 @@ properties:
   avdd-supply:
     description: 3.3 V analog supply
 
+  power-delay-ms:
+    description: Delay in milliseconds after enabling power rails before reset.
+
+  reset-active-ms:
+    description: Active reset pulse duration in milliseconds.
+
+  reset-delay-ms:
+    description: Delay in milliseconds waiting for TouchComm identify after reset.
+
+  panel:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optional DRM panel phandle for panel-follower power gating.
+
+  rx-sample-delay-ns: true
   spi-max-frequency: true
   touchscreen-inverted-x: true
   touchscreen-inverted-y: true
