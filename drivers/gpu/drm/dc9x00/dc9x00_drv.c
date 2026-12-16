@@ -1693,9 +1693,7 @@ static int dc9x00_display_regs_show(struct seq_file *m, void *data)
 		{ "DSI2H_PHY_STATUS", 0x108 },
 		{ "DSI2H_IPI_COLOR", 0x300 },
 		{ "DSI2H_IPI_PIX_PKT", 0x344 },
-		{ "DSI2H_INT_ST_PHY", 0x400 },
-		{ "DSI2H_INT_ST_TO", 0x410 },
-		{ "DSI2H_INT_ST_IPI", 0x430 },
+		{ "DSI2H_INT_ST_MAIN", 0x400 },
 	};
 	struct dc9x00_drm *priv = m->private;
 	void __iomem *smmu_regs;

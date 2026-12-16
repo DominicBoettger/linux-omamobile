@@ -76,16 +76,12 @@ static inline struct dw_dsi2h *bridge_to_dsi2h(struct drm_bridge *bridge)
 
 static void dw_dsi2h_dump_diag(struct dw_dsi2h *ctx, const char *ctx_str)
 {
-	dev_err(ctx->dev,
-		"DSI2H %s: core=%#x mode=%#x phy=%#x int_main=%#x int_phy=%#x int_to=%#x int_cri=%#x\n",
-		ctx_str,
-		readl(ctx->regs + DSI2H_CORE_STATUS),
+	/* The IRQ handler owns the group status reads. */
+	dev_err(ctx->dev, "DSI2H %s: core=%#x mode=%#x phy=%#x main=%#x\n",
+		ctx_str, readl(ctx->regs + DSI2H_CORE_STATUS),
 		readl(ctx->regs + DSI2H_MODE_STATUS),
 		readl(ctx->regs + DSI2H_PHY_STATUS),
-		readl(ctx->regs + DSI2H_INT_ST_MAIN),
-		readl(ctx->regs + DSI2H_INT_ST_PHY),
-		readl(ctx->regs + DSI2H_INT_ST_TO),
-		readl(ctx->regs + DSI2H_INT_ST_CRI));
+		readl(ctx->regs + DSI2H_INT_ST_MAIN));
 }
 
 static int dw_dsi2h_set_op_mode(struct dw_dsi2h *ctx, u32 mode)
@@ -731,13 +727,24 @@ int dw_dsi2h_switch_rate(struct drm_bridge *bridge, const struct drm_display_mod
 static irqreturn_t dw_dsi2h_irq(int irq, void *data)
 {
 	struct dw_dsi2h *ctx = data;
-	u32 st = readl(ctx->regs + DSI2H_INT_ST_MAIN);
+	u32 st, value;
+	unsigned int i;
 
-	if (!st)
+	if (pm_runtime_get_if_active(ctx->dev) <= 0)
 		return IRQ_NONE;
 
-	dev_dbg_ratelimited(ctx->dev, "DSI2H INT_ST_MAIN=%#x\n", st);
-	return IRQ_HANDLED;
+	st = readl(ctx->regs + DSI2H_INT_ST_MAIN) & GENMASK(5, 0);
+	for (i = 0; i < 6; i++) {
+		if (!(st & BIT(i)))
+			continue;
+		value = readl(ctx->regs + DSI2H_INT_ST_PHY + 4 * i);
+		if (i == 2)
+			dev_info_ratelimited(ctx->dev, "ACK report=%#x\n", value);
+		else
+			dev_dbg_ratelimited(ctx->dev, "group %u=%#x\n", i, value);
+	}
+	pm_runtime_put(ctx->dev);
+	return st ? IRQ_HANDLED : IRQ_NONE;
 }
 
 static void dw_dsi2h_host_unregister_action(void *data)
