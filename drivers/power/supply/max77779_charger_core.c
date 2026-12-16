@@ -16,16 +16,19 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
-#include <linux/i2c.h>
+#include <linux/device.h>
+#include <linux/export.h>
 #include <linux/jiffies.h>
-#include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/power_supply.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/regulator/driver.h>
 #include <linux/workqueue.h>
+
+#include "max77779_charger.h"
 
 #define MAX77779_CHG_INT_OK		0xb6
 #define  MAX77779_CHGIN_OK		BIT(6)
@@ -88,14 +91,22 @@ static bool max77779_charger_writeable(struct device *dev, unsigned int reg)
 	return reg == MAX77779_CHG_CNFG_00;
 }
 
-static const struct regmap_config max77779_charger_regmap = {
-	.reg_bits = 8,
-	.val_bits = 8,
-	.max_register = MAX77779_CHG_CNFG_09,
-	.readable_reg = max77779_charger_readable,
-	.writeable_reg = max77779_charger_writeable,
-	.cache_type = REGCACHE_NONE,
-};
+#define MAX77779_CHARGER_REGMAP_CONFIG(_reg_bits) {	\
+	.reg_bits = (_reg_bits),			\
+	.val_bits = 8,					\
+	.max_register = MAX77779_CHG_CNFG_09,		\
+	.readable_reg = max77779_charger_readable,	\
+	.writeable_reg = max77779_charger_writeable,	\
+	.cache_type = REGCACHE_NONE,			\
+}
+
+const struct regmap_config max77779_charger_regmap =
+	MAX77779_CHARGER_REGMAP_CONFIG(8);
+EXPORT_SYMBOL_GPL(max77779_charger_regmap);
+
+const struct regmap_config max77779_charger_spmi_regmap =
+	MAX77779_CHARGER_REGMAP_CONFIG(16);
+EXPORT_SYMBOL_GPL(max77779_charger_spmi_regmap);
 
 /* CHG_CNFG_00 is not behind CHGPROT (unlike CNFG_01, 03, 07-08 and 13 on). */
 static int max77779_charger_set_mode(struct max77779_charger *chg,
@@ -194,6 +205,22 @@ static int max77779_charger_get_property(struct power_supply *psy,
 			return ret;
 		val->intval = !!(v & MAX77779_INPUT_OK);
 		return 0;
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		if (READ_ONCE(chg->otg)) {
+			val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+			return 0;
+		}
+		ret = regmap_read(chg->map, MAX77779_CHG_INT_OK, &v);
+		if (ret)
+			return ret;
+		/*
+		 * This minimal driver does not classify cable types; report
+		 * any wired CHGIN input as a Standard Downstream Port.
+		 */
+		val->intval = (v & MAX77779_CHGIN_OK) ?
+			      POWER_SUPPLY_USB_TYPE_SDP :
+			      POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		return 0;
 	case POWER_SUPPLY_PROP_STATUS:
 		if (READ_ONCE(chg->otg)) {
 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
@@ -276,6 +303,7 @@ static int max77779_charger_property_is_writeable(struct power_supply *psy,
 
 static const enum power_supply_property max77779_charger_props[] = {
 	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_USB_TYPE,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_CHARGE_TYPE,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
@@ -286,6 +314,8 @@ static const enum power_supply_property max77779_charger_props[] = {
 static const struct power_supply_desc max77779_charger_desc = {
 	.name = "max77779-charger",
 	.type = POWER_SUPPLY_TYPE_USB,
+	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
+		     BIT(POWER_SUPPLY_USB_TYPE_SDP),
 	.properties = max77779_charger_props,
 	.num_properties = ARRAY_SIZE(max77779_charger_props),
 	.get_property = max77779_charger_get_property,
@@ -454,12 +484,11 @@ static void max77779_charger_cancel_poll(void *data)
 	cancel_delayed_work_sync(&chg->poll);
 }
 
-static int max77779_charger_probe(struct i2c_client *client)
+int max77779_charger_probe(struct device *dev, struct regmap *map)
 {
 	struct power_supply_config cfg = {};
 	struct regulator_config rcfg = {};
 	struct regulator_dev *rdev;
-	struct device *dev = &client->dev;
 	struct max77779_charger *chg;
 	unsigned int mode;
 	int ret;
@@ -469,7 +498,8 @@ static int max77779_charger_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	chg->dev = dev;
-	i2c_set_clientdata(client, chg);
+	chg->map = map;
+	dev_set_drvdata(dev, chg);
 	chg->behaviour = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
 	chg->last = ~0U;
 	INIT_DELAYED_WORK(&chg->poll, max77779_charger_poll);
@@ -477,10 +507,6 @@ static int max77779_charger_probe(struct i2c_client *client)
 	ret = devm_mutex_init(dev, &chg->lock);
 	if (ret)
 		return ret;
-
-	chg->map = devm_regmap_init_i2c(client, &max77779_charger_regmap);
-	if (IS_ERR(chg->map))
-		return PTR_ERR(chg->map);
 
 	ret = regmap_read(chg->map, MAX77779_CHG_CNFG_00, &mode);
 	if (ret)
@@ -552,38 +578,19 @@ static int max77779_charger_probe(struct i2c_client *client)
 	queue_delayed_work(system_freezable_wq, &chg->poll, 0);
 	return 0;
 }
+EXPORT_SYMBOL_GPL(max77779_charger_probe);
 
 /* Don't let an inhibit outlive the system: reboot with charging on. */
-static void max77779_charger_shutdown(struct i2c_client *client)
+void max77779_charger_shutdown(struct device *dev)
 {
-	struct max77779_charger *chg = i2c_get_clientdata(client);
+	struct max77779_charger *chg = dev_get_drvdata(dev);
 
+	if (!chg)
+		return;
 	cancel_delayed_work_sync(&chg->poll);
 	max77779_charger_restore(chg);
 }
-
-static const struct of_device_id max77779_charger_of_match[] = {
-	{ .compatible = "maxim,max77779-charger" },
-	{ }
-};
-MODULE_DEVICE_TABLE(of, max77779_charger_of_match);
-
-static const struct i2c_device_id max77779_charger_id[] = {
-	{ "max77779-charger" },
-	{ }
-};
-MODULE_DEVICE_TABLE(i2c, max77779_charger_id);
-
-static struct i2c_driver max77779_charger_driver = {
-	.driver = {
-		.name = "max77779-charger",
-		.of_match_table = max77779_charger_of_match,
-	},
-	.probe = max77779_charger_probe,
-	.shutdown = max77779_charger_shutdown,
-	.id_table = max77779_charger_id,
-};
-module_i2c_driver(max77779_charger_driver);
+EXPORT_SYMBOL_GPL(max77779_charger_shutdown);
 
 MODULE_DESCRIPTION("Maxim MAX77779 battery charger status and charge inhibit");
 MODULE_LICENSE("GPL");

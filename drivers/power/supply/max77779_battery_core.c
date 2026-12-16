@@ -6,7 +6,8 @@
 
 #include <linux/bits.h>
 #include <linux/delay.h>
-#include <linux/i2c.h>
+#include <linux/device.h>
+#include <linux/export.h>
 #include <linux/limits.h>
 #include <linux/math.h>
 #include <linux/math64.h>
@@ -15,6 +16,8 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
+
+#include "max77779_battery.h"
 
 #define MAX77779_STATUS		0x00
 #define MAX77779_HIBCFG		0x02
@@ -48,8 +51,7 @@
 #define MAX77779_LDMDL		BIT(15)
 #define MAX77779_USR_LOCKS	GENMASK(3, 1)	/* NLOCK, VLOCK, RLOCK */
 
-/* The gauge's non-volatile shadow registers, at a second I2C address */
-#define MAX77779_NVM_ADDR	0x37
+/* The gauge's non-volatile shadow registers */
 #define MAX77779_N_ICHGTERM	0x9c
 #define MAX77779_N_FILTERCFG	0x9d
 #define MAX77779_N_MODELCFG	0x9e
@@ -72,11 +74,6 @@
 #define MAX77779_N_VEMPTY	0xc6
 #define MAX77779_N_THERMCFG	0xca
 #define MAX77779_N_MODELCFG_REFRESH	BIT(15)
-
-/* The PMIC function of the same chip, a second I2C address */
-#define MAX77779_PMIC_ADDR	0x66
-#define MAX77779_PMIC_FW_REV	0x62
-#define MAX77779_PMIC_FW_SUB_REV	0x63
 
 #define MAX77779_MODEL_WORDS	(MAX77779_MODEL_END - MAX77779_MODEL + 1)
 #define MAX77779_HIBCFG_DEFAULT	0x0909
@@ -185,15 +182,23 @@ static bool max77779_writeable(struct device *dev, unsigned int reg)
 	}
 }
 
-static const struct regmap_config max77779_regmap = {
-	.reg_bits = 8,
-	.val_bits = 16,
-	.val_format_endian = REGMAP_ENDIAN_LITTLE,
-	.max_register = MAX77779_USR,
-	.readable_reg = max77779_readable,
-	.writeable_reg = max77779_writeable,
-	.cache_type = REGCACHE_NONE,
-};
+#define MAX77779_BATTERY_REGMAP_CONFIG(_reg_bits) {	\
+	.reg_bits = (_reg_bits),			\
+	.val_bits = 16,					\
+	.val_format_endian = REGMAP_ENDIAN_LITTLE,	\
+	.max_register = MAX77779_USR,			\
+	.readable_reg = max77779_readable,		\
+	.writeable_reg = max77779_writeable,		\
+	.cache_type = REGCACHE_NONE,			\
+}
+
+const struct regmap_config max77779_regmap =
+	MAX77779_BATTERY_REGMAP_CONFIG(8);
+EXPORT_SYMBOL_GPL(max77779_regmap);
+
+const struct regmap_config max77779_spmi_regmap =
+	MAX77779_BATTERY_REGMAP_CONFIG(16);
+EXPORT_SYMBOL_GPL(max77779_spmi_regmap);
 
 static bool max77779_nvm_reg(struct device *dev, unsigned int reg)
 {
@@ -214,7 +219,7 @@ static bool max77779_nvm_reg(struct device *dev, unsigned int reg)
 	}
 }
 
-static const struct regmap_config max77779_nvm_regmap = {
+const struct regmap_config max77779_nvm_regmap = {
 	.name = "nvm",
 	.reg_bits = 8,
 	.val_bits = 16,
@@ -224,6 +229,7 @@ static const struct regmap_config max77779_nvm_regmap = {
 	.writeable_reg = max77779_nvm_reg,
 	.cache_type = REGCACHE_NONE,
 };
+EXPORT_SYMBOL_GPL(max77779_nvm_regmap);
 
 /*
  * After the pack ran flat the gauge restarts with POR set. Without a model in
@@ -606,10 +612,11 @@ lock:
  * apart; a failed load leaves POR set and the gauge reported as without a
  * model. The NVM address is claimed only for the load.
  */
-static void max77779_load_model(struct max77779_battery *battery, struct i2c_client *client)
+static void max77779_load_model(struct max77779_battery *battery,
+				const struct max77779_battery_bus_ops *bus_ops)
 {
-	struct i2c_client *nvm_client;
 	struct regmap *nvm;
+	void *nvm_ctx = NULL;
 	unsigned int status;
 	int i, ret;
 
@@ -626,17 +633,13 @@ static void max77779_load_model(struct max77779_battery *battery, struct i2c_cli
 		dev_err(battery->dev, "firmware revision unknown: battery model not loaded\n");
 		return;
 	}
-
-	nvm_client = i2c_new_dummy_device(client->adapter, MAX77779_NVM_ADDR);
-	if (IS_ERR(nvm_client)) {
-		dev_err(battery->dev, "NVM address unavailable: %pe\n", nvm_client);
+	if (!bus_ops || !bus_ops->alloc_nvm_regmap || !bus_ops->free_nvm_regmap)
 		return;
-	}
-	nvm = regmap_init_i2c(nvm_client, &max77779_nvm_regmap);
+
+	nvm = bus_ops->alloc_nvm_regmap(battery->dev, &nvm_ctx);
 	if (IS_ERR(nvm)) {
-		ret = PTR_ERR(nvm);
 		dev_err(battery->dev, "NVM regmap: %pe\n", nvm);
-		goto out;
+		return;
 	}
 
 	for (i = 1; i <= MAX77779_LOAD_ATTEMPTS; i++) {
@@ -649,9 +652,7 @@ static void max77779_load_model(struct max77779_battery *battery, struct i2c_cli
 		if (i < MAX77779_LOAD_ATTEMPTS)
 			msleep(1000);
 	}
-	regmap_exit(nvm);
-out:
-	i2c_unregister_device(nvm_client);
+	bus_ops->free_nvm_regmap(nvm, nvm_ctx);
 
 	if (ret)
 		return;
@@ -809,6 +810,18 @@ static int max77779_get_property(struct power_supply *supply,
 			break;
 		}
 	}
+	switch (property) {
+	case POWER_SUPPLY_PROP_CHARGE_NOW:
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+	case POWER_SUPPLY_PROP_CURRENT_AVG:
+		if (!battery->rsense)
+			return -ENODATA;
+		break;
+	default:
+		break;
+	}
 	ret = regmap_read(battery->map, reg, &raw);
 	if (ret)
 		return ret;
@@ -902,26 +915,26 @@ static void max77779_cancel_poll(void *data)
  * on revision 1 below subrevision 15, and its model load depends on the
  * revision too. Unknown firmware: no temperature and no model load.
  */
-static bool max77779_temp_valid(struct max77779_battery *battery, struct i2c_client *client)
+static bool max77779_temp_valid(struct max77779_battery *battery,
+				const struct max77779_battery_bus_ops *bus_ops)
 {
-	union i2c_smbus_data rev, sub;
+	u8 rev, sub;
 
-	if (i2c_smbus_xfer(client->adapter, MAX77779_PMIC_ADDR, 0, I2C_SMBUS_READ,
-			   MAX77779_PMIC_FW_REV, I2C_SMBUS_BYTE_DATA, &rev) ||
-	    i2c_smbus_xfer(client->adapter, MAX77779_PMIC_ADDR, 0, I2C_SMBUS_READ,
-			   MAX77779_PMIC_FW_SUB_REV, I2C_SMBUS_BYTE_DATA, &sub))
+	if (!bus_ops || !bus_ops->read_fw_rev ||
+	    bus_ops->read_fw_rev(battery->dev, &rev, &sub))
 		return false;
-	battery->fw_rev = rev.byte;
-	battery->fw_sub_rev = sub.byte;
+
+	battery->fw_rev = rev;
+	battery->fw_sub_rev = sub;
 	battery->fw_valid = true;
-	dev_dbg(&client->dev, "Firmware %u.%u\n", rev.byte, sub.byte);
-	return rev.byte > 1 || (rev.byte == 1 && sub.byte >= 15);
+	dev_dbg(battery->dev, "Firmware %u.%u\n", rev, sub);
+	return rev > 1 || (rev == 1 && sub >= 15);
 }
 
-static int max77779_probe(struct i2c_client *client)
+int max77779_battery_probe(struct device *dev, struct regmap *map,
+			   const struct max77779_battery_bus_ops *bus_ops)
 {
 	struct power_supply_config config = {};
-	struct device *dev = &client->dev;
 	struct max77779_battery *battery;
 	u32 raw;
 	int ret;
@@ -930,25 +943,27 @@ static int max77779_probe(struct i2c_client *client)
 	if (!battery)
 		return -ENOMEM;
 	battery->dev = dev;
-	ret = device_property_read_u32(dev, "shunt-resistor-micro-ohms", &battery->rsense);
-	if (ret)
-		return dev_err_probe(dev, ret, "Sense resistor is required\n");
-	if (battery->rsense < 100 || battery->rsense > 100000)
-		return -EINVAL;
-	battery->map = devm_regmap_init_i2c(client, &max77779_regmap);
-	if (IS_ERR(battery->map))
-		return PTR_ERR(battery->map);
+	battery->map = map;
+	if (device_property_present(dev, "shunt-resistor-micro-ohms") ||
+	    (bus_ops && bus_ops->rsense_required)) {
+		ret = device_property_read_u32(dev, "shunt-resistor-micro-ohms",
+					       &battery->rsense);
+		if (ret)
+			return dev_err_probe(dev, ret, "Sense resistor is required\n");
+		if (battery->rsense < 100 || battery->rsense > 100000)
+			return -EINVAL;
+	}
 	ret = regmap_read(battery->map, MAX77779_DEVNAME, &raw);
 	if (ret)
 		return ret;
 	if ((raw >> 8) != 0x51 && (raw >> 8) != 0x62 && (raw >> 8) != 0x63)
 		return -ENODEV;
-	battery->temp_valid = max77779_temp_valid(battery, client);
+	battery->temp_valid = max77779_temp_valid(battery, bus_ops);
 	/* A bad model is reported and ignored: the battery is still reported. */
 	ret = max77779_parse_model(battery);
 	if (ret == -ENOMEM)
 		return ret;
-	max77779_load_model(battery, client);
+	max77779_load_model(battery, bus_ops);
 	ret = max77779_ready(battery, &raw);
 	if (ret)
 		return dev_err_probe(dev, ret, "Firmware model is not ready\n");
@@ -969,28 +984,7 @@ static int max77779_probe(struct i2c_client *client)
 		 battery->temp_valid ? "reported" : "withheld (firmware unknown or uncalibrated)");
 	return 0;
 }
-
-static const struct of_device_id max77779_of_match[] = {
-	{ .compatible = "maxim,max77779-fg" },
-	{}
-};
-MODULE_DEVICE_TABLE(of, max77779_of_match);
-
-static const struct i2c_device_id max77779_ids[] = {
-	{ "max77779-battery" },
-	{}
-};
-MODULE_DEVICE_TABLE(i2c, max77779_ids);
-
-static struct i2c_driver max77779_driver = {
-	.driver = {
-		.name = "max77779-battery",
-		.of_match_table = max77779_of_match,
-	},
-	.probe = max77779_probe,
-	.id_table = max77779_ids,
-};
-module_i2c_driver(max77779_driver);
+EXPORT_SYMBOL_GPL(max77779_battery_probe);
 
 MODULE_DESCRIPTION("MAX77779 fuel gauge, with the battery model loaded after a power-on reset");
 MODULE_LICENSE("GPL");
