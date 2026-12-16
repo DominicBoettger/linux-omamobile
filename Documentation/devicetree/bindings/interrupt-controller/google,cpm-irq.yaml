@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/interrupt-controller/google,cpm-irq.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Tensor G5 (Laguna) CPM MBA Interrupt Controller
+
+maintainers:
+  - Ryan Saari <ryan@smokyproduct.co>
+
+description: |
+  Virtual interrupt controller forwarding CPM firmware-managed interrupt events
+  over the google,mba-cpm-iface mailbox interface to Linux consumers (such as
+  the DA9188 PMIC RTC).
+
+properties:
+  compatible:
+    const: google,cpm-irq
+
+  interrupt-controller: true
+
+  '#interrupt-cells':
+    const: 2
+
+  mboxes:
+    maxItems: 1
+
+  mba-dest-channel:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: CPM mailbox channel identifier used for interrupt requests.
+
+  mba-dest-service-id:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: CPM service identifier registered for async interrupt events.
+
+required:
+  - compatible
+  - interrupt-controller
+  - '#interrupt-cells'
+  - mboxes
+  - mba-dest-channel
+
+additionalProperties: false
+
+examples:
+  - |
+    interrupt-controller {
+        compatible = "google,cpm-irq";
+        interrupt-controller;
+        #interrupt-cells = <2>;
+        mboxes = <&goog_mba_cpm_iface>;
+        mba-dest-channel = <0x6e>;
+        mba-dest-service-id = <0x6e>;
+    };

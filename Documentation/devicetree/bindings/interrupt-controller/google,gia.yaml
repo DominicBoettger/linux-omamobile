@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/interrupt-controller/google,gia.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Tensor G5 (Laguna) Generic Interrupt Aggregator (GIA / SGIA)
+
+maintainers:
+  - Ryan Saari <ryan@smokyproduct.co>
+
+description: |
+  Google Generic Interrupt Aggregator (GIA) and Shared GIA (SGIA) controllers
+  combining subsystem level and pulse interrupts into upstream GIC SPI or
+  cascaded GIA interrupt lines on Tensor G5 (Laguna).
+
+properties:
+  compatible:
+    enum:
+      - google,level-gia
+      - google,level-sgia
+      - google,wide-level-gia
+      - google,wide-level-sgia
+      - google,pulse-gia
+      - google,pulse-sgia
+
+  reg:
+    maxItems: 1
+
+  reg-names:
+    maxItems: 1
+
+  interrupt-controller: true
+
+  '#interrupt-cells':
+    const: 1
+
+  interrupts:
+    minItems: 1
+    maxItems: 32
+
+  interrupts-extended:
+    minItems: 1
+    maxItems: 32
+
+  nr-irq-chips:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 8
+    description: Number of 32-bit GIA register banks grouped in a wide GIA.
+
+  next-bank-offset:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Byte stride between consecutive banks in a wide GIA.
+
+  power-domains:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - interrupt-controller
+  - '#interrupt-cells'
+
+oneOf:
+  - required:
+      - interrupts
+  - required:
+      - interrupts-extended
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    interrupt-controller@3a160000 {
+        compatible = "google,level-gia";
+        interrupt-controller;
+        #interrupt-cells = <1>;
+        reg = <0x0 0x3a160000 0x0 0x10>;
+        interrupts = <GIC_SPI 700 IRQ_TYPE_LEVEL_HIGH 0>;
+    };
