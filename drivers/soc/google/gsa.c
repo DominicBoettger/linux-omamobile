@@ -859,6 +859,83 @@ int gsa_unload_aoc_fw_image(struct device *dev)
 EXPORT_SYMBOL_GPL(gsa_unload_aoc_fw_image);
 
 /**
+ * gsa_aoc_start() - start an authenticated AoC firmware image
+ * @dev: the GSA device, from gsa_get_device()
+ *
+ * Verifies the AoC is in the loaded state, issues GSA_AOC_START via Trusty
+ * or the mailbox fallback when aoc_cmd_mbox is set, and confirms RUNNING.
+ *
+ * Return: 0 on success, negative error otherwise.
+ */
+int gsa_aoc_start(struct device *dev)
+{
+	int state;
+
+	state = gsa_send_aoc_cmd(dev, GSA_AOC_GET_STATE);
+	if (state < 0)
+		return state;
+
+	if (state == GSA_AOC_STATE_RUNNING)
+		return 0;
+
+	if (state != GSA_AOC_STATE_LOADED) {
+		dev_err(dev, "AoC cannot start from state %d\n", state);
+		return -EINVAL;
+	}
+
+	state = gsa_send_aoc_cmd(dev, GSA_AOC_START);
+	if (state < 0)
+		return state;
+
+	if (state != GSA_AOC_STATE_RUNNING) {
+		dev_err(dev, "AoC start ended in unexpected state %d\n", state);
+		return -EIO;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(gsa_aoc_start);
+
+/**
+ * gsa_aoc_stop() - shut down and unload an AoC firmware image
+ * @dev: the GSA device, from gsa_get_device()
+ *
+ * Transitions a running/suspended AoC through GSA_AOC_SHUTDOWN and unlocks the
+ * carve-out via gsa_unload_aoc_fw_image(). Safe to call when already inactive.
+ *
+ * Return: 0 on success, negative error otherwise.
+ */
+int gsa_aoc_stop(struct device *dev)
+{
+	int state, ret;
+
+	state = gsa_send_aoc_cmd(dev, GSA_AOC_GET_STATE);
+	if (state < 0)
+		return state;
+
+	if (state == GSA_AOC_STATE_INACTIVE)
+		return 0;
+
+	if (state == GSA_AOC_STATE_RUNNING ||
+	    state == GSA_AOC_STATE_SUSPENDED) {
+		ret = gsa_send_aoc_cmd(dev, GSA_AOC_SHUTDOWN);
+		if (ret < 0)
+			return ret;
+	}
+
+	ret = gsa_unload_aoc_fw_image(dev);
+	if (ret && state != GSA_AOC_STATE_LOADED &&
+	    state != GSA_AOC_STATE_RUNNING &&
+	    state != GSA_AOC_STATE_SUSPENDED) {
+		if (gsa_send_aoc_cmd(dev, GSA_AOC_SHUTDOWN) >= 0)
+			ret = gsa_unload_aoc_fw_image(dev);
+	}
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(gsa_aoc_stop);
+
+/**
  * gsa_get_device() - find the GSA a client's "google,gsa" property names
  * @client: the client device
  *
@@ -872,6 +949,8 @@ struct device *gsa_get_device(struct device *client)
 	struct device_node *np;
 
 	np = of_parse_phandle(client->of_node, "google,gsa", 0);
+	if (!np)
+		np = of_parse_phandle(client->of_node, "gsa-device", 0);
 	if (!np)
 		return ERR_PTR(-ENODEV);
 
@@ -917,7 +996,9 @@ DEFINE_SHOW_ATTRIBUTE(gsa_sjtag_status);
 
 static const char *gsa_aoc_state_name(int state)
 {
-	static const char * const names[] = { "inactive", "loaded", "running" };
+	static const char * const names[] = {
+		"inactive", "loaded", "running", "suspended", "error"
+	};
 
 	return state >= 0 && state < ARRAY_SIZE(names) ? names[state] : "?";
 }
@@ -1030,9 +1111,12 @@ static int gsa_probe(struct platform_device *pdev)
 		if (ret)
 			return dev_err_probe(dev, ret, "failed to request IRQ\n");
 	} else if (device_property_present(dev, "mboxes")) {
-		ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
-		if (ret)
-			return ret;
+		ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(36));
+		if (ret) {
+			ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+			if (ret)
+				return ret;
+		}
 #if IS_ENABLED(CONFIG_MAILBOX)
 		gsa->mbox_cl.dev = dev;
 		gsa->mbox_cl.tx_block = true;
