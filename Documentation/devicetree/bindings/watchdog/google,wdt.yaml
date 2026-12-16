@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/watchdog/google,wdt.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Tensor SoC Watchdog Timer
+
+maintainers:
+  - Ryan Saari <ryan@smokyproduct.co>
+
+description: |
+  Hardware watchdog timer block on Google Tensor SoCs (including Laguna / G5)
+  using register-key locking and configurable expiry actions.
+
+allOf:
+  - $ref: watchdog.yaml#
+
+properties:
+  compatible:
+    const: google,wdt
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+
+  timeout-sec: true
+
+  wdt-handle:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optional phandle to a coupled watchdog instance.
+
+  expiry-action:
+    $ref: /schemas/types.yaml#/definitions/uint8
+    description: Hardware action code programmed on watchdog expiry.
+
+  key-unlock:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Register unlock key value.
+
+  key-lock:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Register lock key value.
+
+  use-syscore-pm:
+    type: boolean
+    description: Manage watchdog pause/resume across syscore suspend paths.
+
+required:
+  - compatible
+  - reg
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    watchdog@200c4000 {
+        compatible = "google,wdt";
+        reg = <0x0 0x200c4000 0x0 0x1000>;
+        clocks = <&oscillator>;
+        timeout-sec = <24>;
+        key-unlock = <0xc0ffee>;
+        key-lock = <0x0>;
+    };
