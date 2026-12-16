@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/gpio/google,da9188-gpio.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Tensor DA9188 PMIC GPIO and Virtual GPIO Controller
+
+maintainers:
+  - Peter Griffin <peter.griffin@linaro.org>
+  - Ryan Saari <ryan@smokyproduct.co>
+
+description: |
+  Physical GPIO and virtual GPIO controllers for the Dialog DA9188/DA9189 PMICs
+  exposed over the CPM mailbox interface on Google Tensor SoCs (19 physical
+  GPIOs and 31/32 virtual GPIOs).
+
+properties:
+  compatible:
+    enum:
+      - google,da9188-gpio
+      - google,da9188-vgpio
+
+  gpio-controller: true
+
+  '#gpio-cells':
+    const: 2
+
+  gpio-ranges:
+    maxItems: 1
+
+  mboxes:
+    maxItems: 1
+
+  mba-dest-channel:
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  ngpios:
+    minimum: 1
+    maximum: 32
+
+required:
+  - compatible
+  - gpio-controller
+  - '#gpio-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    cpm {
+        gpio {
+            compatible = "google,da9188-gpio";
+            gpio-controller;
+            #gpio-cells = <2>;
+            ngpios = <19>;
+        };
+
+        vgpio {
+            compatible = "google,da9188-vgpio";
+            gpio-controller;
+            #gpio-cells = <2>;
+            ngpios = <32>;
+        };
+    };

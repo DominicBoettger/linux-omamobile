@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/mfd/google,da9188mfd.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Tensor G5 (Laguna) Dialog DA9188 PMIC Multi-Function Device
+
+maintainers:
+  - Ryan Saari <ryan@smokyproduct.co>
+
+description: |
+  Multi-function device container exposing the CPM mailbox-backed regulator,
+  GPIO/vGPIO, and RTC sub-devices for the Dialog DA9188/DA9189 PMICs on
+  Google Tensor G5 (Laguna).
+
+properties:
+  compatible:
+    const: google,da9188mfd
+
+patternProperties:
+  "^(da9188-)?(regulator|gpio|vgpio|rtc)$":
+    type: object
+
+required:
+  - compatible
+
+additionalProperties: false
+
+examples:
+  - |
+    pmic {
+        compatible = "google,da9188mfd";
+    };
