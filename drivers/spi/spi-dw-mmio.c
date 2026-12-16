@@ -415,7 +415,6 @@ static int dw_spi_google_init(struct platform_device *pdev,
 {
 	struct dw_spi *dws = &dwsmmio->dws;
 	struct pinctrl *pinctrl;
-	int ret;
 
 	if (device_property_read_bool(&pdev->dev, "polling-busy-wait-mode"))
 		dws->irq = IRQ_NOTCONNECTED;
@@ -441,10 +440,8 @@ static int dw_spi_google_init(struct platform_device *pdev,
 		return dev_err_probe(&pdev->dev, PTR_ERR(dwsmmio->default_state) ?: -EINVAL,
 				     "missing default pin state\n");
 
-	/* The core may have selected default before domain activation. */
-	ret = dw_spi_google_resume(dwsmmio);
-	if (ret)
-		return ret;
+	if (!clk_set_rate(dwsmmio->clk, GOOGLE_SPI_MAX_CLK_HZ))
+		dws->max_freq = clk_get_rate(dwsmmio->clk);
 
 	dwsmmio->platform_resume = dw_spi_google_resume;
 	dws->set_cs = dw_spi_google_set_cs;
