@@ -127,3 +127,22 @@
 &watchdog_cl1 {
 	status = "okay";
 };
+
+&spmi0 {
+	master_arb_en = <1>;
+	prescalar = <1>;
+	status = "okay";
+};
+
+&max77779_charger {
+	status = "okay";
+};
+
+&max77779_tcpc {
+	status = "okay";
+};
+
+&max77779_fg {
+	power-supplies = <&max77779_charger>;
+	status = "okay";
+};

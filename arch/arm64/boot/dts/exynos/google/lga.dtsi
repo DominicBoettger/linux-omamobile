@@ -7,6 +7,7 @@
 #include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/spmi/spmi.h>
 
 / {
 	compatible = "google,lga";
@@ -757,6 +758,18 @@
 			lpcm-id = <0x6>;
 			reset-num = <0x5>;
 		};
+	};
+
+	tmu_thermal: thermal-sensor {
+		compatible = "google,lga-tmu";
+		mboxes = <&goog_mba_cpm_iface>;
+		#thermal-sensor-cells = <1>;
+	};
+
+	ntc_thermal: ntc-thermal {
+		compatible = "google,lga-ntc";
+		mboxes = <&goog_mba_cpm_iface>;
+		#thermal-sensor-cells = <1>;
 	};
 
 	da9188mfd: pmic {
@@ -2116,7 +2129,341 @@
 			status = "disabled";
 		};
 
-		/* === Stage 1 AoC MBA v2.0 Mailboxes & DSP Complex (disabled by default) === */
+		spmi0: spmi@53f1000 {
+			compatible = "google,lga-smartdv-spmi";
+			reg = <0x0 0x053f1000 0x0 0x300>;
+			clock-frequency = <19200000>;
+			master_id = <0>;
+			spmi_ver = <1>;
+			arb_retry_limit = <6>;
+			read_latancy = <0>;
+			arb_scl_delay = <0>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+			status = "disabled";
 
+			max77779_pmic: pmic@f {
+				compatible = "maxim,max77779-pmic-spmi";
+				reg = <0xf SPMI_USID>;
+			};
+
+			max77779_charger: charger@3 {
+				compatible = "maxim,max77779-charger-spmi";
+				reg = <0x3 SPMI_USID>;
+				maxim,pmic = <&max77779_pmic>;
+				maxim,tcpc = <&max77779_tcpc>;
+				#cooling-cells = <2>;
+				status = "disabled";
+			};
+
+			max77779_tcpc: tcpc@4 {
+				compatible = "maxim,max77779-tcpc-spmi";
+				reg = <0x4 SPMI_USID>;
+				status = "disabled";
+			};
+
+			max77779_fg: fuel-gauge@6 {
+				compatible = "maxim,max77779-fg-spmi";
+				reg = <0x6 SPMI_USID>;
+				shunt-resistor-micro-ohms = <2000>;
+				#thermal-sensor-cells = <0>;
+				status = "disabled";
+			};
+		};
+	};
+
+	thermal-zones {
+		big-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&tmu_thermal 0>;
+
+			trips {
+				big_trip0: big-trip0 {
+					temperature = <68000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
+				big_trip1: big-trip1 {
+					temperature = <78000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
+				big_crit: big-crit {
+					temperature = <102000>;
+					hysteresis = <5000>;
+					type = "critical";
+				};
+			};
+		};
+
+		big-mid-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&tmu_thermal 1>;
+
+			trips {
+				big_mid_trip0: big-mid-trip0 {
+					temperature = <68000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
+				big_mid_trip1: big-mid-trip1 {
+					temperature = <78000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
+				big_mid_crit: big-mid-crit {
+					temperature = <102000>;
+					hysteresis = <5000>;
+					type = "critical";
+				};
+			};
+		};
+
+		mid-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&tmu_thermal 2>;
+
+			trips {
+				mid_trip0: mid-trip0 {
+					temperature = <68000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
+				mid_trip1: mid-trip1 {
+					temperature = <78000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
+				mid_crit: mid-crit {
+					temperature = <102000>;
+					hysteresis = <5000>;
+					type = "critical";
+				};
+			};
+		};
+
+		little-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&tmu_thermal 3>;
+
+			trips {
+				little_trip0: little-trip0 {
+					temperature = <68000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
+				little_trip1: little-trip1 {
+					temperature = <78000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
+				little_crit: little-crit {
+					temperature = <102000>;
+					hysteresis = <5000>;
+					type = "critical";
+				};
+			};
+		};
+
+		mem-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&tmu_thermal 8>;
+
+			trips {
+				mem_trip0: mem-trip0 {
+					temperature = <68000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
+				mem_trip1: mem-trip1 {
+					temperature = <78000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
+				mem_crit: mem-crit {
+					temperature = <102000>;
+					hysteresis = <5000>;
+					type = "critical";
+				};
+			};
+		};
+
+		rfpa-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&ntc_thermal 0>;
+
+			trips {
+				rfpa_alert: rfpa-alert {
+					temperature = <65000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+			};
+		};
+
+		quiet-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&ntc_thermal 1>;
+
+			trips {
+				quiet_alert: quiet-alert {
+					temperature = <65000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+			};
+		};
+
+		chg-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&ntc_thermal 2>;
+
+			trips {
+				chg_alert: chg-alert {
+					temperature = <55000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+			};
+		};
+
+		usb-pwr-thermal {
+			polling-delay-passive = <500>;
+			polling-delay = <2000>;
+			thermal-sensors = <&ntc_thermal 3>;
+
+			trips {
+				usbc_overheat: usbc-overheat {
+					temperature = <52000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
+				usbc_crit: usbc-crit {
+					temperature = <65000>;
+					hysteresis = <3000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&usbc_overheat>;
+					cooling-device = <&max77779_charger 7 7>;
+				};
+			};
+		};
+
+		flash-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&ntc_thermal 4>;
+
+			trips {
+				flash_alert: flash-alert {
+					temperature = <65000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+			};
+		};
+
+		disp0-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&ntc_thermal 5>;
+
+			trips {
+				disp0_alert: disp0-alert {
+					temperature = <65000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+			};
+		};
+
+		north-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&ntc_thermal 6>;
+
+			trips {
+				north_alert: north-alert {
+					temperature = <65000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+			};
+		};
+
+		soc-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&ntc_thermal 7>;
+
+			trips {
+				soc_crit: soc-crit {
+					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "critical";
+				};
+			};
+		};
+
+		battery-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&max77779_fg>;
+
+			trips {
+				bat_warm: bat-warm {
+					temperature = <40000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				bat_hot_inhibit: bat-hot-inhibit {
+					temperature = <45000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				bat_crit: bat-crit {
+					temperature = <55000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&bat_warm>;
+					cooling-device = <&max77779_charger 1 5>;
+				};
+
+				map1 {
+					trip = <&bat_hot_inhibit>;
+					cooling-device = <&max77779_charger 6 6>;
+				};
+			};
+		};
 	};
 };
