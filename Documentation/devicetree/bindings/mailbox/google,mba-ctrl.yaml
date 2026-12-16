@@ -4,16 +4,17 @@
 $id: http://devicetree.org/schemas/mailbox/google,mba-ctrl.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Google Tensor G6 / Malibu MBA non-queue control mailbox
+title: Google Tensor MBA (Message Box Architecture) Control Mailbox
 
 maintainers:
   - Peter Griffin <peter.griffin@linaro.org>
+  - Ryan Saari <ryan@smokyproduct.co>
 
 description: |
   Google Message Box Architecture (MBA) control mailbox exposing a single
-  payload-backed channel or up to 32 doorbell-mode channels backed by MMIO or
-  client and optional global syscon regmaps (such as the GSA client mailbox
-  and AoC doorbell controllers on Tensor G6 / Malibu).
+  payload-backed channel, multi-channel FIFO queue-mode channels (on Tensor G5 /
+  Laguna CPM clients), or up to 32 doorbell-mode channels backed by MMIO or
+  client and optional global syscon regmaps.
 
 properties:
   compatible:
@@ -33,6 +34,12 @@ properties:
     description:
       Operate as a multi-channel MBA v3 doorbell controller instead of a
       single payload-backed control mailbox.
+
+  queue-mode:
+    type: boolean
+    description:
+      Operate the client's message storage words as a multi-channel FIFO
+      request/response queue indexed by payload-size words per slot.
 
   google,syscon-client-phandle:
     $ref: /schemas/types.yaml#/definitions/phandle
@@ -60,10 +67,11 @@ properties:
 
   payload-size:
     $ref: /schemas/types.yaml#/definitions/uint32
-    minimum: 1
+    minimum: 0
     maximum: 32
     description:
-      Optional payload word count cap (clamped to hardware storage words).
+      Optional payload word count cap (clamped to hardware storage words; 0 for
+      interrupt-only/doorbell clients).
 
 required:
   - compatible
@@ -76,15 +84,27 @@ anyOf:
   - required:
       - google,syscon-client-phandle
 
+allOf:
+  - if:
+      required:
+        - queue-mode
+    then:
+      properties:
+        doorbell-mode: false
+
 additionalProperties: false
 
 examples:
   - |
     #include <dt-bindings/interrupt-controller/arm-gic.h>
 
-    mailbox@e011000 {
+    mailbox@5260000 {
         compatible = "google,mba-ctrl";
-        reg = <0x0e011000 0x1000>;
-        interrupts = <GIC_SPI 123 IRQ_TYPE_LEVEL_HIGH>;
+        reg = <0x05260000 0x1000>;
+        interrupts = <GIC_SPI 250 IRQ_TYPE_LEVEL_HIGH>;
         #mbox-cells = <1>;
+        google,syscon-phandle = <&cpm_mba_syscon 0>;
+        queue-mode;
+        payload-size = <4>;
+        mba-ip-version = <2 0>;
     };

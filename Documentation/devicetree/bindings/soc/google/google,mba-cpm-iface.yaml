@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/google/google,mba-cpm-iface.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Tensor G5 (Laguna) MBA CPM Multiplexed Mailbox Interface
+
+maintainers:
+  - Ryan Saari <ryan@smokyproduct.co>
+
+description: |
+  Logical CPM (Central Power Management) mailbox multiplexers layered atop
+  queue-mode google,mba-ctrl transmit and receive mailbox queues on Google
+  Tensor G5 (Laguna). Client drivers bind a single mailbox channel targeting
+  this interface node and address CPM firmware services by channel and service
+  identifiers.
+
+properties:
+  compatible:
+    const: google,mba-cpm-iface
+
+  '#mbox-cells':
+    const: 0
+
+  mboxes:
+    minItems: 2
+    maxItems: 32
+    description:
+      Phandle array specifying request and response queue mailbox channels on
+      parent google,mba-ctrl controllers.
+
+  req-mboxes-idx:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 16
+    description:
+      Zero-based indices into mboxes representing transmit request channels.
+
+  resp-mboxes-idx:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 16
+    description:
+      Zero-based indices into mboxes representing receive response channels.
+
+  payload-size:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 4
+    description:
+      Number of 32-bit words per CPM protocol message payload.
+
+required:
+  - compatible
+  - '#mbox-cells'
+  - mboxes
+  - req-mboxes-idx
+  - resp-mboxes-idx
+  - payload-size
+
+additionalProperties: false
+
+examples:
+  - |
+    cpm-iface {
+        compatible = "google,mba-cpm-iface";
+        #mbox-cells = <0>;
+        mboxes = <&cpm_req 0>, <&cpm_req 1>, <&cpm_resp 0>, <&cpm_resp 1>;
+        req-mboxes-idx = <0 1>;
+        resp-mboxes-idx = <2 3>;
+        payload-size = <4>;
+    };
