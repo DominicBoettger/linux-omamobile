@@ -461,6 +461,15 @@ static int dw_cdphy_g301_exit(struct phy *phy)
 	return 0;
 }
 
+static void cdphy_shutdown(struct dw_cdphy_g301 *ctx)
+{
+	cdphy_clear_lane_ovr(ctx);
+	cdphy_rmw(ctx->apb + CDPHY_PHY_CTRL0,
+		  CDPHY_CTRL0_SHUTDOWN_N | CDPHY_CTRL0_PHY_RST_N, 0);
+	readl(ctx->apb + CDPHY_PHY_CTRL0);
+	ctx->configured = false;
+}
+
 static int dw_cdphy_g301_configure(struct phy *phy, union phy_configure_opts *opts)
 {
 	struct dw_cdphy_g301 *ctx = phy_get_drvdata(phy);
@@ -524,6 +533,7 @@ static int dw_cdphy_g301_configure(struct phy *phy, union phy_configure_opts *op
 				 sts & CDPHY_STS_PHY_READY, 50, G301_PHY_STATUS_TIMEOUT_US);
 	if (ret) {
 		cdphy_dump_diag(ctx, "ready_timeout");
+		cdphy_shutdown(ctx);
 		return ret;
 	}
 
@@ -531,6 +541,7 @@ static int dw_cdphy_g301_configure(struct phy *phy, union phy_configure_opts *op
 				 sts & CDPHY_STS_PLL_LOCK, 50, G301_PHY_STATUS_TIMEOUT_US);
 	if (ret) {
 		cdphy_dump_diag(ctx, "pll_lock_timeout");
+		cdphy_shutdown(ctx);
 		return ret;
 	}
 
@@ -559,11 +570,7 @@ static int dw_cdphy_g301_power_on(struct phy *phy)
 
 static int dw_cdphy_g301_power_off(struct phy *phy)
 {
-	struct dw_cdphy_g301 *ctx = phy_get_drvdata(phy);
-
-	cdphy_clear_lane_ovr(ctx);
-	cdphy_rmw(ctx->apb + CDPHY_PHY_CTRL0,
-		  CDPHY_CTRL0_SHUTDOWN_N | CDPHY_CTRL0_PHY_RST_N, 0);
+	cdphy_shutdown(phy_get_drvdata(phy));
 	return 0;
 }
 
