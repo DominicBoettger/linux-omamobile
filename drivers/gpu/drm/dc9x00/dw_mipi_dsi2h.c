@@ -37,7 +37,7 @@ MODULE_PARM_DESC(cmd_mode_pre_enable, "Prepare the panel in DSI command mode");
 
 static bool host_soft_reset;
 module_param(host_soft_reset, bool, 0444);
-MODULE_PARM_DESC(host_soft_reset, "Pulse the DSI2H SYS, PHY and IPI resets during link start");
+MODULE_PARM_DESC(host_soft_reset, "Hold the DSI2H SYS, PHY and IPI resets across PHY restart");
 
 struct dw_dsi2h {
 	struct device *dev;
@@ -512,10 +512,20 @@ static void dw_dsi2h_bridge_mode_set(struct drm_bridge *bridge,
 	laguna_panel_set_target_mode(ctx->dsi_dev, adjusted_mode);
 }
 
-static void dw_dsi2h_power_down(struct dw_dsi2h *ctx)
+static void dw_dsi2h_stop_core(struct dw_dsi2h *ctx)
 {
 	writel(0, ctx->regs + DSI2H_PWR_UP);
 	readl(ctx->regs + DSI2H_PWR_UP);
+	if (host_soft_reset) {
+		/* Assert reset while the PHY can still supply its clock. */
+		writel(0, ctx->regs + DSI2H_SOFT_RESET);
+		readl(ctx->regs + DSI2H_SOFT_RESET);
+	}
+}
+
+static void dw_dsi2h_power_down(struct dw_dsi2h *ctx)
+{
+	dw_dsi2h_stop_core(ctx);
 	phy_power_off(ctx->phy);
 	phy_exit(ctx->phy);
 }
@@ -527,14 +537,10 @@ static int dw_dsi2h_start_link(struct dw_dsi2h *ctx, bool *retry)
 	int ret;
 
 	*retry = false;
-	if (host_soft_reset) {
-		/* Match the generic DesignWare DSI-2 host reset before setup. */
-		writel(0, ctx->regs + DSI2H_SOFT_RESET);
-		usleep_range(50, 100);
-		writel(BIT(2) | BIT(1) | BIT(0), ctx->regs + DSI2H_SOFT_RESET);
-		dev_info(ctx->dev, "DSI2H host soft-reset pulse issued\n");
-	}
-	dw_dsi2h_program_regs(ctx);
+	if (host_soft_reset)
+		dw_dsi2h_stop_core(ctx);
+	else
+		dw_dsi2h_program_regs(ctx);
 
 	opts.mipi_dphy.hs_clk_rate = (unsigned long)ctx->datarate_mbps * 1000000UL;
 	opts.mipi_dphy.lanes = ctx->lanes;
@@ -551,12 +557,24 @@ static int dw_dsi2h_start_link(struct dw_dsi2h *ctx, bool *retry)
 		goto err_phy_exit;
 	}
 
+	/*
+	 * System PM holds runtime references across a devices-only suspend.
+	 * The host can retain state while the PHY loses its clock. Release
+	 * reset only after G301 reports ready and PLL lock, with the lanes
+	 * still forced to stop state. Program the host before releasing them.
+	 */
+	if (host_soft_reset) {
+		usleep_range(50, 100);
+		writel(BIT(2) | BIT(1) | BIT(0), ctx->regs + DSI2H_SOFT_RESET);
+		readl(ctx->regs + DSI2H_SOFT_RESET);
+		dw_dsi2h_program_regs(ctx);
+	}
+
 	writel(1, ctx->regs + DSI2H_PWR_UP);
 	ret = phy_power_on(ctx->phy);
 	if (ret) {
 		dev_err(ctx->dev, "phy_power_on failed: %d\n", ret);
-		writel(0, ctx->regs + DSI2H_PWR_UP);
-		readl(ctx->regs + DSI2H_PWR_UP);
+		dw_dsi2h_stop_core(ctx);
 		goto err_phy_exit;
 	}
 
