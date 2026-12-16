@@ -1876,9 +1876,11 @@ static int lga_aoc_pcm_prepare(struct snd_soc_component *component,
 	 * A second prepare with the capture already started in the AoC only
 	 * flushes the uplink ring, as the vendor driver does. A changed
 	 * configuration restarts it (IN_AP_STOP, then the full sequence);
-	 * the vendor driver has no such case.
+	 * the vendor driver has no such case. A failed teardown also
+	 * leaves active_in_aoc set if IN_AP_STOP was not confirmed.
+	 * That is an obligation to stop, not a reusable stream.
 	 */
-	if (st->active_in_aoc) {
+	if (st->configured && st->active_in_aoc && !st->stop_error) {
 		struct lga_aoc_cap_cfg cfg;
 
 		lga_aoc_capture_cfg(st, substream->runtime, &cfg);
