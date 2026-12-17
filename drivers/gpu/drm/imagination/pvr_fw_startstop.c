@@ -5,6 +5,7 @@
 #include "pvr_fw.h"
 #include "pvr_fw_meta.h"
 #include "pvr_fw_startstop.h"
+#include "pvr_laguna.h"
 #include "pvr_rogue_cr_defs.h"
 #include "pvr_rogue_meta.h"
 #include "pvr_vm.h"
@@ -138,6 +139,9 @@ pvr_fw_start(struct pvr_device *pvr_dev)
 	u64 soft_reset_mask;
 	int err;
 
+	if (pvr_dev->laguna)
+		return pvr_laguna_fw_start(pvr_dev);
+
 	if (PVR_HAS_FEATURE(pvr_dev, pbe2_in_xe))
 		soft_reset_mask = ROGUE_CR_SOFT_RESET__PBE2_XE__MASKFULL;
 	else
@@ -258,6 +262,9 @@ pvr_fw_stop(struct pvr_device *pvr_dev)
 	bool meta_fw = pvr_dev->fw_dev.processor_type == PVR_FW_PROCESSOR_TYPE_META;
 	u32 reg_value;
 	int err;
+
+	if (pvr_dev->laguna)
+		return pvr_laguna_fw_stop(pvr_dev);
 
 	if (pvr_dev->features.is_volcanic) {
 		/*

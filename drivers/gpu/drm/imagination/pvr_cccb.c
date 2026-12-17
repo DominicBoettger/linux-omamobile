@@ -6,6 +6,7 @@
 #include "pvr_device.h"
 #include "pvr_gem.h"
 #include "pvr_hwrt.h"
+#include "pvr_laguna.h"
 
 #include <linux/compiler.h>
 #include <linux/delay.h>
@@ -52,12 +53,16 @@ pvr_cccb_init(struct pvr_device *pvr_dev, struct pvr_cccb *pvr_cccb,
 	pvr_cccb->size = size;
 	pvr_cccb->write_offset = 0;
 	pvr_cccb->wrap_mask = size - 1;
+	pvr_cccb->laguna = !!pvr_dev->laguna;
 
 	/*
 	 * Map CCCB and control structure as uncached, so we don't have to flush
 	 * CPU cache repeatedly when polling for space.
 	 */
-	pvr_cccb->ctrl = pvr_fw_object_create_and_map(pvr_dev, sizeof(*pvr_cccb->ctrl),
+	pvr_cccb->ctrl = pvr_fw_object_create_and_map(pvr_dev,
+						      pvr_dev->laguna ?
+						      PVR_LAGUNA_FWIF_CCCB_CTL_SIZE :
+						      sizeof(*pvr_cccb->ctrl),
 						      PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
 						      cccb_ctrl_init, pvr_cccb,
 						      &pvr_cccb->ctrl_obj);
@@ -65,6 +70,7 @@ pvr_cccb_init(struct pvr_device *pvr_dev, struct pvr_cccb *pvr_cccb,
 		return PTR_ERR(pvr_cccb->ctrl);
 
 	pvr_cccb->cccb = pvr_fw_object_create_and_map(pvr_dev, size,
+						      pvr_dev->laguna ? 0 :
 						      PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
 						      NULL, NULL, &pvr_cccb->cccb_obj);
 	if (IS_ERR(pvr_cccb->cccb)) {
@@ -151,12 +157,6 @@ pvr_cccb_write_command_with_header(struct pvr_cccb *pvr_cccb, u32 cmd_type, u32 
 	u32 hdr_sz = pvr_cccb_hdr_size(pvr_cccb);
 	u32 sz_with_hdr = pvr_cccb_get_size_of_cmd_with_hdr_for(pvr_cccb, cmd_size);
 	u32 aligned_size = ALIGN(cmd_size, 8);
-	struct rogue_fwif_ccb_cmd_header cmd_header = {
-		.cmd_type = cmd_type,
-		.cmd_size = aligned_size,
-		.ext_job_ref = ext_job_ref,
-		.int_job_ref = int_job_ref,
-	};
 	struct rogue_fwif_cccb_ctl *ctrl = pvr_cccb->ctrl;
 	u32 remaining = pvr_cccb->size - pvr_cccb->write_offset;
 	u32 required_size, cccb_space, read_offset;
@@ -182,17 +182,48 @@ pvr_cccb_write_command_with_header(struct pvr_cccb *pvr_cccb, u32 cmd_type, u32 
 
 	if (required_size != sz_with_hdr) {
 		/* Add padding command */
-		struct rogue_fwif_ccb_cmd_header pad_cmd = {
-			.cmd_type = ROGUE_FWIF_CCB_CMD_TYPE_PADDING,
-			.cmd_size = remaining - sizeof(pad_cmd),
-		};
+		if (pvr_cccb->laguna) {
+			struct pvr_laguna_fwif_ccb_cmd_header pad_cmd = {
+				.cmd_type = PVR_LAGUNA_CCB_CMD_TYPE_PADDING,
+				.cmd_size = remaining - sizeof(pad_cmd),
+			};
 
-		memcpy(&pvr_cccb->cccb[pvr_cccb->write_offset], &pad_cmd, sizeof(pad_cmd));
+			memcpy(&pvr_cccb->cccb[pvr_cccb->write_offset],
+			       &pad_cmd, sizeof(pad_cmd));
+		} else {
+			struct rogue_fwif_ccb_cmd_header pad_cmd = {
+				.cmd_type = ROGUE_FWIF_CCB_CMD_TYPE_PADDING,
+				.cmd_size = remaining - sizeof(pad_cmd),
+			};
+
+			memcpy(&pvr_cccb->cccb[pvr_cccb->write_offset],
+			       &pad_cmd, sizeof(pad_cmd));
+		}
 		pvr_cccb->write_offset = 0;
 	}
 
-	memcpy(&pvr_cccb->cccb[pvr_cccb->write_offset], &cmd_header, sizeof(cmd_header));
-	memcpy(&pvr_cccb->cccb[pvr_cccb->write_offset + sizeof(cmd_header)], cmd_data, cmd_size);
+	if (pvr_cccb->laguna) {
+		struct pvr_laguna_fwif_ccb_cmd_header cmd_header = {
+			.cmd_type = pvr_laguna_translate_cccb_cmd_type(cmd_type),
+			.cmd_size = aligned_size,
+			.ext_job_ref = ext_job_ref,
+			.int_job_ref = int_job_ref,
+		};
+
+		memcpy(&pvr_cccb->cccb[pvr_cccb->write_offset],
+		       &cmd_header, sizeof(cmd_header));
+	} else {
+		struct rogue_fwif_ccb_cmd_header cmd_header = {
+			.cmd_type = cmd_type,
+			.cmd_size = aligned_size,
+			.ext_job_ref = ext_job_ref,
+			.int_job_ref = int_job_ref,
+		};
+
+		memcpy(&pvr_cccb->cccb[pvr_cccb->write_offset],
+		       &cmd_header, sizeof(cmd_header));
+	}
+	memcpy(&pvr_cccb->cccb[pvr_cccb->write_offset + hdr_sz], cmd_data, cmd_size);
 	pvr_cccb->write_offset += sz_with_hdr;
 }
 

@@ -9,6 +9,7 @@
 #include "pvr_fw_startstop.h"
 #include "pvr_fw_trace.h"
 #include "pvr_gem.h"
+#include "pvr_laguna.h"
 #include "pvr_power.h"
 #include "pvr_rogue_fwif_dev_info.h"
 #include "pvr_rogue_heap_config.h"
@@ -22,6 +23,7 @@
 #include <linux/firmware.h>
 #include <linux/math.h>
 #include <linux/minmax.h>
+#include <linux/pm_runtime.h>
 #include <linux/sizes.h>
 
 #define FW_MAX_SUPPORTED_MAJOR_VERSION 1
@@ -365,7 +367,9 @@ fw_sysinit_init(void *cpu_ptr, void *priv)
 	struct pvr_fw_device *fw_dev = &pvr_dev->fw_dev;
 	struct pvr_fw_mem *fw_mem = &fw_dev->mem;
 	dma_addr_t fault_dma_addr = 0;
-	u32 clock_speed_hz = clk_get_rate(pvr_dev->core_clk);
+	u32 clock_speed_hz = pvr_dev->laguna ?
+		(u32)pvr_laguna_get_core_clk_rate(pvr_dev) :
+		clk_get_rate(pvr_dev->core_clk);
 
 	WARN_ON(!clock_speed_hz);
 
@@ -429,7 +433,9 @@ fw_runtime_cfg_init(void *cpu_ptr, void *priv)
 {
 	struct rogue_fwif_runtime_cfg *runtime_cfg = cpu_ptr;
 	struct pvr_device *pvr_dev = priv;
-	u32 clock_speed_hz = clk_get_rate(pvr_dev->core_clk);
+	u32 clock_speed_hz = pvr_dev->laguna ?
+		(u32)pvr_laguna_get_core_clk_rate(pvr_dev) :
+		clk_get_rate(pvr_dev->core_clk);
 
 	WARN_ON(!clock_speed_hz);
 
@@ -1109,6 +1115,11 @@ pvr_fw_structure_cleanup(struct pvr_device *pvr_dev, u32 type, struct pvr_fw_obj
 
 	struct rogue_fwif_cleanup_request *cleanup_req = &cmd.cmd_data.cleanup_data;
 
+	if (pvr_dev->laguna &&
+	    (!pvr_laguna_fw_ready(pvr_dev) ||
+	     pm_runtime_status_suspended(from_pvr_device(pvr_dev)->dev)))
+		return 0;
+
 	down_read(&pvr_dev->reset_sem);
 
 	if (!drm_dev_enter(from_pvr_device(pvr_dev), &idx)) {
@@ -1282,7 +1293,13 @@ pvr_fw_object_create_and_map_common(struct pvr_device *pvr_dev, size_t size,
 	fw_obj->init = init;
 	fw_obj->init_priv = init_priv;
 
-	fw_obj->gem = pvr_gem_object_create(pvr_dev, size, flags);
+	if (pvr_dev->laguna) {
+		fw_obj->carveout_size = PAGE_ALIGN(size);
+		fw_obj->carveout_flags = flags;
+		fw_obj->gem = pvr_gem_object_create(pvr_dev, PAGE_SIZE, flags);
+	} else {
+		fw_obj->gem = pvr_gem_object_create(pvr_dev, size, flags);
+	}
 	if (IS_ERR(fw_obj->gem)) {
 		err = PTR_ERR(fw_obj->gem);
 		fw_obj->gem = NULL;
@@ -1303,6 +1320,9 @@ pvr_fw_object_create_and_map_common(struct pvr_device *pvr_dev, size_t size,
 
 	if (fw_obj->init)
 		fw_obj->init(cpu_ptr, fw_obj->init_priv);
+
+	if (fw_obj->carveout_cpu)
+		wmb(); /* Ensure WC carveout writes are visible to FW. */
 
 	mutex_lock(&pvr_dev->fw_dev.fw_objs.lock);
 	list_add_tail(&fw_obj->node, &pvr_dev->fw_dev.fw_objs.list);
@@ -1509,6 +1529,11 @@ pvr_fw_hard_reset(struct pvr_device *pvr_dev)
 	}
 
 	mutex_unlock(&pvr_dev->fw_dev.fw_objs.lock);
+
+	if (pvr_dev->laguna) {
+		wmb(); /* Ensure WC carveout resets reach DRAM before FW restart. */
+		return 0;
+	}
 
 	err = pvr_fw_reinit_code_data(pvr_dev);
 	if (err)

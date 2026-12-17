@@ -4,6 +4,7 @@
 #ifndef PVR_CCCB_H
 #define PVR_CCCB_H
 
+#include "pvr_laguna_fwif.h"
 #include "pvr_rogue_fwif.h"
 #include "pvr_rogue_fwif_shared.h"
 
@@ -48,7 +49,11 @@ struct pvr_cccb {
 	/** @write_offset: CCCB write offset. */
 	u32 write_offset;
 
+	/** @wrap_mask: CCCB wrap mask. */
 	u32 wrap_mask;
+
+	/** @laguna: True when targeting Laguna DDK 25.3 cCCB command encoding. */
+	bool laguna;
 };
 
 int pvr_cccb_init(struct pvr_device *pvr_dev, struct pvr_cccb *cccb,
@@ -73,7 +78,9 @@ bool pvr_cccb_cmdseq_fits(struct pvr_cccb *pvr_cccb, size_t size);
 static __always_inline u32
 pvr_cccb_hdr_size(const struct pvr_cccb *pvr_cccb)
 {
-	return sizeof(struct rogue_fwif_ccb_cmd_header);
+	return pvr_cccb->laguna ?
+	       sizeof(struct pvr_laguna_fwif_ccb_cmd_header) :
+	       sizeof(struct rogue_fwif_ccb_cmd_header);
 }
 
 /**
@@ -89,14 +96,6 @@ pvr_cccb_get_size_of_cmd_with_hdr(u32 cmd_size)
 	return sizeof(struct rogue_fwif_ccb_cmd_header) + ALIGN(cmd_size, 8);
 }
 
-/**
- * pvr_cccb_get_size_of_cmd_with_hdr_for() - Get the size of a command and its
- *                                           CCCB-specific header.
- * @pvr_cccb: Target Client CCB.
- * @cmd_size: Command size.
- *
- * Returns the size of the command and its header.
- */
 static __always_inline u32
 pvr_cccb_get_size_of_cmd_with_hdr_for(const struct pvr_cccb *pvr_cccb, u32 cmd_size)
 {
