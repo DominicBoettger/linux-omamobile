@@ -14,6 +14,15 @@
 	chosen {
 		bootargs = "earlycon=uart8250,mmio32,0xdb62000 console=ttyS0,115200n8 keep_bootcon clk_ignore_unused pd_ignore_unused";
 	};
+	/* VP is wired to the system rail. */
+	v_sys: regulator-vsys {
+		compatible = "regulator-fixed";
+		regulator-name = "VSYS";
+		regulator-min-microvolt = <4200000>;
+		regulator-max-microvolt = <4200000>;
+		regulator-boot-on;
+		regulator-always-on;
+	};
 };
 
 &amb_smmu {
@@ -93,10 +102,63 @@
 
 &pinctrl_aoc {
 	status = "okay";
+
+	spi18_out: spi18-out-pins {
+		pins = "XAOC_SPI1_SCLK", "XAOC_SPI1_MOSI";
+		function = "aoc_cli_int_1";
+		bias-disable;
+		drive-strength = <1>;
+		input-enable;
+		output-enable;
+	};
+
+	spi18_in: spi18-in-pins {
+		pins = "XAOC_SPI1_MISO";
+		function = "aoc_cli_int_1";
+		bias-pull-down;
+		drive-strength = <1>;
+		input-enable;
+		output-disable;
+	};
+
+	spi18_cs: spi18-cs-pins {
+		pins = "XAOC_GPIO6", "XAOC_GPIO7";
+		function = "aoc_cpm_eint";
+		output-enable;
+	};
+
+	spi18_out_sleep: spi18-out-sleep-pins {
+		pins = "XAOC_SPI1_SCLK", "XAOC_SPI1_MOSI";
+		function = "aoc_int_gpio";
+		input-enable;
+		output-low;
+	};
+
+	spi18_in_sleep: spi18-in-sleep-pins {
+		pins = "XAOC_SPI1_MISO";
+		function = "aoc_int_gpio";
+		bias-pull-down;
+		input-enable;
+		output-disable;
+	};
+
+	spi18_cs_sleep: spi18-cs-sleep-pins {
+		pins = "XAOC_GPIO6", "XAOC_GPIO7";
+		function = "aoc_int_gpio";
+		output-high;
+	};
 };
 
 &pinctrl_cpm {
 	status = "okay";
+
+	amp_irq: amp-irq-pins {
+		pins = "XCPM_SRC_OPT1";
+		function = "cpm_int";
+		bias-pull-up;
+		input-enable;
+		output-disable;
+	};
 };
 
 &pinctrl_hsios {
@@ -109,6 +171,19 @@
 
 &pinctrl_lsioe {
 	status = "okay";
+};
+
+&pinctrl_lsion {
+	status = "okay";
+
+	amp_reset: amp-reset-pins {
+		pins = "XLSION_CLI16_PIN2";
+		function = "lsion_gpio";
+		bias-disable;
+		drive-strength = <0>;
+		input-enable;
+		output-enable;
+	};
 };
 
 &pinctrl_lsios {
@@ -348,4 +423,51 @@
 	power-domain-names = "dpu_dsi0_pd", "dpu_dsi1_pd",
 			     "dpu_fe0_pd", "dpu_fe1_pd";
 	status = "disabled";
+};
+
+/* Enable together with the AoC firmware and board calibration profile. */
+&spi18 {
+	pinctrl-names = "default", "sleep", "cli";
+	pinctrl-0 = <&spi18_out &spi18_in &spi18_cs &cli_int1_spi_conf
+		     &amp_reset &amp_irq>;
+	pinctrl-1 = <&spi18_out_sleep &spi18_in_sleep &spi18_cs_sleep>;
+	pinctrl-2 = <&cli_int1_spi_conf>;
+	cs-gpios = <&pinctrl_aoc 42 GPIO_ACTIVE_LOW>,
+		   <&pinctrl_aoc 41 GPIO_ACTIVE_LOW>;
+	google,cs-clock-delay-us = <10>;
+
+	amp_l: amplifier@0 {
+		compatible = "cirrus,cs35l43";
+		reg = <0>;
+		#sound-dai-cells = <0>;
+		spi-max-frequency = <10000000>;
+		interrupt-parent = <&pinctrl_cpm>;
+		interrupts = <41 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&pinctrl_lsion 6 GPIO_ACTIVE_LOW>;
+		VA-supply = <&buck_12s_reg>;
+		VP-supply = <&v_sys>;
+		cirrus,boost-peak-milliamp = <1800>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-sel = <2>;
+		cirrus,hw-noise-gate-select = <63>;
+		cirrus,low-pwr-mode-standby;
+	};
+
+	amp_r: amplifier@1 {
+		compatible = "cirrus,cs35l43";
+		reg = <1>;
+		#sound-dai-cells = <0>;
+		spi-max-frequency = <10000000>;
+		sound-name-prefix = "R";
+		interrupt-parent = <&pinctrl_cpm>;
+		interrupts = <41 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&pinctrl_lsion 6 GPIO_ACTIVE_LOW>;
+		VA-supply = <&buck_12s_reg>;
+		VP-supply = <&v_sys>;
+		cirrus,boost-peak-milliamp = <1800>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-sel = <2>;
+		cirrus,hw-noise-gate-select = <63>;
+		cirrus,low-pwr-mode-standby;
+	};
 };
