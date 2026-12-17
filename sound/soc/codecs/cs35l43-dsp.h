@@ -5,6 +5,9 @@
 #include <linux/siphash.h>
 #include "cs35l43.h"
 
+#define CS35L43_DEVID_VALUE	0x35a43
+#define CS35L43_REV_B1		0xb1
+
 #define CAL_ADDR (0xb6a + 0x193)
 
 struct cs35l43_image {
