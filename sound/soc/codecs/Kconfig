@@ -839,6 +839,18 @@ config SND_SOC_CS35L41_I2C
 	select SND_SOC_CS35L41
 	select REGMAP_I2C
 
+config SND_SOC_CS35L43
+	tristate "Cirrus Logic CS35L43 speaker pair (SPI)"
+	depends on SPI_MASTER && OF && GPIOLIB && PM_SLEEP
+	select REGMAP_SPI
+	select SND_SOC_WM_ADSP
+	select CRYPTO_LIB_SHA256
+	help
+	  Enable the CS35L43 stereo amplifiers on supported boards.
+	  Playback requires a machine driver supplying progress reports,
+	  per-speaker calibration and the matching protection firmware.
+	  If built as a module, it will be called snd-soc-cs35l43.
+
 config SND_SOC_CS35L45
 	tristate
 	select REGMAP_IRQ
