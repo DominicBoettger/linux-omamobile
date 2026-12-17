@@ -3676,64 +3676,88 @@ static irqreturn_t cs35l43_irq(int irq, void *data)
 	/* Keep Safe-Mode latched until the next hardware reset. */
 	if (status[0] & GENMASK(29, 18)) {
 		dev_err(cs35l43->dev, "amplifier protection fault\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
-			     status[0] & GENMASK(29, 18));
+		err = regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
+				   status[0] & GENMASK(29, 18));
+		if (err)
+			goto ack_failed;
 	}
 
 	if (status[0] & CS35L43_WKSRC_STATUS_ANY_EINT1_MASK ||
 		status[0] & CS35L43_WKSRC_STATUS6_EINT1_MASK) {
 		dev_dbg(cs35l43->dev, "Wakeup INT\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
-				CS35L43_WKSRC_STATUS_ANY_EINT1_MASK);
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
-				CS35L43_WKSRC_STATUS6_EINT1_MASK);
+		err = regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
+				   CS35L43_WKSRC_STATUS_ANY_EINT1_MASK);
+		if (err)
+			goto ack_failed;
+		err = regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
+				   CS35L43_WKSRC_STATUS6_EINT1_MASK);
+		if (err)
+			goto ack_failed;
 	}
 
 	if (status[0] & ~masks[0] & CS35L43_DSP_VIRTUAL2_MBOX_WR_EINT1_MASK) {
 		dev_dbg(cs35l43->dev, "Received Mailbox INT\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
-				CS35L43_DSP_VIRTUAL2_MBOX_WR_EINT1_MASK);
+		err = regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
+				   CS35L43_DSP_VIRTUAL2_MBOX_WR_EINT1_MASK);
+		if (err)
+			goto ack_failed;
 		queue_work(cs35l43->mbox_wq, &cs35l43->mbox_work);
 	}
 
 	if (status[1] & CS35L43_PLL_UNLOCK_FLAG_RISE_EINT1_MASK) {
 		dev_dbg(cs35l43->dev, "PLL Unlock INT\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_2,
-				CS35L43_PLL_UNLOCK_FLAG_RISE_EINT1_MASK);
+		err = regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_2,
+				   CS35L43_PLL_UNLOCK_FLAG_RISE_EINT1_MASK);
+		if (err)
+			goto ack_failed;
 	}
 
 	if (status[1] & CS35L43_PLL_LOCK_EINT1_MASK) {
 		dev_dbg(cs35l43->dev, "PLL Lock INT\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_2,
-				CS35L43_PLL_LOCK_EINT1_MASK);
+		err = regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_2,
+				   CS35L43_PLL_LOCK_EINT1_MASK);
+		if (err)
+			goto ack_failed;
 	}
 
 	if (status[2] & CS35L43_DSP1_NMI_ERR_EINT1_MASK) {
 		dev_err(cs35l43->dev, "NMI Error INT\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_3,
-				CS35L43_DSP1_NMI_ERR_EINT1_MASK);
+		err = regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_3,
+				   CS35L43_DSP1_NMI_ERR_EINT1_MASK);
+		if (err)
+			goto ack_failed;
 		queue_work(cs35l43->err_wq, &cs35l43->err_work);
 	}
 
 	if (status[2] & CS35L43_DSP1_MPU_ERR_EINT1_MASK) {
 		dev_err(cs35l43->dev, "MPU Error INT\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_3,
-				CS35L43_DSP1_MPU_ERR_EINT1_MASK);
+		err = regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_3,
+				   CS35L43_DSP1_MPU_ERR_EINT1_MASK);
+		if (err)
+			goto ack_failed;
 		queue_work(cs35l43->err_wq, &cs35l43->err_work);
 	}
 
 	if (status[2] & CS35L43_DSP1_STRM_ARB_ERR_EINT1_MASK) {
 		dev_err(cs35l43->dev, "Stream Arb Error INT\n");
-		regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_3,
-				CS35L43_DSP1_STRM_ARB_ERR_EINT1_MASK);
+		err = regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_3,
+				   CS35L43_DSP1_STRM_ARB_ERR_EINT1_MASK);
+		if (err)
+			goto ack_failed;
 		queue_work(cs35l43->err_wq, &cs35l43->err_work);
 	}
 
 	ret = IRQ_HANDLED;
 
 done:
-
 	return ret;
+
+ack_failed:
+	/* A stuck claimed IRQ evades the unclaimed-interrupt detector. */
+	cs35l43_irq_trip(err);
+	cs35l43_inhibit(cs35l43);
+	dev_err_ratelimited(cs35l43->dev, "IRQ acknowledge failed: %d\n", err);
+	return IRQ_HANDLED;
 }
 
 static int cs35l43_get_clk_config(int freq)
