@@ -21,6 +21,15 @@ properties:
   compatible:
     const: google,lga-aoc
 
+  google,speaker-codecs:
+    description: Stereo amplifiers connected to the AoC TDM0 speaker output.
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - description: Left amplifier
+        maxItems: 1
+      - description: Right amplifier
+        maxItems: 1
+
   reg:
     items:
       - description: AoC subsystem register and SRAM window (blk_aoc)
