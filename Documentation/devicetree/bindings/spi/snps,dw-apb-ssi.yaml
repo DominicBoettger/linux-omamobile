@@ -14,6 +14,22 @@ allOf:
   - if:
       properties:
         compatible:
+          const: google,spi
+    then:
+      properties:
+        pinctrl-names:
+          items:
+            - const: default
+            - const: sleep
+            - const: cli
+      required:
+        - pinctrl-names
+        - pinctrl-0
+        - pinctrl-1
+        - pinctrl-2
+  - if:
+      properties:
+        compatible:
           contains:
             enum:
               - mscc,ocelot-spi

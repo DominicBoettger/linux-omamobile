@@ -31,10 +31,13 @@ struct dw_spi_mmio {
 	struct dw_spi  dws;
 	struct clk     *clk;
 	struct clk     *pclk;
+	bool clocks_on;
 	void           *priv;
 	struct reset_control *rstc;
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *cli_state;
+	struct pinctrl_state *sleep_state;
+	struct pinctrl_state *default_state;
 	void (*platform_suspend)(struct dw_spi_mmio *dwsmmio);
 	int (*platform_resume)(struct dw_spi_mmio *dwsmmio);
 	u32 cs_delay;
@@ -379,6 +382,9 @@ static void dw_spi_google_set_cs(struct spi_device *spi, bool enable)
 	struct dw_spi_mmio *dwsmmio = container_of(dws, struct dw_spi_mmio, dws);
 	bool cs_high = !!(spi->mode & SPI_CS_HIGH);
 
+	if (READ_ONCE(dws->unavailable))
+		return;
+
 	/*
 	 * Google Tensor DW SSI synthesizes SSI_NUM_SLAVES = 1, so always assert
 	 * native slave-enable bit 0 even when GPIO chip selects are used.
@@ -397,7 +403,15 @@ static int dw_spi_google_resume(struct dw_spi_mmio *dwsmmio)
 	if (!clk_set_rate(dwsmmio->clk, GOOGLE_SPI_MAX_CLK_HZ))
 		dwsmmio->dws.max_freq = clk_get_rate(dwsmmio->clk);
 
-	return 0;
+	/* Restore the serial interface mux before dw_spi_hw_init(). */
+	return pinctrl_select_state(dwsmmio->pinctrl, dwsmmio->cli_state);
+}
+
+static int dw_spi_google_restore_pins(struct dw_spi *dws)
+{
+	struct dw_spi_mmio *dwsmmio = container_of(dws, struct dw_spi_mmio, dws);
+
+	return pinctrl_select_state(dwsmmio->pinctrl, dwsmmio->default_state);
 }
 
 static int dw_spi_google_init(struct platform_device *pdev,
@@ -405,7 +419,6 @@ static int dw_spi_google_init(struct platform_device *pdev,
 {
 	struct dw_spi *dws = &dwsmmio->dws;
 	struct pinctrl *pinctrl;
-	struct pinctrl_state *cli_state;
 
 	if (device_property_read_bool(&pdev->dev, "polling-busy-wait-mode"))
 		dws->irq = IRQ_NOTCONNECTED;
@@ -414,20 +427,61 @@ static int dw_spi_google_init(struct platform_device *pdev,
 				 &dwsmmio->cs_delay);
 
 	pinctrl = devm_pinctrl_get(&pdev->dev);
-	if (!IS_ERR(pinctrl)) {
-		cli_state = pinctrl_lookup_state(pinctrl, "cli");
-		if (!IS_ERR(cli_state)) {
-			dwsmmio->pinctrl = pinctrl;
-			dwsmmio->cli_state = cli_state;
-		}
-	}
+	if (IS_ERR(pinctrl))
+		return dev_err_probe(&pdev->dev, PTR_ERR(pinctrl), "no pin controller\n");
+
+	dwsmmio->pinctrl = pinctrl;
+	dwsmmio->cli_state = pinctrl_lookup_state(pinctrl, "cli");
+	if (IS_ERR_OR_NULL(dwsmmio->cli_state))
+		return dev_err_probe(&pdev->dev, PTR_ERR(dwsmmio->cli_state) ?: -EINVAL,
+				     "missing cli pin state\n");
+	dwsmmio->sleep_state = pinctrl_lookup_state(pinctrl, PINCTRL_STATE_SLEEP);
+	if (IS_ERR_OR_NULL(dwsmmio->sleep_state))
+		return dev_err_probe(&pdev->dev, PTR_ERR(dwsmmio->sleep_state) ?: -EINVAL,
+				     "missing sleep pin state\n");
+	dwsmmio->default_state = pinctrl_lookup_state(pinctrl, PINCTRL_STATE_DEFAULT);
+	if (IS_ERR_OR_NULL(dwsmmio->default_state))
+		return dev_err_probe(&pdev->dev, PTR_ERR(dwsmmio->default_state) ?: -EINVAL,
+				     "missing default pin state\n");
 
 	if (!clk_set_rate(dwsmmio->clk, GOOGLE_SPI_MAX_CLK_HZ))
 		dws->max_freq = clk_get_rate(dwsmmio->clk);
 
 	dwsmmio->platform_resume = dw_spi_google_resume;
 	dws->set_cs = dw_spi_google_set_cs;
+	dws->restore_pins = dw_spi_google_restore_pins;
+	return dw_spi_google_restore_pins(dws);
+}
+
+static int dw_spi_mmio_enable_clocks(struct dw_spi_mmio *mmio)
+{
+	int ret;
+
+	ret = clk_prepare_enable(mmio->clk);
+	if (ret)
+		return ret;
+
+	ret = clk_prepare_enable(mmio->pclk);
+	if (ret) {
+		clk_disable_unprepare(mmio->clk);
+		return ret;
+	}
+
+	mmio->clocks_on = true;
 	return 0;
+}
+
+static void dw_spi_mmio_disable_clocks(void *data)
+{
+	struct dw_spi_mmio *mmio = data;
+
+	/* Unbind may follow a failed resume with both clocks already off. */
+	if (!mmio->clocks_on)
+		return;
+
+	clk_disable_unprepare(mmio->pclk);
+	clk_disable_unprepare(mmio->clk);
+	mmio->clocks_on = false;
 }
 
 static int dw_spi_mmio_probe(struct platform_device *pdev)
@@ -457,14 +511,21 @@ static int dw_spi_mmio_probe(struct platform_device *pdev)
 	if (dws->irq < 0)
 		return dws->irq; /* -ENXIO */
 
-	dwsmmio->clk = devm_clk_get_enabled(&pdev->dev, NULL);
+	dwsmmio->clk = devm_clk_get(&pdev->dev, NULL);
 	if (IS_ERR(dwsmmio->clk))
 		return PTR_ERR(dwsmmio->clk);
 
 	/* Optional clock needed to access the registers */
-	dwsmmio->pclk = devm_clk_get_optional_enabled(&pdev->dev, "pclk");
+	dwsmmio->pclk = devm_clk_get_optional(&pdev->dev, "pclk");
 	if (IS_ERR(dwsmmio->pclk))
 		return PTR_ERR(dwsmmio->pclk);
+
+	ret = dw_spi_mmio_enable_clocks(dwsmmio);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(&pdev->dev, dw_spi_mmio_disable_clocks, dwsmmio);
+	if (ret)
+		return ret;
 
 	/* find an optional reset controller */
 	dwsmmio->rstc = devm_reset_control_get_optional_exclusive(&pdev->dev, "spi");
@@ -522,13 +583,22 @@ static int dw_spi_mmio_suspend(struct device *dev)
 	if (dwsmmio->platform_suspend)
 		dwsmmio->platform_suspend(dwsmmio);
 
-	if (dwsmmio->cli_state)
-		pinctrl_pm_select_sleep_state(dev);
+	if (dwsmmio->cli_state) {
+		ret = pinctrl_select_state(dwsmmio->pinctrl, dwsmmio->sleep_state);
+		if (ret) {
+			int err = dw_spi_google_restore_pins(&dwsmmio->dws);
+
+			if (!err)
+				err = dw_spi_resume_controller(&dwsmmio->dws);
+			if (err)
+				dev_err(dev, "Failed to undo suspend: %d\n", err);
+			return ret;
+		}
+	}
 
 	reset_control_assert(dwsmmio->rstc);
 
-	clk_disable_unprepare(dwsmmio->pclk);
-	clk_disable_unprepare(dwsmmio->clk);
+	dw_spi_mmio_disable_clocks(dwsmmio);
 
 	return 0;
 }
@@ -538,48 +608,29 @@ static int dw_spi_mmio_resume(struct device *dev)
 	struct dw_spi_mmio *dwsmmio = dev_get_drvdata(dev);
 	int ret;
 
-	if (dwsmmio->cli_state) {
-		ret = pinctrl_select_state(dwsmmio->pinctrl, dwsmmio->cli_state);
-		if (ret)
-			return ret;
-	}
-
-	ret = clk_prepare_enable(dwsmmio->clk);
+	ret = dw_spi_mmio_enable_clocks(dwsmmio);
 	if (ret)
 		return ret;
 
-	ret = clk_prepare_enable(dwsmmio->pclk);
-	if (ret) {
-		clk_disable_unprepare(dwsmmio->clk);
-		return ret;
-	}
-
 	ret = reset_control_deassert(dwsmmio->rstc);
-	if (ret) {
-		clk_disable_unprepare(dwsmmio->pclk);
-		clk_disable_unprepare(dwsmmio->clk);
-		return ret;
-	}
+	if (ret)
+		goto disable;
 
 	if (dwsmmio->platform_resume) {
 		ret = dwsmmio->platform_resume(dwsmmio);
-		if (ret) {
-			reset_control_assert(dwsmmio->rstc);
-
-			clk_disable_unprepare(dwsmmio->pclk);
-			clk_disable_unprepare(dwsmmio->clk);
-			return ret;
-		}
+		if (ret)
+			goto reset;
 	}
 
 	ret = dw_spi_resume_controller(&dwsmmio->dws);
-	if (ret)
+	if (!dwsmmio->dws.unavailable)
 		return ret;
 
-	if (dwsmmio->cli_state)
-		return pinctrl_pm_select_default_state(dev);
-
-	return 0;
+reset:
+	reset_control_assert(dwsmmio->rstc);
+disable:
+	dw_spi_mmio_disable_clocks(dwsmmio);
+	return ret;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(dw_spi_mmio_pm_ops,
