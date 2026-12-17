@@ -3788,8 +3788,7 @@ static int cs35l43_component_set_sysclk(struct snd_soc_component *component,
 	ret = prot_preloaded(p);
 	if (ret)
 		return ret;
-	if (p->playing || amp->clock_ready || amp->amp_powered ||
-	    amp->hibernate_state == CS35L43_HIBERNATE_STANDBY)
+	if (p->playing || amp->clock_ready || amp->amp_powered)
 		return cs35l43_pair_off(amp, -EBUSY);
 
 	/* Setting the BCLK rate does not establish PLL lock. Keep the
@@ -3808,32 +3807,6 @@ static int cs35l43_component_set_sysclk(struct snd_soc_component *component,
 	amp->extclk_cfg = cfg;
 	amp->clk_id = clk_id;
 	return 0;
-}
-
-static int cs35l43_component_write(struct snd_soc_component *component,
-				unsigned int reg, unsigned int val)
-{
-	struct cs35l43_private *cs35l43 =
-				snd_soc_component_get_drvdata(component);
-	int ret = 0;
-
-	mutex_lock(&cs35l43->hb_lock);
-	ret = regmap_write(cs35l43->regmap, reg, val);
-	mutex_unlock(&cs35l43->hb_lock);
-
-	return ret;
-}
-
-static unsigned int cs35l43_component_read(struct snd_soc_component *component,
-				unsigned int reg)
-{
-	struct cs35l43_private *cs35l43 =
-				snd_soc_component_get_drvdata(component);
-	unsigned int val;
-
-	regmap_read(cs35l43->regmap, reg, &val);
-
-	return val;
 }
 
 static int cs35l43_irq_gpio_config(struct cs35l43_private *amp)
@@ -4109,10 +4082,6 @@ static const struct snd_soc_component_driver soc_component_dev_cs35l43 = {
 	.num_controls = ARRAY_SIZE(cs35l43_aud_controls),
 
 	.set_sysclk = cs35l43_component_set_sysclk,
-
-	.write = cs35l43_component_write,
-	.read = cs35l43_component_read,
-
 };
 
 static const struct reg_sequence cs35l43_errata_patch[] = {
@@ -4447,15 +4416,21 @@ static int cs35l43_probe(struct cs35l43_private *cs35l43)
 		goto err;
 	}
 
-	ret = regmap_read(cs35l43->regmap, CS35L43_DEVID, &regid);
+	ret = regmap_read_bypassed(cs35l43->regmap, CS35L43_DEVID, &regid);
 	if (ret < 0) {
 		dev_err(cs35l43->dev, "Get Device ID failed\n");
 		goto err;
 	}
 
-	ret = regmap_read(cs35l43->regmap, CS35L43_REVID, &revid);
+	ret = regmap_read_bypassed(cs35l43->regmap, CS35L43_REVID, &revid);
 	if (ret < 0) {
 		dev_err(cs35l43->dev, "Get Revision ID failed\n");
+		goto err;
+	}
+
+	if (regid != CS35L43_DEVID_VALUE || revid != CS35L43_REV_B1) {
+		dev_err(cs35l43->dev, "Unsupported device %#x revision %#x\n", regid, revid);
+		ret = -ENODEV;
 		goto err;
 	}
 
@@ -4467,10 +4442,8 @@ static int cs35l43_probe(struct cs35l43_private *cs35l43)
 		goto err;
 	}
 
-	cs35l43->hibernate_state = CS35L43_HIBERNATE_NOT_LOADED;
 	INIT_WORK(&cs35l43->clock_work, cs35l43_clock_work);
 	hrtimer_setup(&cs35l43->clock_timer, cs35l43_clock_fire, CLOCK_BOOTTIME, HRTIMER_MODE_ABS);
-	mutex_init(&cs35l43->hb_lock);
 	mutex_init(&cs35l43->err_lock);
 
 	cs35l43->mbox_wq = create_singlethread_workqueue("cs35l43_mbox");

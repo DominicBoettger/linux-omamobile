@@ -782,8 +782,8 @@ int cs35l43_prot_init(struct cs35l43_private *amp)
 	if (!cs35l43_profile || side > 1 ||
 	    !amp->limit_spi_clock || amp->max_spi_freq != 10000000 ||
 	    amp->low_pwr_mode != CS35L43_LOW_PWR_MODE_STANDBY ||
-	    cs35l43_prot_expect(amp->regmap, CS35L43_DEVID, U32_MAX, 0x35a43) ||
-	    cs35l43_prot_expect(amp->regmap, CS35L43_REVID, U32_MAX, 0xb1))
+	    cs35l43_prot_expect(amp->regmap, CS35L43_DEVID, U32_MAX, CS35L43_DEVID_VALUE) ||
+	    cs35l43_prot_expect(amp->regmap, CS35L43_REVID, U32_MAX, CS35L43_REV_B1))
 		return -ENODEV;
 	p = devm_kzalloc(dev, sizeof(*p), GFP_KERNEL);
 	if (!p)

@@ -114,8 +114,6 @@ struct cs35l43_private {
 	int irq;
 	int extclk_cfg;
 	int clk_id;
-	int hibernate_state;
-	int hibernate_delay_ms;
 	int ultrasonic_mode;
 	int slot_width;
 	int delta_requested;
@@ -143,10 +141,9 @@ struct cs35l43_private {
 	u64 clock_epoch;	/* the card's stream at that edge */
 	bool amp_powered;
 	struct cs35l43_protection *protection;
-	struct mutex hb_lock;
 	struct workqueue_struct *mbox_wq;
 	struct work_struct mbox_work;
-	struct mutex err_lock;
+	struct mutex err_lock;	/* Serializes fault recovery. */
 	struct workqueue_struct *err_wq;
 	struct work_struct err_work;
 	struct cs35l43_write_seq power_on_seq;
