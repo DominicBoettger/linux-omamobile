@@ -476,8 +476,7 @@ static const struct snd_pcm_hardware lga_aoc_pcm_hw = {
 	.info = SNDRV_PCM_INFO_INTERLEAVED |
 		SNDRV_PCM_INFO_BLOCK_TRANSFER |
 		SNDRV_PCM_INFO_MMAP |
-		SNDRV_PCM_INFO_MMAP_VALID |
-		SNDRV_PCM_INFO_PAUSE,
+		SNDRV_PCM_INFO_MMAP_VALID,
 	.formats = SNDRV_PCM_FMTBIT_S16_LE |
 		   SNDRV_PCM_FMTBIT_S24_LE |
 		   SNDRV_PCM_FMTBIT_S32_LE,
@@ -1396,14 +1395,14 @@ static int lga_aoc_capture_flush(struct lga_aoc_stream *st)
 					 st->scratch,
 					 LGA_AOC_AUDIO_PUMP_CHUNK_MAX);
 		if (nread == -EAGAIN || !nread)	/* empty */
-			break;
+			return 0;
 		if (nread < 0) {
 			dev_warn(audio->dev, "uplink flush failed: %zd\n",
 				 nread);
 			return nread;
 		}
 	}
-	return 0;
+	return -EBUSY;
 }
 
 static int lga_aoc_capture_setup(struct lga_aoc_stream *st,
@@ -2056,12 +2055,9 @@ static int lga_aoc_pcm_trigger(struct snd_soc_component *component,
 			/* IN_AP_START was sent by prepare. */
 			if (!st->active_in_aoc)
 				return -EINVAL;
-			/* The AoC kept writing during a pause or suspend. */
-			if (cmd != SNDRV_PCM_TRIGGER_START) {
-				ret = lga_aoc_capture_flush(st);
-				if (ret < 0)
-					return ret;
-			}
+			/* Only prepare can drain the pump before reusing scratch. */
+			if (cmd != SNDRV_PCM_TRIGGER_START)
+				return -EINVAL;
 			if (st->cap_builtin_mic) {
 				ret = lga_aoc_audio_cmd(audio, true,
 							LGA_AOC_CMD_IN_MIC_START_DATA,
