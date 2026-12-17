@@ -10,6 +10,7 @@
 #include "pvr_rogue_cr_defs.h"
 #include "pvr_stream.h"
 #include "pvr_vm.h"
+#include "pvr_volcanic_defs.h"
 
 #include <drm/drm_print.h>
 
@@ -535,6 +536,9 @@ pvr_gpu_support_level(const struct pvr_gpu_id *gpu_id)
 	case PVR_PACKED_BVNC(36, 53, 104, 796):
 		return PVR_GPU_SUPPORTED;
 
+	case PVR_VOLCANIC_DXT_48_1536_BVNC:
+		return PVR_GPU_EXPERIMENTAL;
+
 	default:
 		return PVR_GPU_UNKNOWN;
 	}
@@ -832,6 +836,14 @@ pvr_device_has_uapi_quirk(struct pvr_device *pvr_dev, u32 quirk)
 		return PVR_HAS_QUIRK(pvr_dev, 51764);
 	case 62269:
 		return PVR_HAS_QUIRK(pvr_dev, 62269);
+	case 65104:
+		return PVR_HAS_QUIRK(pvr_dev, 65104);
+	case 69700:
+		return PVR_HAS_QUIRK(pvr_dev, 69700);
+	case 74812:
+		return PVR_HAS_QUIRK(pvr_dev, 74812);
+	case 77899:
+		return PVR_HAS_QUIRK(pvr_dev, 77899);
 	default:
 		return false;
 	};

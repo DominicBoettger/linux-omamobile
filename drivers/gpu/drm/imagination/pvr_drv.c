@@ -466,6 +466,10 @@ pvr_dev_query_quirks_get(struct pvr_device *pvr_dev,
 	static const u32 umd_quirks[] = {
 		48545,
 		51764,
+		65104,
+		69700,
+		74812,
+		77899,
 	};
 	struct drm_pvr_dev_query_quirks query;
 	u32 out[ARRAY_SIZE(umd_quirks_musthave) + ARRAY_SIZE(umd_quirks)];
