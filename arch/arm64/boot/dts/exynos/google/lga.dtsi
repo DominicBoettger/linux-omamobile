@@ -688,6 +688,12 @@
 				<&sswrp_lsio_s_pd>, <&sswrp_hsio_n_pd>,
 				<&sswrp_hsio_s_pd>;
 
+		lsion_gpio_clk: lsion_gpio_clk {
+			#clock-cells = <0>;
+			lpcm-id = <3>;
+			clock-id = <0>;
+		};
+
 		lsioe_gpio_clk: lsioe_gpio_clk {
 			#clock-cells = <0>;
 			lpcm-id = <0x2>;
@@ -741,6 +747,20 @@
 			lpcm-id = <0x4>;
 			clock-id = <0x16>;
 			rates = <0x0 0x0bebc200>; /* 200 MHz */
+		};
+
+		lsion_cli_int1_spi_clk: lsion_cli_int1_spi_clk {
+			#clock-cells = <0>;
+			lpcm-id = <0x3>;
+			clock-id = <9>;
+			rates = <0x0 0x0bebc200>; /* 200 MHz */
+		};
+
+		lsion_cli_int1_cfg_clk: lsion_cli_int1_cfg_clk {
+			#clock-cells = <0>;
+			lpcm-id = <0x3>;
+			clock-id = <10>;
+			rates = <0x0 0x11e1a300>; /* 300 MHz */
 		};
 
 		lsion_cli_int2_spi_clk: lsion_cli_int2_spi_clk {
@@ -952,6 +972,15 @@
 						regulator-name = "buck_11s";
 						regulator-min-microvolt = <2500000>;
 						regulator-max-microvolt = <2500000>;
+						google,buck-rail;
+						google,monitor-only;
+						regulator-always-on;
+					};
+
+					buck_12s_reg: buck_12s {
+						regulator-name = "buck_12s";
+						regulator-min-microvolt = <1850000>;
+						regulator-max-microvolt = <1850000>;
 						google,buck-rail;
 						google,monitor-only;
 						regulator-always-on;
@@ -2025,6 +2054,8 @@
 		pinctrl_lsion: pinctrl@da00000 {
 			compatible = "google,lga-lsion-pinctrl";
 			reg = <0x0 0x0da00000 0x0 0x8000>;
+			clocks = <&lsion_gpio_clk>;
+			clock-names = "gpio_clk";
 			gpio-controller;
 			#gpio-cells = <2>;
 			power-domains = <&lsio_n_cli_gpio_pd>;
@@ -2097,6 +2128,18 @@
 			};
 		};
 
+		lsion_cli_int1: pinctrl@db10000 {
+			compatible = "pinctrl-single";
+			reg = <0x0 0x0db10000 0x0 0x10>;
+			pinctrl-single,register-width = <0x20>;
+			pinctrl-single,function-mask = <0xffffffff>;
+			#pinctrl-cells = <1>;
+
+			cli_int1_spi_conf: cli-int1-spi-pins {
+				pinctrl-single,pins = <0x0 0x4 0x4 0x0 0x8 0x0>;
+			};
+		};
+
 		lsion_cli_int2: pinctrl@db20000 {
 			compatible = "pinctrl-single";
 			reg = <0x0 0x0db20000 0x0 0x10>;
@@ -2156,6 +2199,22 @@
 			pinctrl-2 = <&cli14_i2c_conf>;
 			pinctrl-names = "default", "sleep", "cli";
 			clock-frequency = <400000>;
+			status = "disabled";
+		};
+
+		spi18: spi@db13000 {
+			compatible = "google,spi";
+			reg = <0x0 0x0db13000 0x0 0x100>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			num-cs = <2>;
+			interrupts-extended = <&lsion_level_gia_4 1>;
+			clocks = <&lsion_cli_int1_spi_clk>, <&lsion_cli_int1_cfg_clk>;
+			clock-names = "ssi_clk", "pclk";
+			resets = <&lsion_resets 0xf>;
+			reset-names = "spi";
+			power-domains = <&lsio_n_cli_gpio_pd>;
+			polling-busy-wait-mode;
 			status = "disabled";
 		};
 
