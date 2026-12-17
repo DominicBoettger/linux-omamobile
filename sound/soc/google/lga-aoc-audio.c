@@ -2466,6 +2466,241 @@ static const struct snd_soc_component_driver lga_aoc_component_drv = {
 SND_SOC_DAILINK_DEF(lga_aoc_dummy_codec,
 		    DAILINK_COMP_ARRAY(COMP_DUMMY()));
 
+static struct snd_soc_dai_driver lga_aoc_be_dai_drv[] = {
+	{
+		.name = LGA_AOC_TDM0_RX_DAI_NAME,
+		.playback = {
+			.stream_name = LGA_AOC_TDM0_RX_STREAM,
+			.channels_min = LGA_AOC_TDM0_SLOTS,
+			.channels_max = LGA_AOC_TDM0_SLOTS,
+			.rates = SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S32_LE,
+		},
+	},
+	{
+		.name = LGA_AOC_PDM_TX_DAI_NAME,
+		.capture = {
+			.stream_name = LGA_AOC_PDM_TX_STREAM,
+			.channels_min = 1,
+			.channels_max = 4,
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |
+				 SNDRV_PCM_RATE_24000 | SNDRV_PCM_RATE_32000 |
+				 SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000 |
+				 SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_192000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE |
+				   SNDRV_PCM_FMTBIT_S24_LE |
+				   SNDRV_PCM_FMTBIT_S32_LE,
+		},
+	},
+};
+
+/*
+ * A separate component for the back-end DAIs: the front-end component's PCM
+ * ops run for every runtime that contains it, and the back ends must not
+ * reach the AoC IPC path.
+ */
+static const struct snd_soc_component_driver lga_aoc_be_component_drv = {
+	.name = LGA_AOC_AUDIO_DRV_NAME "-be",
+	.debugfs_prefix = "be",
+	/*
+	 * The component lives on this driver's own device: a module reference
+	 * taken at card bind would pin the module for as long as the card is
+	 * bound, and the card is only unbound by unloading the module.
+	 */
+	.module_get_upon_open = 1,
+};
+
+static int lga_aoc_tdm0_be_fixup(struct snd_soc_pcm_runtime *rtd,
+				 struct snd_pcm_hw_params *params)
+{
+	struct snd_interval *rate = hw_param_interval(params,
+						      SNDRV_PCM_HW_PARAM_RATE);
+	struct snd_interval *chan = hw_param_interval(params,
+						      SNDRV_PCM_HW_PARAM_CHANNELS);
+	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+
+	rate->min = LGA_AOC_TDM0_RATE;
+	rate->max = LGA_AOC_TDM0_RATE;
+	chan->min = LGA_AOC_TDM0_SLOTS;
+	chan->max = LGA_AOC_TDM0_SLOTS;
+	/*
+	 * Replace the front end's format, do not add to it: params_format()
+	 * takes the lowest bit of the mask, so an S16 front end would win.
+	 */
+	snd_mask_none(fmt);
+	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S32_LE);
+	return 0;
+}
+
+static int lga_aoc_tdm0_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct lga_aoc_audio *audio = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *codec_dai;
+	int i, ret;
+
+	if (!IS_REACHABLE(CONFIG_SND_SOC_CS35L43))
+		return dev_err_probe(rtd->dev, -ENODEV, "TDM0 interlock unavailable\n");
+
+	/* Playback mask: each amplifier reads two of the four slots */
+	for_each_rtd_codec_dais(rtd, i, codec_dai) {
+		ret = snd_soc_dai_set_tdm_slot(codec_dai,
+					       LGA_AOC_TDM0_AMP_RX_MASK, 0,
+					       LGA_AOC_TDM0_SLOTS,
+					       LGA_AOC_TDM0_SLOT_WIDTH);
+		if (ret)
+			return dev_err_probe(rtd->dev, ret,
+					     "TDM0: %s set_tdm_slot\n",
+					     codec_dai->name);
+	}
+	audio->tdm0 = rtd;
+	return 0;
+}
+
+static void lga_aoc_tdm0_exit(struct snd_soc_pcm_runtime *rtd)
+{
+	struct lga_aoc_audio *audio = snd_soc_card_get_drvdata(rtd->card);
+
+	lga_aoc_amp_clock(&audio->pb, false);
+	audio->tdm0 = NULL;
+}
+
+static int lga_aoc_tdm0_hw_params(struct snd_pcm_substream *substream,
+				  struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	unsigned int bclk = params_rate(params) * params_channels(params) *
+			    params_physical_width(params);
+	struct snd_soc_dai *codec_dai;
+	int i, ret;
+
+	/* The AoC drives TDM0; the amplifiers' PLL follows its BCLK */
+	for_each_rtd_codec_dais(rtd, i, codec_dai) {
+		ret = snd_soc_component_set_sysclk(codec_dai->component,
+						   LGA_AOC_AMP_CLKID_BCLK, 0,
+						   bclk, SND_SOC_CLOCK_IN);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static const struct snd_soc_ops lga_aoc_tdm0_ops = {
+	.hw_params = lga_aoc_tdm0_hw_params,
+};
+
+static void lga_aoc_put_amp_nodes(void *data)
+{
+	struct lga_aoc_audio *audio = data;
+	int i;
+
+	for (i = 0; i < LGA_AOC_AMP_NUM; i++) {
+		of_node_put(audio->amp_np[i]);
+		audio->amp_np[i] = NULL;
+	}
+}
+
+/* Keep both nodes until card unregister, including deferred codec probes. */
+static int lga_aoc_find_amps(struct lga_aoc_audio *audio)
+{
+	struct device_node *np = audio->aoc_dev->of_node;
+	int i;
+
+	if (!of_property_present(np, "google,speaker-codecs"))
+		return 0;
+	if (!IS_REACHABLE(CONFIG_SND_SOC_CS35L43))
+		return -ENODEV;
+	if (!audio->pb.available || audio->pb.ep_idx != 1 || !ep_setup2 ||
+	    strcmp(playback_service, "audio_playback1") ||
+	    of_property_count_u32_elems(np, "google,speaker-codecs") != LGA_AOC_AMP_NUM)
+		return -EINVAL;
+
+	for (i = 0; i < LGA_AOC_AMP_NUM; i++) {
+		struct device_node *amp, *bus;
+		bool valid;
+
+		amp = of_parse_phandle(np, "google,speaker-codecs", i);
+		audio->amp_np[i] = amp;
+		if (!amp || (i && amp == audio->amp_np[0]))
+			goto invalid;
+		bus = of_get_parent(amp);
+		valid = of_device_is_compatible(amp, "cirrus,cs35l43") &&
+			of_device_is_available(amp) && bus && of_device_is_available(bus);
+		of_node_put(bus);
+		if (!valid)
+			goto invalid;
+	}
+	audio->use_dpcm = true;
+	return 0;
+
+invalid:
+	lga_aoc_put_amp_nodes(audio);
+	return -EINVAL;
+}
+
+static void lga_aoc_setup_dpcm(struct lga_aoc_audio *audio)
+{
+	static const char * const prefix[LGA_AOC_AMP_NUM] = { "L", "R" };
+	struct snd_soc_dai_link *fe = &audio->dai_links[0];
+	struct snd_soc_dai_link *link = &audio->dai_links[1];
+	int i;
+
+	fe->dynamic = 1;
+
+	if (audio->pb.available) {
+		audio->tdm0_cpu_dlc.dai_name = LGA_AOC_TDM0_RX_DAI_NAME;
+		for (i = 0; i < LGA_AOC_AMP_NUM; i++) {
+			audio->amp_dlc[i].of_node = audio->amp_np[i];
+			audio->amp_dlc[i].dai_name = "cs35l43-pcm";
+			audio->amp_conf[i].dlc.of_node = audio->amp_np[i];
+			audio->amp_conf[i].name_prefix = prefix[i];
+		}
+
+		link->name = "TDM0";
+		link->stream_name = "TDM0";
+		link->cpus = &audio->tdm0_cpu_dlc;
+		link->num_cpus = 1;
+		link->codecs = audio->amp_dlc;
+		link->num_codecs = LGA_AOC_AMP_NUM;
+		link->no_pcm = 1;
+		link->playback_only = 1;
+		link->nonatomic = 1;
+		link->dai_fmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_NB_NF |
+				SND_SOC_DAIFMT_CBC_CFC;
+		link->be_hw_params_fixup = lga_aoc_tdm0_be_fixup;
+		link->init = lga_aoc_tdm0_init;
+		link->exit = lga_aoc_tdm0_exit;
+		link->ops = &lga_aoc_tdm0_ops;
+		link++;
+
+		audio->card.codec_conf = audio->amp_conf;
+		audio->card.num_configs = LGA_AOC_AMP_NUM;
+		audio->routes[audio->card.num_dapm_routes++] =
+			(struct snd_soc_dapm_route){ LGA_AOC_TDM0_RX_STREAM,
+						     NULL, "AoC Playback" };
+	}
+
+	if (audio->cap.available) {
+		audio->pdm_cpu_dlc.dai_name = LGA_AOC_PDM_TX_DAI_NAME;
+		link->name = "PDM";
+		link->stream_name = "PDM";
+		link->cpus = &audio->pdm_cpu_dlc;
+		link->num_cpus = 1;
+		link->codecs = lga_aoc_dummy_codec;
+		link->num_codecs = ARRAY_SIZE(lga_aoc_dummy_codec);
+		link->no_pcm = 1;
+		link->capture_only = 1;
+		link->nonatomic = 1;
+		link++;
+
+		audio->routes[audio->card.num_dapm_routes++] =
+			(struct snd_soc_dapm_route){ "AoC Capture", NULL,
+						     LGA_AOC_PDM_TX_STREAM };
+	}
+
+	audio->card.num_links = link - audio->dai_links;
+	audio->card.dapm_routes = audio->routes;
+}
+
 static int lga_aoc_audio_probe(struct platform_device *pdev)
 {
 	struct device *aoc_dev = pdev->dev.parent;
@@ -2474,9 +2709,6 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 	int ret;
 
 	if (!aoc_dev || !lga_aoc_is_online(aoc_dev))
-		return -ENODEV;
-
-	if (device_property_present(aoc_dev, "google,speaker-codecs"))
 		return -ENODEV;
 
 	pb_ep = lga_aoc_parse_ep_index(playback_service);
@@ -2559,6 +2791,24 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret,
 				     "failed to register ASoC component\n");
 
+	ret = lga_aoc_find_amps(audio);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "invalid speaker pair or EP1 unavailable\n");
+	if (audio->use_dpcm) {
+		ret = devm_add_action_or_reset(&pdev->dev,
+					       lga_aoc_put_amp_nodes, audio);
+		if (ret)
+			return ret;
+
+		ret = devm_snd_soc_register_component(&pdev->dev,
+						      &lga_aoc_be_component_drv,
+						      lga_aoc_be_dai_drv,
+						      ARRAY_SIZE(lga_aoc_be_dai_drv));
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret,
+					     "failed to register back-end DAIs\n");
+	}
+
 	audio->cpu_dlc.dai_name = LGA_AOC_AUDIO_DAI_NAME;
 	audio->plat_dlc.name = dev_name(&pdev->dev);
 
@@ -2581,6 +2831,8 @@ static int lga_aoc_audio_probe(struct platform_device *pdev)
 	audio->card.driver_name = LGA_AOC_AUDIO_DRV_NAME;
 	audio->card.dai_link = audio->dai_links;
 	audio->card.num_links = 1;
+	if (audio->use_dpcm)
+		lga_aoc_setup_dpcm(audio);
 	snd_soc_card_set_drvdata(&audio->card, audio);
 
 	ret = devm_snd_soc_register_card(&pdev->dev, &audio->card);
