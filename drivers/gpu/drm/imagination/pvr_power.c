@@ -66,7 +66,7 @@ pvr_power_send_command(struct pvr_device *pvr_dev, struct rogue_fwif_kccb_cmd *p
 static int
 pvr_power_request_idle(struct pvr_device *pvr_dev)
 {
-	struct rogue_fwif_kccb_cmd pow_cmd;
+	struct rogue_fwif_kccb_cmd pow_cmd = { 0 };
 
 	/* Send FORCED_IDLE request to FW. */
 	pow_cmd.cmd_type = ROGUE_FWIF_KCCB_CMD_POW;
@@ -79,7 +79,7 @@ pvr_power_request_idle(struct pvr_device *pvr_dev)
 static int
 pvr_power_request_pwr_off(struct pvr_device *pvr_dev)
 {
-	struct rogue_fwif_kccb_cmd pow_cmd;
+	struct rogue_fwif_kccb_cmd pow_cmd = { 0 };
 
 	/* Send POW_OFF request to firmware. */
 	pow_cmd.cmd_type = ROGUE_FWIF_KCCB_CMD_POW;
@@ -97,13 +97,15 @@ pvr_power_fw_disable(struct pvr_device *pvr_dev, bool hard_reset, bool rpm_suspe
 	if (!hard_reset) {
 		cancel_delayed_work_sync(&pvr_dev->watchdog.work);
 
-		err = pvr_power_request_idle(pvr_dev);
-		if (err)
-			return err;
+		if (pvr_dev->fw_dev.power_sync) {
+			err = pvr_power_request_idle(pvr_dev);
+			if (err)
+				return err;
 
-		err = pvr_power_request_pwr_off(pvr_dev);
-		if (err)
-			return err;
+			err = pvr_power_request_pwr_off(pvr_dev);
+			if (err)
+				return err;
+		}
 	}
 
 	if (rpm_suspend) {
@@ -130,15 +132,19 @@ pvr_power_fw_enable(struct pvr_device *pvr_dev, bool rpm_resume)
 	if (err)
 		goto out;
 
-	err = pvr_wait_for_fw_boot(pvr_dev);
-	if (err) {
-		drm_err(from_pvr_device(pvr_dev), "Firmware failed to boot\n");
-		pvr_fw_stop(pvr_dev);
-		goto out;
+	if (pvr_dev->fw_dev.fwif_sysinit) {
+		err = pvr_wait_for_fw_boot(pvr_dev);
+		if (err) {
+			drm_err(from_pvr_device(pvr_dev), "Firmware failed to boot\n");
+			pvr_fw_stop(pvr_dev);
+			goto out;
+		}
 	}
 
-	queue_delayed_work(pvr_dev->sched_wq, &pvr_dev->watchdog.work,
-			   msecs_to_jiffies(WATCHDOG_TIME_MS));
+	if (pvr_dev->fw_dev.fwif_osdata) {
+		queue_delayed_work(pvr_dev->sched_wq, &pvr_dev->watchdog.work,
+				   msecs_to_jiffies(WATCHDOG_TIME_MS));
+	}
 
 	return 0;
 
@@ -156,8 +162,14 @@ pvr_power_is_idle(struct pvr_device *pvr_dev)
 	 * FW power state can be out of date if a KCCB command has been submitted but the FW hasn't
 	 * started processing it yet. So also check the KCCB status.
 	 */
-	enum rogue_fwif_pow_state pow_state = READ_ONCE(pvr_dev->fw_dev.fwif_sysdata->pow_state);
-	bool kccb_idle = pvr_kccb_is_idle(pvr_dev);
+	enum rogue_fwif_pow_state pow_state;
+	bool kccb_idle;
+
+	if (!pvr_dev->fw_dev.fwif_sysdata)
+		return true;
+
+	pow_state = READ_ONCE(pvr_dev->fw_dev.fwif_sysdata->pow_state);
+	kccb_idle = pvr_kccb_is_idle(pvr_dev);
 
 	return (pow_state == ROGUE_FWIF_POW_IDLE) && kccb_idle;
 }
@@ -189,7 +201,7 @@ pvr_watchdog_kccb_stalled(struct pvr_device *pvr_dev)
 
 		if (has_active_contexts) {
 			/* Send a HEALTH_CHECK command so we can verify FW is still alive. */
-			struct rogue_fwif_kccb_cmd health_check_cmd;
+			struct rogue_fwif_kccb_cmd health_check_cmd = { 0 };
 
 			health_check_cmd.cmd_type = ROGUE_FWIF_KCCB_CMD_HEALTH_CHECK;
 

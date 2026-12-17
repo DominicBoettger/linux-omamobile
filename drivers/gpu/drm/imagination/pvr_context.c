@@ -52,7 +52,7 @@ remap_priority(struct pvr_file *pvr_file, s32 uapi_priority,
 	return 0;
 }
 
-static int get_fw_obj_size(enum drm_pvr_ctx_type type)
+static int get_fw_obj_size(struct pvr_device *pvr_dev, enum drm_pvr_ctx_type type)
 {
 	switch (type) {
 	case DRM_PVR_CTX_TYPE_RENDER:
@@ -290,7 +290,7 @@ int pvr_context_create(struct pvr_file *pvr_file, struct drm_pvr_ioctl_create_co
 	if (args->flags)
 		return -EINVAL;
 
-	ctx_size = get_fw_obj_size(args->type);
+	ctx_size = get_fw_obj_size(pvr_dev, args->type);
 	if (ctx_size < 0)
 		return ctx_size;
 

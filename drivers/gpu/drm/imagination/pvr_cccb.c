@@ -118,7 +118,7 @@ bool pvr_cccb_cmdseq_fits(struct pvr_cccb *pvr_cccb, size_t size)
 	 * If our command sequence does not fit, reserve the remaining space for a padding
 	 * command.
 	 */
-	if (size + PADDING_COMMAND_SIZE > remaining)
+	if (size + pvr_cccb_hdr_size(pvr_cccb) > remaining)
 		size += remaining;
 
 	if (get_ccb_space(pvr_cccb->write_offset, read_offset, pvr_cccb->size) >= size)
@@ -148,10 +148,12 @@ void
 pvr_cccb_write_command_with_header(struct pvr_cccb *pvr_cccb, u32 cmd_type, u32 cmd_size,
 				   void *cmd_data, u32 ext_job_ref, u32 int_job_ref)
 {
-	u32 sz_with_hdr = pvr_cccb_get_size_of_cmd_with_hdr(cmd_size);
+	u32 hdr_sz = pvr_cccb_hdr_size(pvr_cccb);
+	u32 sz_with_hdr = pvr_cccb_get_size_of_cmd_with_hdr_for(pvr_cccb, cmd_size);
+	u32 aligned_size = ALIGN(cmd_size, 8);
 	struct rogue_fwif_ccb_cmd_header cmd_header = {
 		.cmd_type = cmd_type,
-		.cmd_size = ALIGN(cmd_size, 8),
+		.cmd_size = aligned_size,
 		.ext_job_ref = ext_job_ref,
 		.int_job_ref = int_job_ref,
 	};
@@ -163,7 +165,7 @@ pvr_cccb_write_command_with_header(struct pvr_cccb *pvr_cccb, u32 cmd_type, u32 
 	 * Always ensure we have enough room for a padding command at the end of
 	 * the CCCB.
 	 */
-	if (remaining < sz_with_hdr + PADDING_COMMAND_SIZE) {
+	if (remaining < sz_with_hdr + hdr_sz) {
 		/*
 		 * Command would need to wrap, so we need to pad the remainder
 		 * of the CCCB.
