@@ -75,6 +75,7 @@ static void dw_spi_debugfs_init(struct dw_spi *dws)
 static void dw_spi_debugfs_remove(struct dw_spi *dws)
 {
 	debugfs_remove_recursive(dws->debugfs);
+	dws->debugfs = NULL;
 }
 
 #else
@@ -275,7 +276,12 @@ static irqreturn_t dw_spi_irq(int irq, void *dev_id)
 {
 	struct spi_controller *ctlr = dev_id;
 	struct dw_spi *dws = spi_controller_get_devdata(ctlr);
-	u16 irq_status = dw_readl(dws, DW_SPI_ISR) & DW_SPI_INT_MASK;
+	u16 irq_status;
+
+	if (READ_ONCE(dws->unavailable))
+		return IRQ_NONE;
+
+	irq_status = dw_readl(dws, DW_SPI_ISR) & DW_SPI_INT_MASK;
 
 	if (!irq_status)
 		return IRQ_NONE;
@@ -1396,9 +1402,11 @@ void dw_spi_remove_controller(struct dw_spi *dws)
 	if (dws->dma_ops && dws->dma_ops->dma_exit)
 		dws->dma_ops->dma_exit(dws);
 
-	dw_spi_shutdown_chip(dws);
+	if (!dws->unavailable)
+		dw_spi_shutdown_chip(dws);
 
-	free_irq(dws->irq, dws->ctlr);
+	if (dws->irq != IRQ_NOTCONNECTED)
+		free_irq(dws->irq, dws->ctlr);
 
 	spi_controller_put(dws->ctlr);
 }
@@ -1408,10 +1416,20 @@ int dw_spi_suspend_controller(struct dw_spi *dws)
 {
 	int ret;
 
+	if (dws->unavailable)
+		return -EIO;
+
 	ret = spi_controller_suspend(dws->ctlr);
 	if (ret)
 		return ret;
 
+	/* No register readers until the serial interface mux is restored. */
+	if (dws->restore_pins) {
+		dw_spi_debugfs_remove(dws);
+		WRITE_ONCE(dws->unavailable, true);
+		if (dws->irq != IRQ_NOTCONNECTED)
+			synchronize_irq(dws->irq);
+	}
 	dw_spi_shutdown_chip(dws);
 	return 0;
 }
@@ -1419,7 +1437,20 @@ EXPORT_SYMBOL_NS_GPL(dw_spi_suspend_controller, "SPI_DW_CORE");
 
 int dw_spi_resume_controller(struct dw_spi *dws)
 {
+	int ret;
+
 	dw_spi_hw_init(&dws->ctlr->dev, dws);
+
+	/* Some hosts keep the external pins isolated during reinitialization. */
+	if (dws->restore_pins) {
+		ret = dws->restore_pins(dws);
+		if (ret)
+			return ret;
+
+		WRITE_ONCE(dws->unavailable, false);
+		dw_spi_debugfs_init(dws);
+	}
+
 	return spi_controller_resume(dws->ctlr);
 }
 EXPORT_SYMBOL_NS_GPL(dw_spi_resume_controller, "SPI_DW_CORE");
