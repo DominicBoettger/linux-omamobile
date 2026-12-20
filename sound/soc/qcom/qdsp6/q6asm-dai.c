@@ -406,6 +406,17 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 	else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
 		runtime->hw = q6asm_dai_hardware_capture;
 
+	/*
+	 * ADSP 2.6 firmware (MSM8917/MSM8920/MSM8937) accepts 24-bit PCM in
+	 * ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2 but plays it back as silence and
+	 * captures noise. Offer 16-bit only there.
+	 */
+	if (of_machine_is_compatible("qcom,msm8917") ||
+	    of_machine_is_compatible("qcom,msm8920") ||
+	    of_machine_is_compatible("qcom,msm8937"))
+		snd_pcm_hw_constraint_mask64(runtime, SNDRV_PCM_HW_PARAM_FORMAT,
+					     SNDRV_PCM_FMTBIT_S16_LE);
+
 	/* Ensure that buffer size is a multiple of period size */
 	ret = snd_pcm_hw_constraint_integer(runtime,
 					    SNDRV_PCM_HW_PARAM_PERIODS);
