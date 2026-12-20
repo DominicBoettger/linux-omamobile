@@ -332,12 +332,11 @@
  * from husky's: stock boosts to 10 V and takes the LRA's f0 as 170 Hz
  * (f0-default 0x2a8000, Q10.14); ReDC (0x68000, 13 ohms), the boost peak
  * current and the brownout threshold are husky's. 400 kHz here, as on
- * husky. The bus and the HSI1 pin controller holding the reset and trigger
- * pins stay off; a bring-up overlay switches USI0, hsi2c_0 and pinctrl_hsi1
- * on.
+ * husky. The HSI1 pin controller holds the reset and trigger pins.
  */
 &hsi2c_0 {
 	clock-frequency = <400000>;
+	status = "okay";
 
 	haptics: haptic-driver@43 {
 		compatible = "cirrus,cs40l26a";
@@ -500,6 +499,10 @@
 	};
 };
 
+&pinctrl_hsi1 {
+	status = "okay";
+};
+
 &pinctrl_hsi2 {
 	wlan_reg_on: wlan-reg-on-pins {
 		samsung,pins = "gph3-4";
@@ -608,6 +611,10 @@
 };
 
 &usbdrd_phy {
+	status = "okay";
+};
+
+&usi0 {
 	status = "okay";
 };
 
