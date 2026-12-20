@@ -326,6 +326,35 @@
 };
 
 /*
+ * Haptics: Cirrus Logic CS40L26A at 0x43 on PERIC1 USI0 (Google's I2C bus 0),
+ * wired as on the Pixel 8 Pro: INTb on gpa6-3, RESET on gph2-3, the trigger
+ * line gph2-0 claimed but unused (stock's live tree). The actuator differs
+ * from husky's: stock boosts to 10 V and takes the LRA's f0 as 170 Hz
+ * (f0-default 0x2a8000, Q10.14); ReDC (0x68000, 13 ohms), the boost peak
+ * current and the brownout threshold are husky's. 400 kHz here, as on
+ * husky. The bus and the HSI1 pin controller holding the reset and trigger
+ * pins stay off; a bring-up overlay switches USI0, hsi2c_0 and pinctrl_hsi1
+ * on.
+ */
+&hsi2c_0 {
+	clock-frequency = <400000>;
+
+	haptics: haptic-driver@43 {
+		compatible = "cirrus,cs40l26a";
+		reg = <0x43>;
+		interrupts-extended = <&gpa6 3 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&gph2 3 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&hapt_amp1_irq &hapt_amp1_rst &hapt_amp_trig>;
+		pinctrl-names = "default";
+		cirrus,boost-peak-microamp = <2500000>;
+		cirrus,boost-ctl-microvolt = <10000000>;
+		cirrus,lra-f0-hz = <170>;
+		cirrus,lra-redc-micro-ohms = <13000000>;
+		cirrus,vpbr-threshold-microvolt = <3008000>;
+	};
+};
+
+/*
  * The battery pack's EEPROM, as on the Pixel 8 Pro: an at,24c08 at 0x50
  * (Google's zuma-akita-battery.dtsi, pack_bee). Byte 0x17 is the battery
  * ID that picks the fuel gauge's model. Read-only; the bus stays off
