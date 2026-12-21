@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/misc/qcom,qbt-handler.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm ultrasonic under-display fingerprint sensor (secure world bus)
+
+maintainers:
+  - Derek Ross <derekross@gmail.com>
+
+description:
+  Qualcomm 3D Sonic ultrasonic fingerprint sensor under an OLED panel, as in
+  the Google Pixel 9, 9 Pro and 9 Pro XL. Its SPI bus is owned by a trusted
+  application in the secure world, so the node is not on an SPI controller;
+  it describes only the lines the application processor sees and the
+  touchscreen that reports a finger on the sensor.
+
+properties:
+  compatible:
+    const: qcom,qbt-handler
+
+  ipc-gpios:
+    maxItems: 1
+    description: IPC line from the sensor (falling edge per message).
+
+  finger-detect-gpios:
+    maxItems: 1
+    description: Optional finger-detect (wake on ultrasonic) line.
+
+  intr2-gpios:
+    maxItems: 1
+    description: Optional output to the sensor, high while a finger is on it.
+
+  touchscreen:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Touchscreen whose touches over the sensor start a capture. Without it
+      the first direct-touch multitouch device is used.
+
+  vdd-supply:
+    description: Sensor 1.8 V supply.
+
+required:
+  - compatible
+  - ipc-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    fingerprint {
+        compatible = "qcom,qbt-handler";
+        ipc-gpios = <&gpa7 6 GPIO_ACTIVE_HIGH>;
+        touchscreen = <&touchscreen>;
+    };
