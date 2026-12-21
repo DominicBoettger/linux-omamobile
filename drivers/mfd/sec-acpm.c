@@ -712,6 +712,7 @@ static const struct regmap_range s2mpg15_pmic_registers[] = {
 	regmap_reg_range(S2MPG15_PMIC_L9S_CTRL, S2MPG15_PMIC_L11S_CTRL),
 	regmap_reg_range(S2MPG15_PMIC_L12S_CTRL, S2MPG15_PMIC_L12S_CTRL),
 	regmap_reg_range(S2MPG15_PMIC_L15S_CTRL, S2MPG15_PMIC_L15S_CTRL),
+	regmap_reg_range(S2MPG15_PMIC_L22S_CTRL, S2MPG15_PMIC_L22S_CTRL),
 };
 
 static const struct regmap_access_table s2mpg15_pmic_table = {
@@ -723,7 +724,7 @@ static const struct regmap_config s2mpg15_regmap_config_pmic = {
 	.name = "pmic",
 	.reg_bits = ACPM_ADDR_BITS,
 	.val_bits = 8,
-	.max_register = S2MPG15_PMIC_L15S_CTRL,
+	.max_register = S2MPG15_PMIC_L22S_CTRL,
 	.rd_table = &s2mpg15_pmic_table,
 	.wr_table = &s2mpg15_pmic_table,
 	.cache_type = REGCACHE_NONE,
