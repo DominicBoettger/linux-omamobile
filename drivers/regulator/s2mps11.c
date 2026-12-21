@@ -2385,7 +2385,7 @@ static const struct regulator_desc s2mpg14_regulators[] = {
 
 /*
  * S2MPG15 (the Tensor G4's sub-PMIC): the LDOs Linux consumers use, from
- * Google's GPL s2mpg15-regulator.c (voltage groups 7, 6, 5, 6, 6, 6 and 7).
+ * Google's GPL s2mpg15-regulator.c (voltage groups 7, 6, 5, 6, 6, 6, 7 and 6).
  */
 static const struct regulator_desc s2mpg15_regulators[] = {
 	{
@@ -2511,6 +2511,24 @@ static const struct regulator_desc s2mpg15_regulators[] = {
 		.vsel_reg = S2MPG15_PMIC_L15S_CTRL,
 		.vsel_mask = GENMASK(5, 0),
 		.enable_reg = S2MPG15_PMIC_L15S_CTRL,
+		.enable_mask = BIT(7),
+		.enable_time = 128,
+	},
+	{
+		/* the ultrasonic fingerprint sensor's 1.85 V (Pixel 9 family) */
+		.name = "ldo22s",
+		.id = 21,
+		.of_match = of_match_ptr("ldo22s"),
+		.regulators_node = of_match_ptr("regulators"),
+		.ops = &s2mpg14_ldo_ops,
+		.type = REGULATOR_VOLTAGE,
+		.owner = THIS_MODULE,
+		.min_uV = 700000,
+		.uV_step = 25000,
+		.n_voltages = 64,
+		.vsel_reg = S2MPG15_PMIC_L22S_CTRL,
+		.vsel_mask = GENMASK(5, 0),
+		.enable_reg = S2MPG15_PMIC_L22S_CTRL,
 		.enable_mask = BIT(7),
 		.enable_time = 128,
 	},
