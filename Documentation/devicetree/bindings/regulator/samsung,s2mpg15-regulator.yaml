@@ -12,12 +12,13 @@ maintainers:
 description: |
   The sub-PMIC paired with Google's Tensor G3 and G4. LDO5S and LDO7S supply the
   AoC sensors, LDO9S, LDO10S and LDO11S the GNSS receiver's core, RF front
-  end and auxiliary supply, LDO12S the camera sensors' 1.8 V and LDO15S the
-  fingerprint sensor's 3.3 V. Enable control and voltage readback are
+  end and auxiliary supply, LDO12S the camera sensors' 1.8 V, LDO15S the
+  optical fingerprint sensor's 3.3 V and LDO22S the ultrasonic fingerprint
+  sensor's 1.85 V. Enable control and voltage readback are
   supported; the firmware's voltage selections are preserved.
 
 patternProperties:
-  "^ldo(5|7|9|10|11|12|15)s$":
+  "^ldo(5|7|9|10|11|12|15|22)s$":
     type: object
     $ref: regulator.yaml#
     unevaluatedProperties: false
