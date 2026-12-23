@@ -1442,6 +1442,10 @@ void brcmf_dev_coredump(struct device *dev)
 {
 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
 
+	/* The driver can be bound to a device that failed to come back. */
+	if (!bus_if)
+		return;
+
 	if (brcmf_debug_create_memdump(bus_if, NULL, 0) < 0)
 		brcmf_dbg(TRACE, "failed to create coredump\n");
 }
