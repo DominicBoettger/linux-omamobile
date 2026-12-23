@@ -1171,8 +1171,8 @@ static int brcmf_revinfo_read(struct seq_file *s, void *data)
 
 /*
  * Serialize arming from debugfs reset and brcmf_fw_crashed() against
- * teardown.  The remove path sets ->removing and drains the work while
- * holding bus_reset_lock, so a racing armer is either drained or skips it.
+ * teardown.  The remove path sets ->removing under bus_reset_lock and then
+ * drains the work, so a racing armer is either drained or skips it.
  */
 static void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
 {
@@ -1182,14 +1182,25 @@ static void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
 	mutex_unlock(&bus_if->bus_reset_lock);
 }
 
-void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if)
+/* From here on no reset is armed; one that is armed already may still run. */
+void brcmf_bus_block_reset_work(struct brcmf_bus *bus_if)
 {
 	mutex_lock(&bus_if->bus_reset_lock);
 	bus_if->removing = true;
-	/* bus_reset is only initialised once the bus has started */
+	mutex_unlock(&bus_if->bus_reset_lock);
+}
+
+void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if)
+{
+	brcmf_bus_block_reset_work(bus_if);
+	/*
+	 * Not under the lock: the reset waits for the interrupt thread, which
+	 * takes the lock when it finds that the firmware has crashed.
+	 *
+	 * bus_reset is only initialised once the bus has started
+	 */
 	if (bus_if->drvr && bus_if->drvr->bus_reset.func)
 		cancel_work_sync(&bus_if->drvr->bus_reset);
-	mutex_unlock(&bus_if->bus_reset_lock);
 }
 
 void brcmf_bus_allow_reset_work(struct brcmf_bus *bus_if)
