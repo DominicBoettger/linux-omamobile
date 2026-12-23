@@ -240,6 +240,9 @@ struct vif_saved_ie {
  * @cqm_rssi_low: Lower RSSI limit for CQM monitoring
  * @cqm_rssi_high: Upper RSSI limit for CQM monitoring
  * @cqm_rssi_last: Last RSSI reading for CQM monitoring
+ * @roam_lock: serialize roam reporting with local connection changes
+ * @connect_id: identifies the connection attempt across firmware queries
+ * @ssid: requested network for the roam cache lookup
  */
 struct brcmf_cfg80211_vif {
 	struct brcmf_if *ifp;
@@ -257,6 +260,10 @@ struct brcmf_cfg80211_vif {
 	s32 cqm_rssi_low;
 	s32 cqm_rssi_high;
 	s32 cqm_rssi_last;
+	/* Protect the connection identity and the final roam notification. */
+	struct mutex roam_lock;
+	u32 connect_id;
+	struct cfg80211_ssid ssid;
 };
 
 /* association inform */
